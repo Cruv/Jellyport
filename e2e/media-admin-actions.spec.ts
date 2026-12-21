@@ -136,8 +136,10 @@ async function prepare(admin: AdminFixture) {
 const demo = base.extend<{ isolated: { app: JellyportApp; url: string } }>({
   isolated: async ({ page }, use) => {
     const directory = await mkdtemp(join(tmpdir(), 'jellyport-action-demo-'));
+    const inherited = Object.entries(process.env).filter(([name]) => name.startsWith('JELLYPORT_'));
     let app: JellyportApp | undefined;
     try {
+      for (const [name] of inherited) delete process.env[name];
       app = await createApp({
         demo: true,
         dataDir: directory,
@@ -167,6 +169,7 @@ const demo = base.extend<{ isolated: { app: JellyportApp; url: string } }>({
       try {
         await app?.close();
       } finally {
+        for (const [name, value] of inherited) process.env[name] = value;
         await rm(directory, { recursive: true, force: true });
       }
     }

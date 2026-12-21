@@ -4,7 +4,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import UserDirectoryPage from './UserDirectoryPage';
 import { WorkflowProvider } from './WorkflowRequirements';
 import type { Api, ApiOptions, DirectoryUser, Settings } from './types';
-import type { IdentityReviewSnapshot } from '../../server/identity-review-types';
 
 const discordId = '123456789012345678';
 const users: DirectoryUser[] = [
@@ -84,50 +83,6 @@ const settings = {
   discord_auto_role_sync: false,
   discord_emby_only_role: true,
 } as Settings;
-function ownershipDirectory(): IdentityReviewSnapshot {
-  const source = { available: true, complete: true, updated_at: '2026-11-02T01:00:00Z' };
-  const accounts = users.flatMap((user) =>
-    (['emby', 'jellyfin'] as const).flatMap((kind) =>
-      user[kind].map((account) => ({
-        kind,
-        id: account.id,
-        name: account.name,
-        disabled: account.disabled,
-        family: account.profile?.family === true,
-        administrator: account.protected,
-        owner_discord_id: user.discord_user_id,
-        slot: user.discord_user_id ? 1 : null,
-      })),
-    ),
-  );
-  return {
-    revision: 'ownership-review',
-    generated_at: source.updated_at,
-    expires_at: '2027-11-02T01:05:00Z',
-    sources: {
-      discord: source,
-      emby: source,
-      jellyfin: source,
-      stripe: { ...source, available: false, complete: false },
-    },
-    rows: [
-      {
-        id: `discord:${discordId}`,
-        member: { id: discordId, username: 'family_owner', roles: [] },
-        member_candidates: [],
-        customers: [],
-        confirmed_accounts: accounts.filter((account) => account.owner_discord_id === discordId),
-        suggestions: [],
-        gaps: [],
-        exception: null,
-        reliable: false,
-        conflict: null,
-      },
-    ],
-    accounts,
-    summary: { members: 1, unlinked_accounts: 3, suggestions: 0, gaps: 0, acknowledged: 0 },
-  };
-}
 function page(custom?: Api, values = settings) {
   const requests: { path: string; options?: ApiOptions }[] = [];
   const api =
@@ -135,27 +90,6 @@ function page(custom?: Api, values = settings) {
     (vi.fn(async (path: string, options?: ApiOptions) => {
       requests.push({ path, options });
       if (path === '/api/user-directory') return { users };
-      if (path.startsWith('/api/discord/members?'))
-        return {
-          members: [
-            {
-              id: discordId,
-              username: 'family_owner',
-              display_name: null,
-              nickname: null,
-              membership_active: false,
-            },
-          ],
-          truncated: false,
-        };
-      if (path === '/api/accounts/link') return {};
-      if (path === '/api/identity-review') return ownershipDirectory();
-      if (path === '/api/identity-review/apply')
-        return {
-          approved: 1,
-          roles: { status: 'not_configured', updated: 0, failed: 0 },
-          warnings: [],
-        };
       if (path === '/api/account-profiles') return {};
       if (path === '/api/accounts/access') return {};
       if (path === '/api/accounts/clone/review') {
@@ -211,6 +145,7 @@ function page(custom?: Api, values = settings) {
     }) as Api);
   const notify = vi.fn();
   const navigate = vi.fn();
+  const link = vi.fn();
   const created = vi.fn();
   return {
     ...render(
@@ -219,11 +154,13 @@ function page(custom?: Api, values = settings) {
         api={api}
         notify={notify}
         navigate={navigate}
+        onLinkJellyfin={link}
         created={created}
       />,
     ),
     requests,
     notify,
+    link,
     navigate,
     created,
   };
@@ -235,8 +172,6 @@ async function accountAction(name: string) {
     return screen.getByRole('tab', { name: 'Family & notes' });
   if (name.startsWith('Manage account access'))
     return screen.getByRole('tab', { name: 'Account access' });
-  if (name.startsWith('Link Discord owner'))
-    return screen.getByRole('tab', { name: 'Discord owner' });
   return screen.getByRole('button', { name });
 }
 function organization() {
@@ -612,7 +547,7 @@ describe('User directory and Discord organization', () => {
 
   it('shows standalone family accounts and filters server presence and access independently', async () => {
     page();
-    await accountAction('Link Discord owner for Child');
+    await screen.findByRole('button', { name: 'Manage Child' });
     expect(screen.queryByRole('button', { name: 'Link Discord owner for Admin' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Manage account access for Admin' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Family and owner notes for Admin' })).toBeNull();
@@ -964,57 +899,21 @@ describe('User directory and Discord organization', () => {
     },
   );
 
-  it('confirms existing account ownership inline for a non-paying member without lifecycle enrollment or billing', async () => {
-    const { requests, notify } = page();
-    fireEvent.click(await accountAction('Link Discord owner for Child'));
-    const dialog = screen.getByRole('dialog');
-    fireEvent.change(within(dialog).getByLabelText('Discord member'), {
-      target: { value: 'family_owner' },
-    });
-    fireEvent.click(await within(dialog).findByRole('button', { name: 'Select @family_owner' }));
-    expect(requests.filter((entry) => entry.options?.method)).toHaveLength(0);
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Review owner and accounts' }));
-    await within(dialog).findByLabelText('Jellyfin · Child');
-    expect(within(dialog).getByLabelText('Account slot for Jellyfin · Child')).toHaveProperty(
-      'value',
-      '2',
-    );
-    fireEvent.click(
-      within(dialog).getByRole('button', { name: 'Approve identity & update roles' }),
-    );
-    await waitFor(() => expect(requests.filter((entry) => entry.options?.method)).toHaveLength(1));
-    expect(notify).toHaveBeenCalled();
-    const mutations = requests.filter((entry) => entry.options?.method);
-    expect(mutations).toHaveLength(1);
-    expect(mutations[0].path).toBe('/api/identity-review/apply');
-    expect(mutations[0].options?.body).toEqual(
-      expect.objectContaining({
-        revision: 'ownership-review',
-        selections: [
-          expect.objectContaining({
-            discord_user_id: discordId,
-            stripe_customer_ids: [],
-            accounts: expect.arrayContaining([{ kind: 'jellyfin', id: 'jf-child', slot: 2 }]),
-          }),
-        ],
-      }),
-    );
-    expect(
-      requests.some(
-        (entry) =>
-          entry.path === '/api/accounts/link' ||
-          entry.path.startsWith('/api/memberships') ||
-          entry.path.startsWith('/api/user-mappings'),
-      ),
-    ).toBe(false);
+  it('routes an unowned Jellyfin account to Migrate without a second linking surface or mutations', async () => {
+    const { requests, link } = page();
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage Child' }));
+    expect(screen.queryByRole('tab', { name: 'Discord owner' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Link owner in Migrate' }));
+    expect(link).toHaveBeenCalledWith({ id: 'jf-child', name: 'Child' });
+    expect(requests.filter((entry) => entry.options?.method)).toEqual([]);
   });
 
   it('reuses the already confirmed owner instead of requiring another search or mapping', async () => {
     const { requests } = page();
     fireEvent.click(await screen.findByRole('button', { name: 'Manage Family' }));
     const dialog = screen.getByRole('dialog');
-    fireEvent.click(within(dialog).getByRole('tab', { name: 'Discord owner' }));
-    expect(within(dialog).getByText('Owner already confirmed')).toBeTruthy();
+    expect(within(dialog).queryByRole('tab', { name: 'Discord owner' })).toBeNull();
+    expect(within(dialog).getByText('@family_owner')).toBeTruthy();
     expect(within(dialog).queryByLabelText('Discord member')).toBeNull();
     expect(
       requests.filter(
@@ -1033,8 +932,8 @@ describe('User directory and Discord organization', () => {
     const dialog = screen.getByRole('dialog', { name: 'Manage Family' });
     expect(within(dialog).getByText('Linked Discord member')).toBeTruthy();
     expect(within(dialog).queryByText('Independent media account')).toBeNull();
-    fireEvent.click(within(dialog).getByRole('tab', { name: 'Discord owner' }));
-    expect(within(dialog).getByText(new RegExp(discordId))).toBeTruthy();
+    expect(within(dialog).queryByRole('tab', { name: 'Discord owner' })).toBeNull();
+    expect(within(dialog).queryByText(new RegExp(discordId))).toBeNull();
     expect(within(dialog).queryByLabelText('Discord member')).toBeNull();
     expect(api).toHaveBeenCalledTimes(1);
   });
@@ -1200,7 +1099,7 @@ describe('User directory and Discord organization', () => {
   it('highlights unlinked non-family accounts for review without proposing automatic disablement', async () => {
     page();
     await screen.findByText('1 user needs review');
-    expect(screen.getByText(/They will not be automatically disabled/)).toBeTruthy();
+    expect(screen.getByText(/Use Migrate to link owners/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Show users needing review' }));
     expect(screen.getByLabelText('Account review')).toHaveProperty('value', 'review');
     expect(screen.getByText('Child')).toBeTruthy();
@@ -1436,7 +1335,6 @@ describe('User directory and Discord organization', () => {
     const reviewed = {
       disabled: false,
       account_limit: 1,
-      expires_at: new Date(Date.now() + 300_000).toISOString(),
       accounts: [
         {
           kind: 'jellyfin',

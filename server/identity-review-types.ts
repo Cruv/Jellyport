@@ -3,6 +3,7 @@ export type IdentityMediaKind = 'emby' | 'jellyfin';
 export interface IdentityDiscordMember {
   id: string;
   username: string;
+  joined_at?: string;
   display_name?: string;
   nickname?: string;
   roles: string[];
@@ -77,7 +78,6 @@ export interface IdentitySourceStatus {
 export interface IdentityReviewSnapshot {
   revision: string;
   generated_at: string;
-  expires_at: string;
   sources: Record<'discord' | 'emby' | 'jellyfin' | 'stripe', IdentitySourceStatus>;
   rows: IdentityReviewRow[];
   accounts: IdentityAccount[];

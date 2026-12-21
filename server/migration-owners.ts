@@ -9,7 +9,34 @@ import { ServiceError } from './errors.js';
 import { parseAccountUsername } from './account-naming.js';
 import { nameKey } from './identity.js';
 
-export type MigrationOwnerSuggestion = { id: string; username: string; slot: number };
+export type MigrationOwnerSuggestion = {
+  id: string;
+  username: string;
+  slot: number;
+  joined_at?: string;
+};
+
+// Case folding detects conflicts (including expansions such as ß / ss).
+// A destination may inherit the server's spelling only for letter-case changes.
+export function migrationUsername(source: string, existing?: string) {
+  return existing &&
+    source.toLowerCase() === existing.toLowerCase() &&
+    nameKey(source) === nameKey(existing)
+    ? existing
+    : source;
+}
+
+// A first-seen or rejoined member cannot silently inherit an unowned history.
+// Once a plan exists the initial cohort is fixed, even across restarts.
+export function establishedMember(
+  member: IdentityDiscordMember,
+  initial?: ReadonlyMap<string, string>,
+) {
+  if (initial) return initial.get(member.id) === (member.joined_at ?? '');
+  return (
+    member.joined_at === undefined || Date.parse(member.joined_at) <= Date.now() - 24 * 60 * 60_000
+  );
+}
 
 export function discordUsernameIndex(members: IdentityDiscordMember[]) {
   const index = new Map<string, IdentityDiscordMember[]>();
@@ -24,7 +51,7 @@ export function discordUsernameIndex(members: IdentityDiscordMember[]) {
 
 // Full Discord usernames take precedence over household suffixes. Case folding
 // detects collisions but never turns a nickname or a variant into a proposal.
-function matchOwner(
+export function matchOwner(
   name: string,
   names: ReturnType<typeof discordUsernameIndex>,
   settings: Settings,
@@ -34,8 +61,8 @@ function matchOwner(
   if (!parsed || (!full && parsed.slot === 1)) return;
   const candidates = full ?? names.get(nameKey(parsed.base));
   if (candidates?.length !== 1 || candidates[0]!.username !== parsed.base) return;
-  const { id, username } = candidates[0]!;
-  return { id, username, slot: parsed.slot };
+  const { id, username, joined_at } = candidates[0]!;
+  return { id, username, slot: parsed.slot, ...(joined_at ? { joined_at } : {}) };
 }
 
 type Source = {
@@ -51,6 +78,8 @@ export async function migrationOwnerSuggestions(
   users: Source[],
   settings: Settings,
   signal?: AbortSignal,
+  initial?: ReadonlyMap<string, string>,
+  individuallyReviewedOwner?: string,
 ) {
   const result: Record<string, MigrationOwnerSuggestion> = Object.create(null);
   const candidates = users.filter((user) => !user.history_only && !user.discord_user_id);
@@ -65,7 +94,12 @@ export async function migrationOwnerSuggestions(
   const members = new Map(roster.members.map((member) => [member.id, member]));
   for (const user of candidates) {
     const suggestion = matchOwner(user.source_username, names, settings);
-    if (!suggestion) continue;
+    if (
+      !suggestion ||
+      (suggestion.id !== individuallyReviewedOwner &&
+        !establishedMember(members.get(suggestion.id)!, initial))
+    )
+      continue;
     const key = suggestion.id + ':' + suggestion.slot;
     slots.set(key, slots.has(key) ? null : user.source_user_id);
     result[user.source_user_id] = suggestion;
@@ -158,6 +192,7 @@ export async function confirmMigrationSuggestions(
       if (
         fresh?.id !== suggestion.id ||
         fresh.username !== suggestion.username ||
+        fresh.joined_at !== suggestion.joined_at ||
         fresh.slot !== suggestion.slot
       )
         throw new ServiceError('A suggested Discord owner changed. Refresh the migration.');

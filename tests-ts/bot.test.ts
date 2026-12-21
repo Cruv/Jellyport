@@ -1191,6 +1191,7 @@ describe('Explicit complete Discord identity roster', () => {
       nickname: 'Sailor',
     });
     const robot = member('24', 'robot', { bot: true });
+    Object.assign(recipient, { joinedAt: new Date('2026-02-15T00:00:00.000Z') });
     guild.members.list.mockResolvedValue(
       new Collection([
         ['22', recipient],
@@ -1201,10 +1202,17 @@ describe('Explicit complete Discord identity roster', () => {
     const roster = await manager.listIdentityMembers();
     expect(roster).toEqual({
       members: [
-        { id: '22', username: 'jlogan35', nickname: 'Display alias', roles: ['55'] },
+        {
+          id: '22',
+          username: 'jlogan35',
+          joined_at: '2026-02-15T00:00:00.000Z',
+          nickname: 'Display alias',
+          roles: ['55'],
+        },
         {
           id: '23',
           username: 'non_media_member',
+          joined_at: '',
           display_name: 'Social only',
           nickname: 'Sailor',
           roles: [],

@@ -3,11 +3,10 @@ import { StrictMode, type ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { WorkspaceDraftProvider, useWorkspaceDraftState } from './workspace-drafts';
-import UserMappingsPage from './UserMappingsPage';
 import AccountRolesPage from './AccountRolesPage';
 import MembershipsPage from './MembershipsPage';
 import UserDirectoryPage from './UserDirectoryPage';
-import type { Api, ApiOptions, Settings, UserMapping, Users } from './types';
+import type { Api, ApiOptions, Settings, Users } from './types';
 
 afterEach(() => {
   cleanup();
@@ -87,16 +86,6 @@ const users: Users = {
     { Id: 'j-template', Name: 'Template', Policy: { IsAdministrator: false, IsDisabled: false } },
   ],
 };
-const mapping: UserMapping = {
-  id: 'mapping-one',
-  source_user_id: 'e-complex',
-  source_username: 'Complex Source !',
-  target_user_id: 'j-target',
-  target_username: 'Simplified',
-  discord_user_id: null,
-  discord_username: null,
-  revision: 'mapping-revision',
-};
 const parameters = {
   policy: { EnableRemoteAccess: false },
   configuration: { AudioLanguagePreference: 'en' },
@@ -158,10 +147,8 @@ function dependencies() {
         warnings: [],
         policy_only: true,
         review_token: 'synthetic-draft-review',
-        expires_at: new Date(Date.now() + 300000).toISOString(),
       };
     }
-    if (path === '/api/user-mappings') return { mappings: [] };
     if (path === '/api/user-directory') return { users: [] };
     if (path === '/api/discord/tag-roles')
       return {
@@ -186,34 +173,6 @@ function dependencies() {
 }
 
 describe('editor drafts across page unmount and refresh', () => {
-  it('restores mapping input but never restores a remove confirmation, and explicit cancel clears the remembered editor', async () => {
-    window.history.replaceState(null, '', '#/mappings');
-    const p = dependencies();
-    const view = workspace(<UserMappingsPage mappings={[mapping]} users={users} {...p} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Edit mapping for Complex Source !' }));
-    fireEvent.change(screen.getByLabelText(/Discord username/), {
-      target: { value: 'synthetic.private.draft' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Remove mapping for Complex Source !' }));
-    expect(screen.getByRole('dialog')).toBeTruthy();
-    act(() => view.hide());
-    act(() => view.show());
-    expect(screen.queryByRole('dialog')).toBeNull();
-    expect(screen.getByLabelText(/Discord username/)).toHaveProperty(
-      'value',
-      'synthetic.private.draft',
-    );
-    expect(screen.getByLabelText('Emby account')).toHaveProperty('value', 'e-complex');
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel edit' }));
-    act(() => view.hide());
-    act(() => view.show());
-    fireEvent.click(screen.getByRole('tab', { name: 'Add mapping' }));
-    expect(screen.getByLabelText('Emby account')).toHaveProperty('value', '');
-    expect(screen.getByLabelText(/Discord username/)).toHaveProperty('value', '');
-    expect(p.requests.filter(({ options }) => options?.method)).toEqual([]);
-    expect(window.location.hash).not.toContain('synthetic.private');
-  });
-
   it('restores copied role parameters and dirty metadata while a fresh server revision still blocks application', async () => {
     window.history.replaceState(null, '', '#/roles');
     const p = dependencies();

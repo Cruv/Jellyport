@@ -185,17 +185,20 @@ test('the isolated demo shows Discord members and billing with usable media acco
   page,
 }) => {
   await page.goto('/');
-  await navigate(page, 'Memberships');
-  await expect(page.getByText('3 Discord members', { exact: true })).toBeVisible();
-  await page.getByRole('searchbox', { name: 'Find people or accounts' }).fill('crew_owner');
+  await navigate(page, 'Migrate users');
+  await page.getByRole('button', { name: 'Discord members', exact: true }).click();
+  await expect(page.getByRole('button', { name: /^Access exception for / })).toHaveCount(3);
+  await page.getByRole('searchbox', { name: 'Search Discord members' }).fill('crew_owner');
   await expect(page.getByText('@crew_owner', { exact: true })).toBeVisible();
-  await expect(page.getByText(/Stripe: Synthetic crew owner/)).toBeVisible();
   await expectContainedLayout(page);
   await navigate(page, 'Settings');
   await page.getByRole('tab', { name: 'Stripe', exact: true }).click();
   await expect(page.getByText('Simulated subscriptions', { exact: true })).toBeVisible();
   await page.getByRole('tab', { name: 'Review links' }).click();
   await expect(page.getByText('Synthetic new member', { exact: true })).toBeVisible();
+  await page.getByRole('combobox', { name: 'Identity links' }).selectOption('linked');
+  const crew = page.getByRole('article').filter({ hasText: 'Synthetic crew owner' });
+  await expect(crew).toContainText('@crew_owner');
   await expectContainedLayout(page);
   await navigate(page, 'Users');
   await page.getByRole('searchbox', { name: 'Search users' }).fill('alex');

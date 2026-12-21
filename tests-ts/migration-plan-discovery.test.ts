@@ -161,6 +161,33 @@ it('builds the entire plan in one roster pass, isolating bad rows without readin
   expect(await f.discover()).toEqual(plan);
 });
 
+it('keeps a newcomer found after first discovery out of bulk approval across restarts', async () => {
+  const members = [discord('established', '110001')];
+  const f = fixture(['guest03', 'established'], members);
+  const first = await f.discover();
+  expect(first.rows.find((row) => row.source_username === 'guest03')?.owner).toBeNull();
+  const joined_at = new Date(Date.now() - 24 * 60 * 60_000).toISOString();
+  members.push({ ...discord('guest03', '110002'), joined_at });
+  const second = await f.discover();
+  expect(second.rows.find((row) => row.source_username === 'established')?.confidence).toBe('high');
+  expect(second.rows.find((row) => row.source_username === 'guest03')).toMatchObject({
+    confidence: 'exception',
+    owner: { id: '110002', joined_at },
+  });
+  await f.restart();
+  expect(await f.discover()).toEqual(second);
+});
+
+it('never promotes duplicate or Unicode-expanded name conflicts as case-only matches', async () => {
+  const f = fixture(['storm', 'strasse']);
+  f.servers.users.jellyfin.push(
+    account('Storm', 'j-one'),
+    account('STORM', 'j-two'),
+    account('Straße', 'j-three'),
+  );
+  expect((await f.discover()).rows.every((r) => r.confidence === 'blocked')).toBe(true);
+});
+
 it('distinguishes actual usernames and entitled slots from variants, nicknames, display names and collisions', async () => {
   const members = [
     discord('crew', '110001'),
@@ -214,6 +241,9 @@ it('distinguishes actual usernames and entitled slots from variants, nicknames, 
   });
   for (const name of ['Shared', 'newbie_2'])
     expect(rows[name]).toMatchObject({ confidence: 'exception', owner: null, basis: 'none' });
+  expect(rows.newbie_2?.reason).toEqual(
+    '@newbie has 1 covered account. Edit to choose another owner.',
+  );
   expect(rows.river).toMatchObject({ confidence: 'high', basis: 'jellyfin', owner: null });
   members[0]!.roles = [];
   expect((await byName()).crew_2).toMatchObject({ confidence: 'exception', owner: null });

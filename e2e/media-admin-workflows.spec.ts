@@ -107,12 +107,23 @@ test('saving an exact destination mapping is reflected in migration review witho
 }) => {
   const before = structuredClone(admin.servers.users.jellyfin);
   await page.goto('/#/mappings');
-  await page.getByRole('tab', { name: 'Add mapping', exact: true }).click();
-  await page.getByRole('combobox', { name: 'Emby account', exact: true }).selectOption('e-alex');
-  await page
+  await expect.poll(() => new URL(page.url()).hash).toBe('#/migrate');
+  const edit = page.getByRole('button', { name: 'Edit migration for alex', exact: true });
+  await edit.focus();
+  await page.keyboard.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Edit alex', exact: true });
+  const custom = dialog.getByRole('textbox', { name: 'New Jellyfin username', exact: true });
+  await custom.fill('synthetic_private_draft');
+  expect(new URL(page.url()).hash).toBe('#/migrate');
+  await page.reload();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await edit.click();
+  await expect(custom).toHaveValue('alex');
+  await dialog
     .getByRole('combobox', { name: 'Jellyfin destination', exact: true })
     .selectOption('j-river');
-  await page.getByRole('button', { name: 'Save mapping', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
   const saved = await admin.client.get('/api/user-mappings');
   await expect
     .poll(async () => (await (await admin.client.get('/api/user-mappings')).json()).mappings.length)
@@ -123,7 +134,7 @@ test('saving an exact destination mapping is reflected in migration review witho
     target_user_id: 'j-river',
     target_username: 'river',
   });
-  await navigate(page, 'Migrate users');
+  await page.reload();
   await page.getByRole('checkbox', { name: 'Use saved Emby snapshot', exact: true }).uncheck();
   await page.getByRole('checkbox', { name: 'Select alex', exact: true }).check();
   await page.getByRole('button', { name: 'Preview migration (1)', exact: true }).click();

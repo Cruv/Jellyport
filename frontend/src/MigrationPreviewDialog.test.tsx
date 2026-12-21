@@ -53,6 +53,7 @@ const candidates = [
 function setup(
   users: PreviewUser[],
   options: {
+    occupied?: number[];
     saved?: SavedMigration;
     pending?: boolean;
     respond?: (path: string, body: unknown) => Promise<unknown>;
@@ -62,7 +63,14 @@ function setup(
     if (path === '/api/users') return { jellyfin: candidates, template_user_id: 'template' };
     if (path.startsWith('/api/discord/members?'))
       return {
-        members: [{ id: owner, username: 'crew_owner', membership_active: true }],
+        members: [
+          {
+            id: owner,
+            username: 'crew_owner',
+            membership_active: true,
+            occupied_slots: options.occupied,
+          },
+        ],
         truncated: false,
       };
     if (options.respond) return options.respond(path, init?.body);
@@ -257,4 +265,22 @@ it('never promotes a vanished username suggestion to a manual approval on resume
       { ...binding, users: [row] },
     ).reset,
   ).toBe(false);
+});
+
+it('F-7 suggests the two remaining slots on the first household submit', async () => {
+  const { values, start, startMigration } = setup(
+    ['kid_ava', 'kid_ben'].map((name) => ({
+      ...row,
+      source_user_id: name,
+      source_username: name,
+      username: name,
+      owner_search: undefined,
+    })),
+    { occupied: [1] },
+  );
+  fireEvent.change(screen.getByLabelText('Discord owner'), { target: { value: 'crew_owner' } });
+  fireEvent.click(await screen.findByRole('button', { name: 'Select @crew_owner' }));
+  expect([values().get('slot-kid_ava'), values().get('slot-kid_ben')]).toEqual(['2', '3']);
+  fireEvent.click(start);
+  expect(startMigration).toHaveBeenCalledOnce();
 });

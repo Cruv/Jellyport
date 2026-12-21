@@ -260,6 +260,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
   const workflowReadiness = new WorkflowReadiness(service);
   const workflowReviews = new WorkflowReviews<ReviewedMembershipWorkflow>();
   const householdAccessReviews = new WorkflowReviews<ReviewedHouseholdAccess>();
+  const priceReviews = new WorkflowReviews<string>();
   const acceptingPreviews = new Set<string>();
   const previewContext = () =>
     createHash('sha256')
@@ -388,6 +389,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     cloneReviews.cancelOwner(sid);
     workflowReviews.cancelOwner(sid);
     householdAccessReviews.cancelOwner(sid);
+    priceReviews.cancelOwner(sid);
+    discordAuthorityReviews.cancelOwner(sid);
     authenticatedSessions.delete(sid);
     anonymousSessions.delete(sid);
     const owned = addresses.get(value.address);
@@ -2939,6 +2942,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     stripe,
     demo,
     discordAuthorityReviews,
+    priceReviews,
     (request) => {
       if (!session(request)?.authenticated || !request.cookies[COOKIE])
         throw new JellyfinAuthError('Sign in again to review Stripe price changes.', 401);

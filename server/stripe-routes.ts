@@ -8,13 +8,12 @@ import type {
 } from './stripe-integration.js';
 import type { DiscordAuthorityReviews, Household } from './discord-authority-routes.js';
 import { ServiceError } from './errors.js';
-import { WorkflowReviews } from './workflow-reviews.js';
+import type { WorkflowReviews } from './workflow-reviews.js';
 import { discordAuthority } from './discord-authority.js';
 
 export interface StripePriceReview extends Omit<StripePriceTierImpact, 'affected'> {
   affected: Array<Household & { price_ids: string[] }>;
   review_token: string;
-  expires_at: string;
 }
 
 /** Uses the central administrator/CSRF hooks. Billing details never have a public route. */
@@ -23,6 +22,7 @@ export function registerStripeRoutes(
   stripe: StripeIntegration,
   demo: boolean,
   authority: DiscordAuthorityReviews,
+  priceReviews: WorkflowReviews<string>,
   reviewOwner: (request: FastifyRequest) => string,
   listCleanupRoles: () => Promise<{
     roles: Array<{ id: string; name: string; manageable: boolean }>;
@@ -46,7 +46,6 @@ export function registerStripeRoutes(
       },
     },
   };
-  const priceReviews = new WorkflowReviews<string>();
   const priceReviewScope = 'stripe-price-change';
   const reviewedImpact = (impact: StripePriceTierImpact) => {
     const { store } = authority.service;

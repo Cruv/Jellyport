@@ -261,11 +261,14 @@ export function ProposedAccount({ row }: { row: MigrationPlanRow }) {
       </small>
       {row.owner && !row.without_owner ? (
         <span>
-          Discord {row.owner.username ? '@' + row.owner.username : row.owner.id} · Slot{' '}
+          Discord {row.owner.username ? '@' + row.owner.username : 'member'} · Account{' '}
           {row.owner.slot}
         </span>
       ) : (
         <span>No Discord owner</span>
+      )}
+      {row.owner?.joined_at && row.confidence === 'exception' && (
+        <small>Joined Discord {new Date(row.owner.joined_at).toLocaleDateString()}</small>
       )}
       {!row.without_owner && !['none', 'jellyfin'].includes(row.basis) && (
         <small>{basis[row.basis]}</small>
@@ -280,7 +283,7 @@ export function PlanDecision({
   disabled,
   ready,
   useSnapshots,
-  previewOne,
+  edit,
   openJob,
 }: {
   row: MigrationPlanRow;
@@ -288,7 +291,7 @@ export function PlanDecision({
   disabled: boolean;
   ready: boolean;
   useSnapshots: boolean;
-  previewOne?: () => void;
+  edit?: () => void;
   openJob?: (id: string) => void;
 }) {
   const item = group(row);
@@ -322,6 +325,16 @@ export function PlanDecision({
           Open operation
         </button>
       )}
+      {row.decision === 'accepted' && edit && (
+        <button
+          className="text-button"
+          aria-label={`Edit migration for ${row.source_username}`}
+          onClick={edit}
+          disabled={disabled}
+        >
+          Edit
+        </button>
+      )}
       {row.decision === 'skipped' && (
         <button
           className="text-button"
@@ -344,12 +357,12 @@ export function PlanDecision({
               Approve
             </button>
           )}
-          {!blocked && item === 'exceptions' && previewOne && (
+          {edit && (
             <button
               className="text-button"
               aria-label={`Edit migration for ${row.source_username}`}
-              onClick={previewOne}
-              disabled={disabled || !ready}
+              onClick={edit}
+              disabled={disabled}
             >
               Edit
             </button>

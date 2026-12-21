@@ -1,10 +1,8 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { useRouteTab } from './routing';
 import { useWorkspaceDraftState } from './workspace-drafts';
 import { Callout, Empty, Heading, Icon, Loading, Modal } from './components';
 import { Pagination, TabPanel, Tabs, usePagination } from './ui-layout';
-import DiscordMemberPicker from './DiscordMemberPicker';
-import { MemberIdentityAccountReview } from './IdentityReviewPanel';
 import WorkflowRequirements, { useWorkflowAction } from './WorkflowRequirements';
 import AccountCloneDialog, {
   AccountRenameDialog,
@@ -17,7 +15,6 @@ import type {
   Api,
   DirectoryAccount,
   DirectoryUser,
-  DiscordMember,
   DiscordTagPreview,
   DiscordTagRole,
   Job,
@@ -164,6 +161,7 @@ export default function UserDirectoryPage({
   navigate,
   created,
   onMigrate,
+  onLinkJellyfin,
   onMembership,
 }: {
   settings: Settings;
@@ -172,6 +170,7 @@ export default function UserDirectoryPage({
   navigate: (page: Page) => void;
   created?: (job: Job) => void;
   onMigrate?: (sourceIds: string[]) => void;
+  onLinkJellyfin?: (account: { id: string; name: string }) => void;
   onMembership?: (member: { id: string; username: string }) => void;
 }) {
   const workspaceFormId = useId();
@@ -212,9 +211,6 @@ export default function UserDirectoryPage({
   const [cloneReview, setCloneReview] = useState<AccountCloneReview | null>(null);
   const [renaming, setRenaming] = useState<DirectoryUser | null>(null);
   const [renameRecovery, setRenameRecovery] = useState<AccountRenameRecovery | undefined>();
-  const [linking, setLinking] = useState<DirectoryUser | null>(null);
-  const [member, setMember] = useState<DiscordMember | null>(null);
-  const [ownerReviewing, setOwnerReviewing] = useState(false);
   const [organizer, setOrganizer] = useState(false);
   const [roles, setRoles] = useState<DiscordTagRole[]>([]);
   const [rolesLoaded, setRolesLoaded] = useState(false);
@@ -259,7 +255,6 @@ export default function UserDirectoryPage({
     setCloneReview(null);
     setRenaming(null);
     setRenameRecovery(undefined);
-    setLinking(null);
     setPreview(null);
     profileDrafts.current.clear();
     accessDrafts.current.clear();
@@ -337,7 +332,7 @@ export default function UserDirectoryPage({
       if (mounted.current) setBusy(false);
     }
   }
-  const workspaceUser = accessReview || editing || linking;
+  const workspaceUser = accessReview || editing;
   const linkedAccessOwner = accessReview?.discord_user_id;
   const workspaceAccounts = workspaceUser ? profileAccounts(workspaceUser) : [];
   const selectedWorkspaceAccount = workspaceAccounts.find((item) => item.key === workspaceTarget);
@@ -356,15 +351,7 @@ export default function UserDirectoryPage({
   const accountAction =
     selectedWorkspaceAccount?.kind === 'emby' ? 'account_access_emby' : 'account_access_jellyfin';
   const accountReadiness = useWorkflowAction(accountAction);
-  const identityReadiness = useWorkflowAction('identity_review');
   const jellyfinReadiness = useWorkflowAction('account_access_jellyfin');
-  const ownerInitialAccounts = useMemo(
-    () =>
-      selectedWorkspaceAccount
-        ? [{ kind: selectedWorkspaceAccount.kind, id: selectedWorkspaceAccount.account.id }]
-        : [],
-    [selectedWorkspaceAccount?.key],
-  );
   function closeWorkspace() {
     if (busy) return;
     clearWorkspace();
@@ -373,9 +360,6 @@ export default function UserDirectoryPage({
     setAccessReview(null);
     setHouseholdAccessPlan(null);
     setEditing(null);
-    setLinking(null);
-    setOwnerReviewing(false);
-    setMember(null);
     profileDrafts.current.clear();
     accessDrafts.current.clear();
     setError('');
@@ -386,20 +370,6 @@ export default function UserDirectoryPage({
         ? profileAccounts(user).find((item) => item.key === workspaceTarget)
         : undefined) || profileAccounts(user)[0]
     );
-  }
-  function openLink(user: DirectoryUser) {
-    const account = selectedAccount(user);
-    if (!account) return;
-    const sameWorkspace = workspaceUser?.id === user.id;
-    setAccessReview(null);
-    setEditing(null);
-    setLinking(user);
-    setWorkspaceTarget(account.key);
-    if (!sameWorkspace) {
-      setOwnerReviewing(false);
-      setMember(null);
-    }
-    setError('');
   }
   function selectProfile(target: ProfileAccount) {
     const draft = profileDrafts.current.get(target.key);
@@ -421,7 +391,6 @@ export default function UserDirectoryPage({
     const account = selectedAccount(user);
     if (!account) return;
     setAccessReview(null);
-    setLinking(null);
     setEditing(user);
     selectProfile(account);
     setError('');
@@ -453,7 +422,6 @@ export default function UserDirectoryPage({
     const target = selectedAccount(user);
     if (!target) return;
     setEditing(null);
-    setLinking(null);
     setAccessReview(user);
     setWorkspaceTarget(target.key);
     setAccessDisabled(accessDrafts.current.get(target.key) ?? !target.account.disabled);
@@ -713,7 +681,7 @@ export default function UserDirectoryPage({
     <div className="page-stack">
       <Heading
         title="Users"
-        description="Find a person once, then manage their accounts, access, and ownership in one place."
+        description="Manage accounts, access and Family settings."
         actions={
           <>
             <button
@@ -742,7 +710,7 @@ export default function UserDirectoryPage({
           setSection(value);
         }}
       />
-      {error && !linking && !editing && !accessReview && !cloning && !renaming && (
+      {error && !editing && !accessReview && !cloning && !renaming && (
         <div className="error-block" role="alert">
           {error}
         </div>
@@ -759,8 +727,7 @@ export default function UserDirectoryPage({
             icon="warning"
             title={`${reviewCount} ${reviewCount === 1 ? 'user needs' : 'users need'} review`}
           >
-            Confirm an owner or Family flag when appropriate. Account access can be managed now.
-            They will not be automatically disabled.{' '}
+            Use Migrate to link owners or mark a Family account here.{' '}
             <button className="text-button" onClick={() => setReview('review')}>
               Show users needing review
             </button>
@@ -786,10 +753,7 @@ export default function UserDirectoryPage({
           <div className="panel-header">
             <div>
               <h2>User directory</h2>
-              <p>
-                Manage account access directly. Discord ownership and membership are separate,
-                optional steps.
-              </p>
+              <p>Select a person to manage access across their accounts.</p>
             </div>
             {!loading && <span className="status">{users.length} users</span>}
           </div>
@@ -1317,14 +1281,12 @@ export default function UserDirectoryPage({
             label="Account workspace sections"
             tabs={[
               { id: 'access', label: 'Account access' },
-              { id: 'owner', label: 'Discord owner' },
               { id: 'profile', label: 'Family & notes' },
             ]}
-            value={accessReview ? 'access' : linking ? 'owner' : 'profile'}
+            value={accessReview ? 'access' : 'profile'}
             onChange={(value) => {
               if (busy) return;
               if (value === 'access') openAccessReview(workspaceUser);
-              else if (value === 'owner') openLink(workspaceUser);
               else openProfile(workspaceUser);
             }}
           />
@@ -1467,113 +1429,8 @@ export default function UserDirectoryPage({
               )}
             </form>
           )}
-          {linking && (
-            <div className="form-stack">
-              <div className="field">
-                <label htmlFor="directory-owner-account">Media account</label>
-                <select
-                  id="directory-owner-account"
-                  value={workspaceTarget}
-                  disabled={busy || ownerReviewing}
-                  onChange={(event) => setWorkspaceTarget(event.target.value)}
-                >
-                  {workspaceAccounts.map((account) => (
-                    <option key={account.key} value={account.key}>
-                      {account.kind === 'jellyfin' ? 'Jellyfin' : 'Emby'}: {account.account.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              {linking?.discord_user_id ? (
-                <Callout title="Owner already confirmed">
-                  <p>
-                    @{linking.discord_username || linking.discord_user_id} owns these linked
-                    accounts. Existing links are reused for account and membership actions.
-                  </p>
-                  {onMembership && (
-                    <button
-                      className="btn"
-                      type="button"
-                      disabled={busy}
-                      onClick={() => {
-                        const owner = {
-                          id: linking.discord_user_id!,
-                          username: linking.discord_username || linking.discord_user_id!,
-                        };
-                        closeWorkspace();
-                        onMembership(owner);
-                      }}
-                    >
-                      Manage this member’s access policy
-                    </button>
-                  )}
-                </Callout>
-              ) : !settings.discord_enabled ? (
-                <Callout title="Discord is optional for account management">
-                  Enable, disable, rename, clone, or flag this account as Family without linking
-                  Discord. Connect the bot when you want member ownership or message delivery.
-                  <WorkflowRequirements action="identity_review" compact />
-                </Callout>
-              ) : ownerReviewing && member && selectedWorkspaceAccount ? (
-                <>
-                  <WorkflowRequirements action="identity_review" compact />
-                  <MemberIdentityAccountReview
-                    api={api}
-                    notify={notify}
-                    active={identityReadiness.ready}
-                    member={member}
-                    initialAccounts={ownerInitialAccounts}
-                    onBusyChange={setBusy}
-                    onCancel={() => setOwnerReviewing(false)}
-                    onApplied={() => {
-                      setLinking(null);
-                      setOwnerReviewing(false);
-                      setMember(null);
-                      void reload();
-                    }}
-                  />
-                </>
-              ) : (
-                <>
-                  <Callout title="Confirm ownership once">
-                    Associate existing media accounts with a Discord member. This step does not
-                    require a paid subscription, create an account, or opt anyone into Jellyfin.
-                  </Callout>
-                  <WorkflowRequirements action="identity_review" compact />
-                  <DiscordMemberPicker
-                    api={api}
-                    value={member}
-                    onChange={setMember}
-                    suggestedQuery={selectedWorkspaceAccount?.account.name}
-                    autoSearch
-                    allowInactive
-                    disabled={busy || !identityReadiness.ready}
-                  />
-                  <div className="form-actions">
-                    <button className="btn" type="button" disabled={busy} onClick={closeWorkspace}>
-                      Close
-                    </button>
-                    <button
-                      className="btn btn-primary"
-                      type="button"
-                      disabled={
-                        busy || !identityReadiness.ready || !member || !selectedWorkspaceAccount
-                      }
-                      onClick={() => setOwnerReviewing(true)}
-                    >
-                      Review owner and accounts
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
-          )}
           <div className="person-workspace-tools">
             <h3>More for this person</h3>
-            {linking &&
-              (workspaceCloneAccounts.length > 0 || workspaceRenameAccounts.length > 0) && (
-                <WorkflowRequirements action="account_access_jellyfin" compact />
-              )}
             <div className="person-workspace-actions">
               {created && workspaceCloneAccounts.length > 0 && (
                 <button
@@ -1631,6 +1488,24 @@ export default function UserDirectoryPage({
                   Migrate played status
                 </button>
               )}
+              {onLinkJellyfin &&
+                settings.discord_enabled &&
+                !workspaceUser.discord_user_id &&
+                selectedWorkspaceAccount?.kind === 'jellyfin' &&
+                !selectedWorkspaceAccount.account.protected && (
+                  <button
+                    className="btn"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      const { id, name } = selectedWorkspaceAccount.account;
+                      closeWorkspace();
+                      onLinkJellyfin({ id, name });
+                    }}
+                  >
+                    Link owner in Migrate
+                  </button>
+                )}
               {onMembership && workspaceUser.discord_user_id && (
                 <button
                   className="btn"
@@ -1639,7 +1514,10 @@ export default function UserDirectoryPage({
                   onClick={() => {
                     const member = {
                       id: workspaceUser.discord_user_id!,
-                      username: workspaceUser.discord_username || workspaceUser.discord_user_id!,
+                      username:
+                        workspaceUser.discord_username ||
+                        workspaceAccounts[0]?.account.name ||
+                        'Linked member',
                     };
                     closeWorkspace();
                     onMembership(member);

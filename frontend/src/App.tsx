@@ -30,7 +30,6 @@ import SettingsPage from './SettingsPage';
 import BotMessageHistoryPanel, { DiscordDeliverySummary } from './BotMessageHistoryPanel';
 import AuthScreen from './AuthScreen';
 import ChangelogDialog from './ChangelogDialog';
-import UserMappingsPage from './UserMappingsPage';
 import MigrationPreviewDialog from './MigrationPreviewDialog';
 import {
   SavedMigrationBanner,
@@ -70,7 +69,6 @@ import {
   type Settings,
   type SubscriptionEvent,
   type Users,
-  type UserMapping,
   type SourceSnapshotStatus,
   type HistoryCleanupResult,
 } from './types';
@@ -81,7 +79,6 @@ const pages: Record<Page, { title: string; icon: string }> = {
   overview: { title: 'Overview', icon: 'grid' },
   users: { title: 'Users', icon: 'users' },
   migrate: { title: 'Migrate users', icon: 'migrate' },
-  mappings: { title: 'User mappings', icon: 'link' },
   roles: { title: 'Account roles', icon: 'shield' },
   accounts: { title: 'Create account', icon: 'userPlus' },
   memberships: { title: 'Memberships', icon: 'discord' },
@@ -92,7 +89,7 @@ const pages: Record<Page, { title: string; icon: string }> = {
 const navigationGroups: { title: string; pages: Page[] }[] = [
   { title: 'People & access', pages: ['users', 'memberships'] },
   { title: 'Tasks', pages: ['overview', 'migrate', 'accounts', 'activity'] },
-  { title: 'Configuration', pages: ['roles', 'mappings', 'settings'] },
+  { title: 'Configuration', pages: ['roles', 'settings'] },
 ];
 
 function accountMessage(credential: Credential): string {
@@ -243,7 +240,6 @@ export default function App() {
   const migrationRosterVersion = useRef(0);
   const [migrationRosterPending, setMigrationRosterPending] = useState(false);
   const [migrationRosterError, setMigrationRosterError] = useState('');
-  const [mappings, setMappings] = useState<UserMapping[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [activityFilter, setActivityFilter] = useState<
     Omit<ActivityFilter, 'pageSize'> & { pageSize?: number }
@@ -368,6 +364,7 @@ export default function App() {
   const [pollPaused, setPollPaused] = useState(false);
   const settingsSaveOwner = useRef<symbol | null>(null);
   const [settingsSavePending, setSettingsSavePending] = useState(false);
+  const [jellyfinHandoff, setJellyfinHandoff] = useState<{ id: string; name: string }>();
   const [memberHandoff, setMemberHandoff] = useState<{
     id: string;
     username: string;
@@ -459,8 +456,8 @@ export default function App() {
     migrationRosterVersion.current++;
     setMigrationRosterPending(false);
     setMigrationRosterError('');
-    setMappings([]);
     setMemberHandoff(undefined);
+    setJellyfinHandoff(undefined);
     setSettings(null);
     settingsSaveOwner.current = null;
     setSettingsSavePending(false);
@@ -714,17 +711,6 @@ export default function App() {
             setUsers(listed);
             setSettings(configuration);
           }
-        } else if (target === 'mappings') {
-          const [value, listed, configuration] = await Promise.all([
-            api<{ mappings: UserMapping[] }>('/api/user-mappings'),
-            api<Users>('/api/users'),
-            api<Settings>('/api/settings'),
-          ]);
-          if (version === loadVersion.current) {
-            setMappings(value.mappings || []);
-            setUsers(listed);
-            setSettings(configuration);
-          }
         } else if (target === 'memberships' || target === 'users') {
           const value = await api<Settings>('/api/settings');
           if (version === loadVersion.current) setSettings(value);
@@ -821,7 +807,10 @@ export default function App() {
   useEffect(() => {
     if (previousRoute.current === routeHash) return;
     previousRoute.current = routeHash;
-    if (page !== 'migrate') cancelPreview();
+    if (page !== 'migrate') {
+      cancelPreview();
+      setJellyfinHandoff(undefined);
+    }
     closeDialog();
     setMobileOpen(false);
   }, [routeHash, page, cancelPreview, closeDialog]);
@@ -1659,6 +1648,8 @@ export default function App() {
         )}
         <MigratePage
           api={api}
+          initialJellyfin={jellyfinHandoff}
+          onJellyfinConsumed={() => setJellyfinHandoff(undefined)}
           openJob={openJob}
           dialogOpen={!!dialog}
           sourceReady={sourceDefaults === 'ready' || sourceChosen.current}
@@ -1680,18 +1671,6 @@ export default function App() {
         />
       </>
     );
-  else if (page === 'mappings')
-    content = (
-      <UserMappingsPage
-        mappings={mappings}
-        users={users}
-        templateUserId={settings?.template_user_id}
-        accountNaming={settings ?? {}}
-        api={api}
-        notify={notify}
-        refresh={(manual) => load('mappings', manual)}
-      />
-    );
   else if (page === 'roles')
     content = (
       <AccountRolesPage
@@ -1711,6 +1690,10 @@ export default function App() {
         notify={notify}
         navigate={navigate}
         created={created}
+        onLinkJellyfin={(account) => {
+          setJellyfinHandoff(account);
+          navigate('migrate');
+        }}
         onMigrate={(ids) => {
           setSelected(new Set(ids));
           navigate('migrate');

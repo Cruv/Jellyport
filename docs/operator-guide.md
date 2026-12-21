@@ -127,44 +127,22 @@ Played-state migration can use saved history. It validates current source identi
 
 ### Map accounts with different usernames
 
-1. Open **User mappings** and choose the source Emby account.
+1. Open **Migrate users** and select **Edit** on the Emby account.
 2. Select an existing enabled Jellyfin account, or enter the simplified username for a new account. Selecting an existing account preserves its username and password.
-3. With the bot connected, search for the Discord member by username or server nickname and select the result. Jellyport fills in their actual username and Discord ID automatically. Check the actual `@username` when several members have similar names. Advanced details retain a manual username label or ID fallback.
+3. With the bot connected, search for the Discord member by username or server nickname and select the result. Jellyport fills in their actual username and Discord ID automatically. Check the actual `@username` when several members have similar names. Discord nicknames and display names require individual approval.
 4. Save, then review the migration preview. It shows the source and destination names and any verified Discord recipient.
 
 Mappings are encrypted and scoped to the configured servers. Each source and destination account has one mapping; a verified Discord owner can have a separate mapping for each account slot, from 1 to 3. Choose the slot when mapping secondary accounts, including simplified names. Queued work pins its mapping revision and refuses changed mappings. A created destination is pinned by Jellyfin ID so a replacement account cannot silently receive another user's data. Discord names alone are labels; verified IDs and durable account links drive automation. Saving a mapping does not itself change an account or send a message. The migration preview fixes the recipient for a saved mapping; edit that mapping to choose a different member.
 
 ## Manage memberships and access gaps
 
-**Memberships** combines identity review, account access policy, and incoming
-subscription events in one workspace:
+**Migrate users** is where you connect people to accounts. The plan shows exact Discord usernames and eligible numbered accounts. An existing Jellyfin account differing only by letter case keeps its exact name and ID. A recent Discord join matching an unowned Emby account appears separately with its join date. Review those people individually.
 
-- **Identity & gaps** lists Discord members, Stripe customers and existing media
-  accounts, including people with no media account. Refresh the review, inspect
-  suggested associations, select the rows you verified, and approve them in bulk.
-  Ambiguous names and conflicting ownership require individual review. Stripe
-  statuses and Discord membership are observations, not proof of paid-through access.
-- **Accounts & access** saves paid or complimentary allowances. New memberships
-  leave **Enable Jellyfin account provisioning** off. An Emby-only or non-media
-  member can be managed without creating a Jellyfin account. Enabling the option
-  still requires a separate account-change review before provisioning.
-- **Events** contains the former Subscriptions queue, with Needs review, Processed
-  and All events views. Old Subscriptions bookmarks open this tab.
+- Choose **Edit** on an Emby row for a different name or owner. **Link Emby only** records ownership alone. **Approve** starts migration.
+- For a Jellyfin account with no Emby history, choose **Jellyfin accounts** and **Edit owner**.
+- Under **Discord members**, use **Access exception** to save or remove an approved exception with a private note. The exception protects the member from automatic Discord expiry. Account-specific Family flags and complimentary membership policies stay in effect.
 
-Approving an identity review confirms only the selected existing accounts. It
-never creates accounts, migrates history or changes passwords. Organization roles
-are synchronized after approval when configured; a failed role update remains
-visible for retry. Existing Stripe links also appear in this review so their media
-accounts can be confirmed without recreating the billing link.
-
-Access-gap filters help find active subscription records with no confirmed media
-or Discord access, media owners without observed active subscriptions, and Discord
-members with no media accounts. Review source freshness and completeness before
-acting. A saved **non-media**, **complimentary**, or **approved** exception records
-your approval with a private note; it is a review annotation and does not grant,
-revoke, or exempt any account from billing automation. Existing Family flags and
-complimentary membership policy continue to control their established exemptions.
-No gap causes automatic disabling or deletion.
+Use **Memberships → Accounts & access** to manage a paid or complimentary allowance. **Events** shows failed checks and the original operation when one was started.
 
 ## Create accounts and deliver passwords
 
@@ -176,7 +154,7 @@ Fresh account creation does not require an Emby account, migration, or backup:
 4. Wait for the read-only account/recipient check, resolve any reported requirement, then choose **Create account**. Jellyport rechecks the current prerequisites, queues creation, applies your saved defaults, and generates a secure password.
 5. Open the resulting operation to reveal the credentials once, or check the private Discord delivery result when you selected a recipient.
 
-Under **Users**, manually flag a family account or review and link its owner. Accounts without a confirmed Discord owner are never assumed to be paid or family accounts and are not automatically disabled. For a non-paying Discord member whose entire account allowance should be administrator managed, choose **Resolve recipient access here** in the creation flow to save complimentary access without leaving the draft. Confirming an existing media account’s Discord owner is independent of billing. The same Discord member picker is available in migration previews and incomplete-account recovery. Numeric IDs remain available under Advanced details when needed. Jellyport uses the actual username (`member.user.username`), rather than a server nickname or display name.
+Under **Users**, flag a family account. Use **Migrate users** to confirm its owner. Accounts without a confirmed Discord owner are never assumed to be paid or family accounts and are not automatically disabled. For a non-paying Discord member whose entire account allowance should be administrator managed, choose **Resolve recipient access here** in the creation flow to save complimentary access without leaving the draft. Confirming an existing media account’s Discord owner is independent of billing. The same Discord member picker is available in migration previews and incomplete-account recovery. Numeric IDs remain available under Advanced details when needed. Jellyport uses the actual username (`member.user.username`), rather than a server nickname or display name.
 
 Member search matches username and server-nickname prefixes. Results show the actual `@username`, display name, and server nickname so you can select the correct person. It does not guess ownership from a similar name or search by display name. Searches start when you interact with the picker; opening a bulk preview does not query Discord for every user. Member search does not require an extra privileged Gateway intent.
 
@@ -230,7 +208,7 @@ Independent accounts have no Discord owner and remain administrator managed. Cre
 
 ### Family flags, private owner notes, and manual access
 
-Start with **Users**, find the person or media account, and open **Manage**. The account workspace keeps the selected server and account while switching between **Account access**, **Discord owner**, and **Family & notes**. Enabling/disabling, Family flags, cloning, and renaming do not require a Discord or Stripe mapping. Missing links matter only for tasks that need ownership or delivery, and can be confirmed within that task. The prerequisite panel opens setup locally and returns to the same draft; it does not change the task URL. If one media source is unavailable, healthy-source accounts remain visible, while actions still enforce their authentication and server requirements.
+Start with **Users**, find the person or media account, and open **Manage**. The account workspace keeps the selected server and account while switching between **Account access** and **Family & notes**. Enabling/disabling, Family flags, cloning, and renaming do not require a Discord or Stripe mapping. Missing links matter only for tasks that need ownership or delivery, and can be confirmed within that task. The prerequisite panel opens setup locally and returns to the same draft; it does not change the task URL. If one media source is unavailable, healthy-source accounts remain visible, while actions still enforce their authentication and server requirements.
 
 In **Users → Family and owner notes**, select the actual Emby or Jellyfin account and manually check **Family account**. This flag belongs to that selected media account ID, not the entire Discord member or another account with the same name. It protects a flagged Jellyfin account from subscription and tier access changes, including previously pending billing changes. Saving the flag does not enable an already disabled account, and removing it does not disable the account. A normal account migration carries an Emby Family flag to the paired Jellyfin account and keeps existing destination notes. A history-only transfer leaves account flags unchanged.
 
@@ -276,7 +254,7 @@ New credential DMs have a separate encrypted delivery record. **Activity → ope
 
 Differently named accounts can share an owner too. In the migration review, select the same Discord member for each account and choose distinct account numbers (1, 2 or 3). Starting confirms the ownership links. Each extra account needs an available slot under the existing plan. Jellyport sends new logins privately to eligible members and keeps existing passwords and watch histories separate. Change saved owners or slots through their identity or mapping review first.
 
-Migration does not grant a new allowance. Resolve billing links in **Memberships → Identity & gaps** and refresh Stripe evidence in **Settings → Stripe** before starting. A saved complimentary policy or access hold stays in effect.
+Migration does not grant a new allowance. Existing account history can move independently of billing. A saved complimentary policy or access hold stays in effect.
 
 Customize the plain-text account message under **Settings → Account defaults → Passwords & messages** using `{username}`, `{password}` and `{server_url}`; all three are required. The editor previews fictional credentials and supports line breaks. The same message is available for copying in the one-time reveal and private Discord delivery. Each new account captures its message from the job's settings, so later edits do not change a retained message. Message and password settings apply to future account creation; they do not reset existing passwords. Messages are bounded to fit Discord, and mentions are disabled. Older retained credentials remain recoverable with the default message.
 

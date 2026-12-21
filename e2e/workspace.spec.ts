@@ -7,7 +7,6 @@ const pages = [
   'Users',
   'Migrate users',
   'Create account',
-  'User mappings',
   'Account roles',
   'Memberships',
   'Activity',
@@ -400,51 +399,41 @@ test('keyboard list actions move focus to the selected task tab when their old p
   page,
   mutations,
 }, info) => {
-  await page.route('**/api/user-mappings', async (route) => {
+  await page.route('**/api/account-roles', async (route) => {
     expect(route.request().method()).toBe('GET');
     await route.fulfill({
       json: {
-        mappings: [
-          {
-            id: 'synthetic-mapping',
-            source_user_id: 'synthetic-source-id',
-            source_username: 'example_source',
-            target_user_id: null,
-            target_username: 'example_destination',
-            discord_user_id: null,
-            discord_username: null,
-            revision: 'synthetic-mapping-revision',
-          },
+        roles: [
+          { id: 'sample-role', name: 'Community', parameters: {}, revision: 'example-revision' },
         ],
+        assignments: [],
       },
     });
   });
   await page.goto('/');
-  await navigate(page, 'User mappings');
-  const edit = page.getByRole('button', { name: 'Edit mapping for example_source', exact: true });
+  await navigate(page, 'Account roles');
+  const edit = page.getByRole('button', { name: 'Edit role Community', exact: true });
   await edit.focus();
   await page.keyboard.press('Enter');
-  const editTab = page.getByRole('tab', { name: 'Edit mapping', exact: true });
+  const editTab = page.getByRole('tab', { name: 'Role editor', exact: true });
   await expect(editTab).toBeFocused();
   await expect(editTab).toHaveAttribute('aria-selected', 'true');
-  await expect(page.getByRole('heading', { name: 'Edit user mapping', exact: true })).toBeVisible();
-  await page
-    .getByRole('textbox', { name: 'New Jellyfin username', exact: true })
-    .fill('draft_destination');
-  await page.getByRole('tab', { name: /Saved mappings/ }).click();
-  const add = page.getByRole('button', { name: 'Add mapping', exact: true });
+  await expect(page.getByRole('heading', { name: 'Edit saved role', exact: true })).toBeVisible();
+  const field = page.getByRole('textbox', { name: 'Role name', exact: true });
+  await expect(field).toHaveValue('Community');
+  await field.fill('draft_role');
+  await page.getByRole('tab', { name: /Saved roles/ }).click();
+  const add = page.getByRole('button', { name: 'Create role', exact: true });
   await add.focus();
   await page.keyboard.press('Enter');
-  await expect(page.getByRole('tab', { name: 'Add mapping', exact: true })).toBeFocused();
+  await expect(editTab).toBeFocused();
   await expect(
-    page.getByRole('heading', { name: 'Add a user mapping', exact: true }),
+    page.getByRole('heading', { name: 'Create an account role', exact: true }),
   ).toBeVisible();
-  await expect(
-    page.getByRole('textbox', { name: 'New Jellyfin username', exact: true }),
-  ).toHaveValue('');
+  await expect(field).toHaveValue('');
   expect(mutations).toEqual([]);
   await expectContainedLayout(page);
-  await page.screenshot({ path: info.outputPath('mapping-editor.png'), fullPage: true });
+  await page.screenshot({ path: info.outputPath('role-editor.png'), fullPage: true });
 });
 
 test('directory filters work inside the rendered responsive table', async ({ page }) => {

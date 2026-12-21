@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { discordAuthority } from './discord-authority.js';
 import { ServiceError } from './errors.js';
 import { nameKey } from './identity.js';
 import { normalizeJellyfinUrl } from './jellyfin-auth.js';
@@ -33,6 +34,8 @@ export interface SaveUserMapping {
   membership_slot?: number;
 }
 interface MappingRequest {
+  expected_revision?: string;
+  expected_source_username?: string;
   id?: string;
   source_user_id: string;
   target_user_id?: string | null;
@@ -68,6 +71,8 @@ const mappingSchema = {
   required: ['source_user_id'],
   properties: {
     id: identifier,
+    expected_revision: identifier,
+    expected_source_username: { type: 'string', minLength: 1, maxLength: 256 },
     source_user_id: identifier,
     target_user_id: nullableIdentifier,
     target_username: { type: 'string', minLength: 1, maxLength: 64 },
@@ -459,7 +464,9 @@ function assertCurrentSettings(store: Store, settings: Settings): void {
   const current = store.settings();
   if (
     JSON.stringify(serverPair(current)) !== JSON.stringify(serverPair(settings)) ||
-    current.template_user_id !== settings.template_user_id
+    current.template_user_id !== settings.template_user_id ||
+    discordAuthority(current) !== discordAuthority(settings) ||
+    current.discord_bot_token !== settings.discord_bot_token
   )
     throw new ServiceError('Server configuration changed. Reload the mapping and try again.');
 }
@@ -483,7 +490,11 @@ export function registerUserMappingRoutes(app: JellyportApp): void {
         store.assertMediaIdentity('emby', settings, (await emby.systemInfo()).Id);
         store.assertMediaIdentity('jellyfin', settings, (await jellyfin.systemInfo()).Id);
         const source = await emby.user(input.source_user_id);
-        if (source.Id !== input.source_user_id)
+        if (
+          source.Id !== input.source_user_id ||
+          (input.expected_source_username !== undefined &&
+            input.expected_source_username !== source.Name)
+        )
           throw new ServiceError('Emby returned a different user. Reload the user list.');
         let targetId: string | null = input.target_user_id ?? null;
         let targetName: string;
@@ -539,6 +550,8 @@ export function registerUserMappingRoutes(app: JellyportApp): void {
           discordName = identity.username;
         }
         assertCurrentSettings(store, settings);
+        if (input.expected_revision && mappings.getForSource(source.Id, settings)?.id !== input.id)
+          throw new ServiceError('This Emby account link changed. Reload the plan.');
         return mappings.save(
           {
             ...(input.id ? { id: input.id } : {}),
@@ -551,16 +564,22 @@ export function registerUserMappingRoutes(app: JellyportApp): void {
             membership_slot: input.membership_slot ?? 1,
           },
           settings,
+          input.expected_revision,
         );
       } finally {
         await Promise.allSettled([emby.close(), ...(jellyfin ? [jellyfin.close()] : [])]);
       }
     },
   );
-  app.delete<{ Params: { id: string } }>(
+  app.delete<{ Params: { id: string }; Querystring: { expected_revision?: string } }>(
     '/api/user-mappings/:id',
     {
       schema: {
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { expected_revision: identifier },
+        },
         params: {
           type: 'object',
           required: ['id'],
@@ -571,7 +590,13 @@ export function registerUserMappingRoutes(app: JellyportApp): void {
     },
     async (request) => {
       if (service.demo) throw new ServiceError('Demo user mappings are read-only.');
-      mappings.delete(request.params.id, store.settings());
+      const settings = store.settings();
+      if (
+        request.query.expected_revision &&
+        mappings.get(request.params.id, settings)?.revision !== request.query.expected_revision
+      )
+        throw new ServiceError('The account link changed. Reload the plan.');
+      mappings.delete(request.params.id, settings);
       return { deleted: true };
     },
   );

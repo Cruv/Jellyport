@@ -5,7 +5,6 @@ import { Callout, Empty, Heading, Icon, Loading, Modal } from './components';
 import { Pagination, TabPanel, Tabs, usePagination } from './ui-layout';
 import DiscordMemberPicker from './DiscordMemberPicker';
 import HouseholdTimeline from './HouseholdTimeline';
-import { MemberIdentityAccountReview } from './IdentityReviewPanel';
 import WorkflowRequirements, { useWorkflowAction } from './WorkflowRequirements';
 import {
   defaultMembershipTiers,
@@ -20,7 +19,6 @@ import {
 
 interface MembershipWorkflowPlan {
   review_token: string;
-  expires_at: string;
   discord_user_id: string;
   username: string;
   access_mode: 'subscription' | 'complimentary';
@@ -58,7 +56,6 @@ export default function MembershipsPage({
   created,
   openJob,
   embedded = false,
-  refreshKey = 0,
   initialMember,
   handoffKey,
   onInitialMemberApplied,
@@ -70,7 +67,6 @@ export default function MembershipsPage({
   created: (job: Job) => void;
   openJob?: (id: string) => void;
   embedded?: boolean;
-  refreshKey?: number;
   initialMember?: {
     id: string;
     username: string;
@@ -81,7 +77,6 @@ export default function MembershipsPage({
   onInitialMemberApplied?: () => void;
   active?: boolean;
 }) {
-  const identityAction = useWorkflowAction('identity_review');
   const createAction = useWorkflowAction('create_account');
   const tiers = settings.membership_tiers || defaultMembershipTiers;
   const [view, setView] = useRouteTab('memberships', 'accounts');
@@ -115,9 +110,6 @@ export default function MembershipsPage({
   const [error, setError] = useState('');
   const [review, setReview] = useState<MembershipReview | null>(null);
   const [timelineOwner, setTimelineOwner] = useState<{ id: string; username: string } | null>(null);
-  const [reviewExpired, setReviewExpired] = useState(false);
-  const [identityOpen, setIdentityOpen] = useState(false);
-  const [identityBusy, setIdentityBusy] = useState(false);
   const [checkVersion, setCheckVersion] = useState(0);
   const [check, setCheck] = useState<{
     key: string;
@@ -135,14 +127,6 @@ export default function MembershipsPage({
   useEffect(() => {
     if (!active) setTimelineOwner(null);
   }, [active]);
-  useEffect(() => {
-    if (!review) return;
-    const remaining = Date.parse(review.plan.expires_at) - Date.now();
-    setReviewExpired(!Number.isFinite(remaining) || remaining <= 0);
-    if (!Number.isFinite(remaining) || remaining <= 0) return;
-    const timer = setTimeout(() => setReviewExpired(true), remaining);
-    return () => clearTimeout(timer);
-  }, [review]);
   const generation = useRef(0);
   const loadController = useRef<AbortController | null>(null);
   const controllers = useRef(new Set<AbortController>());
@@ -185,7 +169,7 @@ export default function MembershipsPage({
       loadController.current?.abort();
       controllers.current.forEach((controller) => controller.abort());
     };
-  }, [reload, refreshKey]);
+  }, [reload]);
 
   const filteredMemberships = memberships.filter(
     (item) =>
@@ -227,7 +211,7 @@ export default function MembershipsPage({
       .filter((account) => account.slot <= (tier?.account_limit || 0))
       .map((account) => account.username) || [];
   useEffect(() => {
-    if (!requestKey || busy || identityOpen || !active || view !== 'editor') return;
+    if (!requestKey || busy || !active || view !== 'editor') return;
     const controller = new AbortController();
     setCheck({ key: requestKey, pending: true, error: '' });
     const timer = setTimeout(() => {
@@ -245,7 +229,6 @@ export default function MembershipsPage({
             value.account_limit !== tier?.account_limit ||
             value.provision_jellyfin !== provisionJellyfin ||
             typeof value.policy_only !== 'boolean' ||
-            !Number.isFinite(Date.parse(value.expires_at)) ||
             !Array.isArray(value.accounts) ||
             !Array.isArray(value.warnings) ||
             value.accounts.some(
@@ -273,17 +256,7 @@ export default function MembershipsPage({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [
-    api,
-    requestKey,
-    checkVersion,
-    busy,
-    identityOpen,
-    active,
-    view,
-    identityAction.ready,
-    createAction.ready,
-  ]);
+  }, [api, requestKey, checkVersion, busy, active, view, createAction.ready]);
   useEffect(() => {
     if (review && review.draftKey !== requestKey && !busyRef.current) setReview(null);
   }, [requestKey, review]);
@@ -293,7 +266,6 @@ export default function MembershipsPage({
     setMember(value);
     setStripePriceReview(null);
     setError('');
-    setIdentityOpen(false);
     const saved = memberships.find((item) => item.discord_user_id === value?.id);
     setProvisionJellyfin(saved ? saved.provision_jellyfin !== false : false);
     setTierId(saved?.tier_id || tiers[0]?.id || '');
@@ -350,13 +322,7 @@ export default function MembershipsPage({
     });
   }
   async function provision() {
-    if (
-      !review ||
-      reviewExpired ||
-      Date.parse(review.plan.expires_at) <= Date.now() ||
-      busyRef.current
-    )
-      return;
+    if (!review || busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
     setError('');
@@ -471,7 +437,7 @@ export default function MembershipsPage({
           ]}
           value={view}
           onChange={(value) => {
-            if (!busy && !identityBusy) setView(value);
+            if (!busy) setView(value);
           }}
         />
         <TabPanel id="membership-views" tabId="list" active={view === 'list'}>
@@ -623,264 +589,226 @@ export default function MembershipsPage({
               </span>
             </div>
             <div className="panel-body form-stack">
-              {member && identityOpen ? (
-                <>
-                  <h3>Existing relationships for @{member.username}</h3>
-                  <p className="section-note">
-                    Confirmed relationships are reused. Review missing accounts here, then return to
-                    the same access-policy draft.
-                  </p>
-                  <WorkflowRequirements action="identity_review" compact />
-                  <MemberIdentityAccountReview
-                    api={api}
-                    notify={notify}
-                    member={member}
-                    active={identityAction.ready}
-                    onBusyChange={setIdentityBusy}
-                    onCancel={() => setIdentityOpen(false)}
-                    onApplied={() => {
-                      setIdentityOpen(false);
-                      setCheckVersion((value) => value + 1);
-                      void reload();
-                    }}
-                  />
-                </>
-              ) : (
-                <form className="form-stack" onSubmit={showReview}>
-                  <DiscordMemberPicker
-                    api={api}
-                    value={member}
-                    onChange={selectMember}
-                    disabled={busy || loading}
-                    allowInactive={accessMode === 'complimentary'}
-                  />
-                  {member && (
-                    <section
-                      className="summary-card form-stack"
-                      aria-label="Member workflow requirements"
+              <form className="form-stack" onSubmit={showReview}>
+                <DiscordMemberPicker
+                  api={api}
+                  value={member}
+                  onChange={selectMember}
+                  disabled={busy || loading}
+                  allowInactive={accessMode === 'complimentary'}
+                />
+                {member && (
+                  <section
+                    className="summary-card form-stack"
+                    aria-label="Member workflow requirements"
+                  >
+                    <div>
+                      <h3>@{member.username}</h3>
+                      <p className="section-note">
+                        {existing
+                          ? 'Saved membership and confirmed account relationships are reused.'
+                          : 'New membership. Jellyfin access remains optional.'}
+                      </p>
+                    </div>
+                    {currentCheck.pending && (
+                      <p role="status">Checking account requirements before review…</p>
+                    )}
+                    {currentCheck.error && (
+                      <Callout warning title="Resolve this before updating accounts">
+                        <p>{currentCheck.error}</p>
+                      </Callout>
+                    )}
+                    {currentCheck.error && provisionJellyfin && !createAction.ready && (
+                      <WorkflowRequirements action="create_account" compact />
+                    )}
+                    {currentCheck.value && (
+                      <p className="section-note">
+                        {currentCheck.value.policy_only
+                          ? 'Policy-only update: no media account or identity mapping is required.'
+                          : `${currentCheck.value.accounts.length} account ${currentCheck.value.accounts.length === 1 ? 'change' : 'changes'} checked. Existing accounts keep their confirmed owner and names.`}
+                      </p>
+                    )}
+                    {existing?.links.length ? (
+                      <p className="section-note">
+                        Linked Jellyfin accounts:{' '}
+                        {existing.links.map((link) => link.username).join(', ')}
+                      </p>
+                    ) : null}
+                    <div className="button-row">
+                      <button
+                        type="button"
+                        className="btn btn-quiet"
+                        onClick={() =>
+                          setTimelineOwner({ id: member.id, username: member.username })
+                        }
+                      >
+                        Open household timeline
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-quiet"
+                        disabled={busy || loading}
+                        onClick={() => navigateWorkspace({ page: 'migrate' })}
+                      >
+                        Edit accounts in Migrate
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-quiet"
+                        disabled={busy || currentCheck.pending}
+                        onClick={() => setCheckVersion((value) => value + 1)}
+                      >
+                        Check requirements again
+                      </button>
+                    </div>
+                  </section>
+                )}
+                {stripePriceReview && (
+                  <div className="support-note">
+                    <strong>Review verified Stripe access</strong>
+                    <p>This review uses the member and tier from the Stripe event.</p>
+                    <button
+                      type="button"
+                      className="text-button"
+                      disabled={busy}
+                      onClick={() => selectMember(member)}
                     >
-                      <div>
-                        <h3>@{member.username}</h3>
-                        <p className="section-note">
-                          {existing
-                            ? 'Saved membership and confirmed account relationships are reused.'
-                            : 'New membership. Jellyfin access remains optional.'}
-                        </p>
-                      </div>
-                      {currentCheck.pending && (
-                        <p role="status">Checking account requirements before review…</p>
-                      )}
-                      {currentCheck.error && (
-                        <Callout warning title="Resolve this before updating accounts">
-                          <p>{currentCheck.error}</p>
-                          <p>
-                            Your policy draft is preserved. Existing account relationships can be
-                            reviewed below without leaving this task.
-                          </p>
-                        </Callout>
-                      )}
-                      {currentCheck.error && provisionJellyfin && !createAction.ready && (
-                        <WorkflowRequirements action="create_account" compact />
-                      )}
-                      {currentCheck.value && (
-                        <p className="section-note">
-                          {currentCheck.value.policy_only
-                            ? 'Policy-only update: no media account or identity mapping is required.'
-                            : `${currentCheck.value.accounts.length} account ${currentCheck.value.accounts.length === 1 ? 'change' : 'changes'} checked. Existing accounts keep their confirmed owner and names.`}
-                        </p>
-                      )}
-                      {existing?.links.length ? (
-                        <p className="section-note">
-                          Linked Jellyfin accounts:{' '}
-                          {existing.links.map((link) => link.username).join(', ')}
-                        </p>
-                      ) : null}
-                      <div className="button-row">
-                        <button
-                          type="button"
-                          className="btn btn-quiet"
-                          onClick={() =>
-                            setTimelineOwner({ id: member.id, username: member.username })
-                          }
-                        >
-                          Open household timeline
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-quiet"
-                          disabled={busy || loading}
-                          onClick={() => setIdentityOpen(true)}
-                        >
-                          Review existing account links
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-quiet"
-                          disabled={busy || currentCheck.pending}
-                          onClick={() => setCheckVersion((value) => value + 1)}
-                        >
-                          Check requirements again
-                        </button>
-                      </div>
-                      {!identityAction.ready && (
-                        <p className="section-note">
-                          Changing Discord relationships is optional. Existing confirmed account
-                          access can still be reviewed; Discord setup is checked when you open
-                          account links.
-                        </p>
-                      )}
-                    </section>
-                  )}
-                  {stripePriceReview && (
-                    <div className="support-note">
-                      <strong>Review verified Stripe access</strong>
-                      <p>This review uses the member and tier from the Stripe event.</p>
+                      Start independent policy edit
+                    </button>
+                  </div>
+                )}
+                <div className="field-row">
+                  <div className="field">
+                    <label htmlFor="membership-access-mode">Access policy</label>
+                    <select
+                      id="membership-access-mode"
+                      value={accessMode}
+                      disabled={busy || loading || !!stripePriceReview}
+                      onChange={(event) =>
+                        setAccessMode(event.target.value as 'subscription' | 'complimentary')
+                      }
+                    >
+                      <option value="subscription">Subscription managed</option>
+                      <option value="complimentary">Complimentary · admin managed</option>
+                    </select>
+                    <small>
+                      Use complimentary access for family and other non-paying Discord members.
+                      Users without Discord can have independent accounts from{' '}
                       <button
                         type="button"
                         className="text-button"
-                        disabled={busy}
-                        onClick={() => selectMember(member)}
+                        onClick={() => navigateWorkspace({ page: 'accounts' })}
                       >
-                        Start independent policy edit
+                        Create account
                       </button>
-                    </div>
-                  )}
-                  <div className="field-row">
+                      .
+                    </small>
+                  </div>
+                  {accessMode === 'subscription' ? (
                     <div className="field">
-                      <label htmlFor="membership-access-mode">Access policy</label>
+                      <label htmlFor="membership-tier">Membership tier</label>
                       <select
-                        id="membership-access-mode"
-                        value={accessMode}
+                        id="membership-tier"
+                        value={tierId}
+                        onChange={(event) => setTierId(event.target.value)}
                         disabled={busy || loading || !!stripePriceReview}
-                        onChange={(event) =>
-                          setAccessMode(event.target.value as 'subscription' | 'complimentary')
-                        }
+                        required
                       >
-                        <option value="subscription">Subscription managed</option>
-                        <option value="complimentary">Complimentary · admin managed</option>
+                        {!tiers.some((item) => item.id === tierId) && (
+                          <option value="">Select a configured tier</option>
+                        )}
+                        {tiers.map((item) => (
+                          <option key={item.id} value={item.id}>
+                            {item.name} · {item.account_limit}{' '}
+                            {item.account_limit === 1 ? 'account' : 'accounts'}
+                          </option>
+                        ))}
                       </select>
                       <small>
-                        Use complimentary access for family and other non-paying Discord members.
-                        Users without Discord can have independent accounts from{' '}
-                        <button
-                          type="button"
-                          className="text-button"
-                          onClick={() => navigateWorkspace({ page: 'accounts' })}
-                        >
-                          Create account
-                        </button>
-                        .
+                        Tier names, trusted subscription plan names, and account limits can be
+                        changed in Settings.
                       </small>
                     </div>
-                    {accessMode === 'subscription' ? (
-                      <div className="field">
-                        <label htmlFor="membership-tier">Membership tier</label>
-                        <select
-                          id="membership-tier"
-                          value={tierId}
-                          onChange={(event) => setTierId(event.target.value)}
-                          disabled={busy || loading || !!stripePriceReview}
-                          required
-                        >
-                          {!tiers.some((item) => item.id === tierId) && (
-                            <option value="">Select a configured tier</option>
-                          )}
-                          {tiers.map((item) => (
-                            <option key={item.id} value={item.id}>
-                              {item.name} · {item.account_limit}{' '}
-                              {item.account_limit === 1 ? 'account' : 'accounts'}
-                            </option>
-                          ))}
-                        </select>
-                        <small>
-                          Tier names, trusted subscription plan names, and account limits can be
-                          changed in Settings.
-                        </small>
-                      </div>
-                    ) : (
-                      <div className="field">
-                        <label htmlFor="complimentary-allowance">
-                          Complimentary account allowance
-                        </label>
-                        <select
-                          id="complimentary-allowance"
-                          value={complimentaryLimit}
-                          disabled={busy || loading}
-                          onChange={(event) => setComplimentaryLimit(Number(event.target.value))}
-                        >
-                          {[1, 2, 3].map((count) => (
-                            <option key={count} value={count}>
-                              {count} {count === 1 ? 'account' : 'accounts'}
-                            </option>
-                          ))}
-                        </select>
-                        <small>
-                          Billing events do not disable these accounts. Save this policy to protect
-                          existing accounts without creating or changing any accounts.
-                        </small>
-                      </div>
-                    )}
-                  </div>
-                  <label className="check-card">
-                    <input
-                      className="checkbox"
-                      type="checkbox"
-                      aria-label="Enable Jellyfin account provisioning"
-                      checked={provisionJellyfin}
-                      disabled={busy || loading}
-                      onChange={(event) => setProvisionJellyfin(event.target.checked)}
-                    />
-                    <span>
-                      <strong>Enable Jellyfin account provisioning</strong>
+                  ) : (
+                    <div className="field">
+                      <label htmlFor="complimentary-allowance">
+                        Complimentary account allowance
+                      </label>
+                      <select
+                        id="complimentary-allowance"
+                        value={complimentaryLimit}
+                        disabled={busy || loading}
+                        onChange={(event) => setComplimentaryLimit(Number(event.target.value))}
+                      >
+                        {[1, 2, 3].map((count) => (
+                          <option key={count} value={count}>
+                            {count} {count === 1 ? 'account' : 'accounts'}
+                          </option>
+                        ))}
+                      </select>
                       <small>
-                        Optional. Leave off for Emby-only and non-media members. Saving access never
-                        creates accounts or migrates history.
+                        Billing events do not disable these accounts. Save this policy to protect
+                        existing accounts without creating or changing any accounts.
                       </small>
-                    </span>
-                  </label>
-                  {member && tier && provisionJellyfin && usernames.length > 0 && (
-                    <div className="support-note">
-                      <strong>
-                        {existing ? 'Saved account names are preserved.' : 'Expected account names'}
-                      </strong>
-                      <p>{usernames.join(', ')}</p>
-                      <p>
-                        These names come from the checked server plan. Existing confirmed accounts
-                        and owner slots are reused; review missing links above if a name differs.
-                      </p>
                     </div>
                   )}
-                  <div className="form-actions">
-                    {!stripePriceReview && (
-                      <button
-                        className="btn"
-                        type="button"
-                        disabled={!member || !tier || !loaded || loading || busy}
-                        onClick={() => void saveAccess()}
-                      >
-                        Save access policy
-                      </button>
-                    )}
-                    <button
-                      className="btn btn-primary"
-                      type="submit"
-                      disabled={
-                        !member ||
-                        !tier ||
-                        !loaded ||
-                        loading ||
-                        busy ||
-                        currentCheck.pending ||
-                        !currentCheck.value ||
-                        !!currentCheck.error
-                      }
-                    >
-                      <Icon name="check" />{' '}
-                      {currentCheck.pending ? 'Checking requirements…' : 'Review membership update'}
-                    </button>
+                </div>
+                <label className="check-card">
+                  <input
+                    className="checkbox"
+                    type="checkbox"
+                    aria-label="Enable Jellyfin account provisioning"
+                    checked={provisionJellyfin}
+                    disabled={busy || loading}
+                    onChange={(event) => setProvisionJellyfin(event.target.checked)}
+                  />
+                  <span>
+                    <strong>Enable Jellyfin account provisioning</strong>
+                    <small>
+                      Optional. Leave off for Emby-only and non-media members. Saving access never
+                      creates accounts or migrates history.
+                    </small>
+                  </span>
+                </label>
+                {member && tier && provisionJellyfin && usernames.length > 0 && (
+                  <div className="support-note">
+                    <strong>
+                      {existing ? 'Saved account names are preserved.' : 'Expected account names'}
+                    </strong>
+                    <p>{usernames.join(', ')}</p>
+                    <p>Change account names or owners on Migrate.</p>
                   </div>
-                </form>
-              )}
+                )}
+                <div className="form-actions">
+                  {!stripePriceReview && (
+                    <button
+                      className="btn"
+                      type="button"
+                      disabled={!member || !tier || !loaded || loading || busy}
+                      onClick={() => void saveAccess()}
+                    >
+                      Save access policy
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-primary"
+                    type="submit"
+                    disabled={
+                      !member ||
+                      !tier ||
+                      !loaded ||
+                      loading ||
+                      busy ||
+                      currentCheck.pending ||
+                      !currentCheck.value ||
+                      !!currentCheck.error
+                    }
+                  >
+                    <Icon name="check" />{' '}
+                    {currentCheck.pending ? 'Checking requirements…' : 'Review membership update'}
+                  </button>
+                </div>
+              </form>
               <details className="help-details">
                 <summary>Access rules and available actions</summary>
                 <p>
@@ -930,11 +858,7 @@ export default function MembershipsPage({
               >
                 Cancel
               </button>
-              <button
-                className="btn btn-primary"
-                disabled={busy || reviewExpired}
-                onClick={() => void provision()}
-              >
+              <button className="btn btn-primary" disabled={busy} onClick={() => void provision()}>
                 {busy
                   ? 'Saving…'
                   : review.plan.policy_only
@@ -984,21 +908,6 @@ export default function MembershipsPage({
               {warning}
             </p>
           ))}
-          {reviewExpired && (
-            <Callout warning title="Refresh this account review">
-              <p>The reviewed account state expired. Your policy draft is preserved.</p>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  setReview(null);
-                  setCheckVersion((value) => value + 1);
-                }}
-              >
-                Check current requirements
-              </button>
-            </Callout>
-          )}
           {error && (
             <div className="error-block mt-18" role="alert">
               {error}

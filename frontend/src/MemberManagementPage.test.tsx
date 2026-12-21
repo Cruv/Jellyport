@@ -5,20 +5,10 @@ import MemberManagementPage from './MemberManagementPage';
 import { useWorkspaceRoute } from './routing';
 import { defaultMembershipTiers, type Api, type Settings } from './types';
 
-vi.mock('./IdentityReviewPanel', () => ({
-  MemberIdentityAccountReview: () => <section aria-label="Member identity review" />,
-  default: ({ onApplied }: { onApplied?: () => void }) => (
-    <section aria-label="Identity review">
-      <h2>Identity links and access gaps</h2>
-      <button onClick={onApplied}>Approve synthetic identity</button>
-    </section>
-  ),
-}));
 const settings = { membership_tiers: defaultMembershipTiers } as Settings;
 function page(focusMember?: { id: string; username: string; key: number }) {
   const api = vi.fn(async (path: string, options?: { body?: unknown }) => {
     if (path === '/api/memberships') return { memberships: [] };
-    if (path === '/api/user-mappings') return { mappings: [] };
     if (path === '/api/memberships/workflow/review')
       return {
         ...(options?.body as object),
@@ -28,7 +18,6 @@ function page(focusMember?: { id: string; username: string; key: number }) {
         warnings: [],
         policy_only: true,
         review_token: 'synthetic-review',
-        expires_at: new Date(Date.now() + 300000).toISOString(),
       };
     throw new Error(`Unexpected request ${path}`);
   }) as Api;
@@ -72,11 +61,11 @@ afterEach(() => {
 });
 
 describe('unified membership workspace', () => {
-  it('keeps identities, access and subscription events under one page heading', async () => {
+  it('keeps access and subscription events under one page heading', async () => {
     window.history.replaceState(null, '', '#/memberships');
     page();
     expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
-    expect(screen.getByRole('region', { name: 'Identity review' })).toBeTruthy();
+    expect(screen.queryByRole('tab', { name: 'Identity & gaps' })).toBeNull();
     fireEvent.click(screen.getByRole('tab', { name: 'Accounts & access' }));
     await screen.findByText('Give each member their account allowance.');
     expect(window.location.hash).toBe('#/memberships/accounts/list');
@@ -91,19 +80,6 @@ describe('unified membership workspace', () => {
     expect(screen.getByText('synthetic-member')).toBeTruthy();
     expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
     expect(screen.queryByRole('heading', { level: 1, name: 'Subscriptions' })).toBeNull();
-  });
-  it('refreshes linked membership accounts after an identity approval', async () => {
-    window.history.replaceState(null, '', '#/memberships');
-    const { api } = page();
-    const reads = () =>
-      vi.mocked(api).mock.calls.filter(([path]) => path === '/api/memberships').length;
-    await waitFor(() => expect(reads()).toBe(1));
-    fireEvent.click(screen.getByRole('button', { name: 'Approve synthetic identity' }));
-    await waitFor(() => expect(reads()).toBe(2));
-    expect(window.location.hash).toBe('#/memberships');
-    expect(screen.getByRole('tab', { name: 'Identity & gaps' }).getAttribute('aria-selected')).toBe(
-      'true',
-    );
   });
   it('opens existing subscriptions bookmarks on the events tab without applying any event', async () => {
     window.history.replaceState(null, '', '#/subscriptions/history');

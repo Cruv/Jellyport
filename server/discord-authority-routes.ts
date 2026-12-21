@@ -51,6 +51,11 @@ export class DiscordAuthorityReviews {
     readonly stripe: StripeIntegration,
   ) {}
 
+  cancelOwner(sid: string) {
+    this.cutovers.cancelOwner(sid);
+    this.householdReviews.cancelOwner(sid);
+  }
+
   attentionCount(): number {
     return this.households(this.service.store.settings()).filter(
       (row) => row.authority_state !== 'current',

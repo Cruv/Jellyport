@@ -24,12 +24,14 @@ import {
   verifiedRosters,
 } from './media-server-identity.js';
 import { migrationAccess } from './migration-entitlement.js';
+import { initialMigrationMembers } from './migration-plan.js';
 import { readPaidOwner, recordPaidTier } from './mee6-membership.js';
 import { assertCatchUpOwner } from './catch-up.js';
 import {
   carryMigrationFamily,
   confirmMigrationSuggestions,
   migrationOwnerSuggestions,
+  migrationUsername,
   migrationOccupiedSlots,
   type MigrationOwnerSuggestion,
 } from './migration-owners.js';
@@ -480,6 +482,7 @@ interface ProvisioningDefaults extends MediaUser {
 }
 interface MigrationPreviewOptions {
   skip_owner_suggestions?: boolean;
+  individually_reviewed_owner?: string;
   signal?: AbortSignal;
   progress?: (processed: number, total: number) => void;
   migration_scope?: MigrationScope;
@@ -1476,9 +1479,14 @@ export class Service {
               throw new ServiceError(
                 'The Emby account has conflicting approved ownership and mapping records.',
               );
+            const observed = !mapping
+              ? targets.find((entry) => caseFold(entry.Name) === caseFold(sourceUser.Name))
+              : undefined;
             const username = mapping?.target_user_id
                 ? validateExistingMappingUsername(mapping.target_username)
-                : validateUsername(mapping?.target_username ?? sourceUser.Name),
+                : validateUsername(
+                    mapping?.target_username ?? migrationUsername(sourceUser.Name, observed?.Name),
+                  ),
               target = this.mappedTarget(targets, mapping, username, settings, undefined, true);
             if (target?.Policy?.IsDisabled !== false && target)
               throw new ServiceError(
@@ -1582,7 +1590,14 @@ export class Service {
           }
           const suggestions = options.skip_owner_suggestions
             ? undefined
-            : await migrationOwnerSuggestions(this, users, settings, options.signal);
+            : await migrationOwnerSuggestions(
+                this,
+                users,
+                settings,
+                options.signal,
+                initialMigrationMembers(this, settings, sourceServerId, destinationServerId),
+                users.length === 1 ? options.individually_reviewed_owner : undefined,
+              );
           checkCanceled();
           const ownerAssignmentSources: Record<
             string,
@@ -5064,12 +5079,18 @@ export class Service {
         const proof = Object.hasOwn(mappingOwnerTargets, id) ? mappingOwnerTargets[id] : undefined;
         const mapping = this.requestMapping(request, settings) ?? targetMappingDraft(id);
         const sourceName = sourceNames.get(id)!;
-        const username = mapping?.target_user_id
-          ? validateExistingMappingUsername(mapping.target_username)
-          : validateUsername(mapping?.target_username ?? sourceName);
         const historyOnly = request.history_only_target;
         const explicit = targetReviews[id];
         const reviewed = reviewedDestinations?.[id];
+        const username = mapping?.target_user_id
+          ? validateExistingMappingUsername(mapping.target_username)
+          : validateUsername(
+              mapping?.target_username ??
+                migrationUsername(
+                  sourceName,
+                  reviewed?.target_user_id ? reviewed.username : undefined,
+                ),
+            );
         const expected = explicit
           ? {
               server_id: explicit.target_server_id,
@@ -6814,7 +6835,13 @@ export class Service {
         );
       username = mapping?.target_user_id
         ? validateExistingMappingUsername(mapping.target_username)
-        : validateUsername(mapping?.target_username ?? source.user.Name);
+        : validateUsername(
+            mapping?.target_username ??
+              migrationUsername(
+                source.user.Name,
+                migrationPin?.target_user_id ? migrationPin.username : undefined,
+              ),
+          );
     } else username = validateUsername(request.username ?? '');
     job.progress.current_user = username;
     phase('preparing_account');

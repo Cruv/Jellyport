@@ -1,14 +1,20 @@
 import { createHash } from 'node:crypto';
 import { ServiceError } from './errors.js';
 import { nameKey } from './identity.js';
-import { discordUsernameIndex } from './migration-owners.js';
+import {
+  discordUsernameIndex,
+  establishedMember,
+  matchOwner,
+  migrationUsername,
+} from './migration-owners.js';
+import { initialMigrationMembers } from './migration-plan.js';
+import { eligibleSlot } from './migration-entitlement.js';
+import { paidRoleTier, recordPaidTier } from './mee6-membership.js';
 import type { Service } from './service.js';
 import type { StripeIntegration, StripeSubscriptionReview } from './stripe-integration.js';
 import type { UserOrganization } from './user-organization.js';
 import type { MediaOwnership } from './media-ownership.js';
 import { IdentityRoleSync } from './identity-role-sync.js';
-import { membershipUsername } from './memberships.js';
-import { parseAccountUsername } from './account-naming.js';
 import type {
   IdentityAccount,
   IdentityBillingCustomer,
@@ -22,7 +28,7 @@ import type {
 } from './identity-review-types.js';
 
 const kinds = ['emby', 'jellyfin'] as const;
-const ttl = 5 * 60_000;
+const cacheAge = 5 * 60_000;
 const fingerprint = (value: unknown) =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const key = (kind: IdentityMediaKind, id: string) => `${kind}:${id}`;
@@ -57,7 +63,9 @@ export class IdentityReview {
   }
   cachedAttention(): number | null {
     const snapshot = this.cached?.snapshot;
-    return snapshot && Date.parse(snapshot.expires_at) > Date.now() ? snapshot.summary.gaps : null;
+    return snapshot && Date.now() - Date.parse(snapshot.generated_at) < cacheAge
+      ? snapshot.summary.gaps
+      : null;
   }
   private localFingerprint(): string {
     const settings = this.service.store.settings();
@@ -79,7 +87,7 @@ export class IdentityReview {
     if (
       !refresh &&
       this.cached &&
-      Date.parse(this.cached.snapshot.expires_at) > Date.now() &&
+      Date.now() - Date.parse(this.cached.snapshot.generated_at) < cacheAge &&
       this.cached.settingsHash === fingerprint(this.service.store.settings()) &&
       this.cached.stripeRevision === this.stripe.status().revision &&
       this.cached.ownersHash === this.localFingerprint()
@@ -314,79 +322,76 @@ export class IdentityReview {
         if (collision) row.conflict = 'Existing ownership records disagree.';
       }
     }
-    const proposedAccounts = new Set<string>();
-    const accountNames = new Map<string, IdentityAccount[]>();
-    const legacyNames = new Map<string, IdentityAccount[]>();
+    // The account editor and the migration plan use the same owner match.
+    // Only a uniquely identified Emby source can supply the spelling for an
+    // existing Jellyfin destination whose name differs by letter case.
+    const initial =
+      servers.emby && servers.jellyfin
+        ? initialMigrationMembers(this.service, settings, servers.emby, servers.jellyfin)
+        : undefined;
+    const accountNames = new Map<string, IdentityAccount | null>();
     for (const account of accounts) {
-      const identity = key(account.kind, nameKey(account.name));
-      const group = accountNames.get(identity) ?? [];
-      group.push(account);
-      accountNames.set(identity, group);
-      const parsed = parseAccountUsername(account.name, settings);
-      if (parsed && parsed.slot > 1) {
-        const alias = `${account.kind}:${nameKey(parsed.base)}:${parsed.slot}`;
-        const values = legacyNames.get(alias) ?? [];
-        values.push(account);
-        legacyNames.set(alias, values);
-      }
+      const name = key(account.kind, nameKey(account.name));
+      accountNames.set(name, accountNames.has(name) ? null : account);
     }
     for (const member of roster.members) {
       const row = getRow(`discord:${member.id}`, member);
       if ((nameMembers.get(nameKey(member.username))?.length ?? 0) !== 1) {
         row.conflict = 'More than one Discord username has this normalized identity.';
         row.gaps.push('identity_conflict');
+      }
+    }
+    const claimedSlots = new Set<string>();
+    for (const account of accounts) {
+      const folded = nameKey(account.name);
+      const source = accountNames.get(key('emby', folded));
+      const name =
+        account.kind === 'jellyfin' &&
+        source &&
+        migrationUsername(source.name, account.name) === account.name
+          ? source.name
+          : account.name;
+      const owner = matchOwner(name, nameMembers, settings);
+      if (!owner || account.owner_discord_id === owner.id) continue;
+      const member = members.get(owner.id)!;
+      const row = getRow(`discord:${member.id}`, member);
+      if (account.owner_discord_id || account.ownership_conflict) {
+        row.conflict = 'A matching account already has a different confirmed owner.';
+        row.gaps.push('identity_conflict');
         continue;
       }
-      for (const kind of kinds)
-        for (let slot = 1; slot <= 3; slot++) {
-          let expectedName: string;
-          try {
-            expectedName = nameKey(membershipUsername(member.username, slot, settings));
-          } catch {
-            continue;
-          }
-          const matching = [...(accountNames.get(key(kind, expectedName)) ?? [])];
-          // Legacy literal formats are suggestions too. They cannot claim a real
-          // Discord member's full username as another member's secondary account.
-          if (slot > 1)
-            for (const account of legacyNames.get(`${kind}:${nameKey(member.username)}:${slot}`) ??
-              [])
-              if (!matching.some((item) => item.id === account.id)) matching.push(account);
-          for (const account of matching) {
-            if (
-              (slot > 1 || nameKey(account.name) !== nameKey(member.username)) &&
-              (nameMembers.get(nameKey(account.name)) ?? []).some(
-                (identity) => identity.id !== member.id,
-              )
-            )
-              continue;
-            if (account.owner_discord_id === member.id) continue;
-            if (account.owner_discord_id || ownerByAccount.get(key(kind, account.id))?.conflict) {
-              row.conflict = 'A matching account already has a different confirmed owner.';
-              row.gaps.push('identity_conflict');
-              continue;
-            }
-            row.suggestions.push({
-              account: { ...account, slot },
-              reason:
-                slot === 1
-                  ? 'Exact Discord username match; administrator approval required.'
-                  : `Exact numbered account match for slot ${slot}; administrator approval required.`,
-              reliable: matching.length === 1,
-            });
-            proposedAccounts.add(key(kind, account.id));
-          }
-        }
+      const slotKey = `${member.id}:${account.kind}:${owner.slot}`;
+      if (
+        claimedSlots.has(slotKey) ||
+        row.confirmed_accounts.some(
+          (other) => other.kind === account.kind && other.slot === owner.slot,
+        )
+      ) {
+        row.conflict = 'Multiple accounts match the same household slot.';
+        row.gaps.push('identity_conflict');
+      }
+      claimedSlots.add(slotKey);
+      const reliable =
+        !account.administrator &&
+        accountNames.get(key(account.kind, folded)) === account &&
+        establishedMember(member, initial) &&
+        (owner.slot === 1 || eligibleSlot(this.service, settings, member, owner.slot));
+      row.suggestions.push({
+        account: { ...account, slot: owner.slot },
+        reason: reliable
+          ? owner.slot === 1
+            ? 'Exact Discord username.'
+            : `Numbered account in slot ${owner.slot}.`
+          : 'Review this account individually.',
+        reliable,
+      });
+      rows.delete(`account:${account.kind}:${account.id}`);
+    }
+    for (const row of rows.values())
       row.reliable =
         !row.conflict &&
         row.suggestions.length > 0 &&
         row.suggestions.every((item) => item.reliable);
-    }
-    // Suggested accounts appear under the proposed owner, without also counting a
-    // second independent unresolved row. They are still unowned until approval.
-    for (const account of accounts)
-      if (proposedAccounts.has(key(account.kind, account.id)))
-        rows.delete(`account:${account.kind}:${account.id}`);
     const memberships = this.service.memberships.list(settings);
     for (const row of rows.values()) {
       const media = row.confirmed_accounts;
@@ -438,7 +443,6 @@ export class IdentityReview {
     const snapshot: IdentityReviewSnapshot = {
       revision,
       generated_at: generated,
-      expires_at: new Date(Date.now() + ttl).toISOString(),
       sources,
       rows: list,
       accounts,
@@ -502,13 +506,9 @@ export class IdentityReview {
     )
       throw new ServiceError('Select between 1 and 250 identity rows.');
     const original = this.cached;
-    if (
-      !original ||
-      original.snapshot.revision !== input.revision ||
-      Date.parse(original.snapshot.expires_at) <= Date.now()
-    )
+    if (!original || original.snapshot.revision !== input.revision)
       throw new ServiceError(
-        'The identity review expired or changed. Refresh and review the latest suggestions.',
+        'The identity review changed. Refresh and review the latest suggestions.',
       );
     this.applying = true;
     try {
@@ -605,6 +605,10 @@ export class IdentityReview {
         for (const selected of selection.accounts) {
           const accountKey = key(selected.kind, selected.id),
             account = accounts.get(accountKey);
+          if (account?.administrator)
+            throw new ServiceError(
+              'Protected administrator or template accounts cannot be linked.',
+            );
           if (account?.ownership_conflict)
             throw new ServiceError(
               'Conflicting media ownership records require review before linking this account.',
@@ -622,6 +626,20 @@ export class IdentityReview {
             throw new ServiceError(
               'Select an available existing account and a unique slot between 1 and 3.',
             );
+          if (
+            input.selections.length > 1 &&
+            !account.owner_discord_id &&
+            (!row.reliable ||
+              row.member?.id !== member.id ||
+              !row.suggestions.some(
+                (item) =>
+                  item.reliable &&
+                  item.account.kind === selected.kind &&
+                  item.account.id === selected.id &&
+                  item.account.slot === selected.slot,
+              ))
+          )
+            throw new ServiceError('Review this account owner and slot individually.');
           const slotKey = `${member.id}:${selected.kind}:${selected.slot}`;
           if (ownedSlots.has(slotKey) && ownedSlots.get(slotKey) !== account.id)
             throw new ServiceError(
@@ -660,6 +678,11 @@ export class IdentityReview {
         { expected_revision: current.stripeRevision, links },
         () => {
           this.service.mediaOwnerships.save(records, settings);
+          for (const owner of new Set(records.map((record) => record.discord_user_id))) {
+            const member = members.get(owner)!;
+            const tier = paidRoleTier(settings, member.roles);
+            if (tier) recordPaidTier(this.service, settings, owner, member.username, tier.id);
+          }
           for (const selection of input.selections)
             if (selection.exception !== undefined) {
               const annotationOnly =

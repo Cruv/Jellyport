@@ -1,5 +1,6 @@
 import { BotError } from './bot.js';
 import { ServiceError } from './errors.js';
+import { migrationOccupiedSlots } from './migration-owners.js';
 import { WindowLimiter } from './security.js';
 import type { JellyportApp } from './main.js';
 
@@ -10,6 +11,7 @@ export interface DiscordMemberSummary {
   display_name: string | null;
   nickname: string | null;
   membership_active: boolean;
+  occupied_slots?: number[];
 }
 export interface DiscordMemberSearchResult {
   members: DiscordMemberSummary[];
@@ -44,15 +46,23 @@ export function registerDiscordMemberRoutes(app: JellyportApp): void {
         throw new ServiceError('Connect the Discord bot before searching server members.');
       try {
         const result = await bot.searchMembers(request.query.query);
+        const service = app.jellyport.service;
+        const settings = service.store.settings();
         // Explicitly project the public DTO even when an adapter is used in development.
         return {
-          members: result.members.slice(0, 25).map((member) => ({
-            id: member.id,
-            username: member.username,
-            display_name: member.display_name,
-            nickname: member.nickname,
-            membership_active: member.membership_active,
-          })),
+          members: result.members.slice(0, 25).map((member) => {
+            const occupied = migrationOccupiedSlots(service, member.id, settings).map(
+              ({ slot }) => slot,
+            );
+            return {
+              id: member.id,
+              username: member.username,
+              display_name: member.display_name,
+              nickname: member.nickname,
+              membership_active: member.membership_active,
+              ...(occupied.length ? { occupied_slots: occupied } : {}),
+            };
+          }),
           truncated: result.truncated || result.members.length > 25,
         };
       } catch (error) {

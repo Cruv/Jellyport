@@ -94,7 +94,6 @@ const mediaAccount = {
 const identityDirectory: IdentityReviewSnapshot = {
   revision: 'identity-revision',
   generated_at: '2026-10-22T01:00:00Z',
-  expires_at: '2026-10-22T01:05:00Z',
   sources: Object.fromEntries(
     ['discord', 'emby', 'jellyfin', 'stripe'].map((name) => [
       name,

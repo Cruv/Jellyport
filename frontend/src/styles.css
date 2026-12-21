@@ -3868,6 +3868,12 @@ progress.progress-track::-moz-progress-bar {
   .plan-decision .button-row {
     gap: 4px;
   }
+  .filter-tabs[aria-label='Plan accounts'] button {
+    flex: 1 1 0;
+    padding-inline: 4px;
+    line-height: 1.15;
+  }
+  .filter-tabs[aria-label='Plan accounts'] button,
   .plan-decision button,
   .plan-summary button {
     min-height: 44px;

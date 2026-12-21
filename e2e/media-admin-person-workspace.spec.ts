@@ -362,7 +362,7 @@ test('a missing prerequisite is repaired within the person task while exact sele
   await expectContainedLayout(page);
 });
 
-test('confirming an owner inside the person workspace is reused for later account actions', async ({
+test('a Jellyfin owner linked on the migration plan is reused in Manage without another identity review', async ({
   page,
   admin,
   mutations,
@@ -375,24 +375,26 @@ test('confirming an owner inside the person workspace is reused for later accoun
   await page.goto('/#/users');
   await page.getByRole('searchbox', { name: 'Search users', exact: true }).fill('other_member');
   await page.getByRole('button', { name: 'Manage other_member', exact: true }).click();
-  let workspace = page.getByRole('dialog', { name: 'Manage other_member', exact: true });
-  await workspace.getByRole('tab', { name: 'Discord owner', exact: true }).click();
+  await page.getByRole('button', { name: 'Link owner in Migrate', exact: true }).click();
+  const link = page.getByRole('dialog', { name: 'Link other_member', exact: true });
+  await expect(link).toBeVisible();
+  expect(new URL(page.url()).hash).toBe('#/migrate');
+  await link.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.reload();
+  await page.getByRole('button', { name: 'Jellyfin accounts', exact: true }).click();
+  await expect(page.getByRole('row').filter({ hasText: 'Member template' })).toContainText(
+    'Protected',
+  );
+  await expect(page.getByRole('button', { name: 'Edit owner for Member template' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Edit owner for other_member', exact: true }).click();
+  await expect(link).toBeVisible();
   await chooseOwner(page);
-  await workspace.getByRole('button', { name: 'Review owner and accounts', exact: true }).click();
-  await expect(
-    workspace.getByRole('checkbox', { name: 'Jellyfin · other_member', exact: true }),
-  ).toBeChecked();
+  await expect(link).toContainText('@crew_owner');
   expect(relationshipCounts(admin).owners).toBe(0);
   expect(admin.writes).toEqual([]);
   await page.screenshot({ path: info.outputPath('owner-confirmation-viewport.png') });
-  await workspace
-    .getByRole('checkbox', { name: 'Jellyfin · other_member', exact: true })
-    .scrollIntoViewIfNeeded();
-  await page.screenshot({ path: info.outputPath('owner-account-selection-viewport.png') });
-  await workspace
-    .getByRole('button', { name: 'Approve identity & update roles', exact: true })
-    .click();
-  await expect(workspace).toHaveCount(0);
+  await link.getByRole('button', { name: 'Save owner', exact: true }).click();
+  await expect(link).toHaveCount(0);
   expect(
     admin.app.jellyport.service.mediaOwnerships.list(admin.app.jellyport.store.settings()),
   ).toEqual([
@@ -402,11 +404,12 @@ test('confirming an owner inside the person workspace is reused for later accoun
       discord_user_id: paidOwner,
     }),
   ]);
+  await page.goto('/#/users');
+  await page.getByRole('searchbox', { name: 'Search users', exact: true }).fill('other_member');
   await page.getByRole('button', { name: 'Manage other_member', exact: true }).click();
-  workspace = page.getByRole('dialog', { name: 'Manage other_member', exact: true });
-  await workspace.getByRole('tab', { name: 'Discord owner', exact: true }).click();
-  await expect(workspace.getByText('Owner already confirmed', { exact: true })).toBeVisible();
-  await expect(workspace).toContainText(paidOwner);
+  const workspace = page.getByRole('dialog', { name: 'Manage other_member', exact: true });
+  await expect(workspace.getByRole('tab', { name: 'Discord owner', exact: true })).toHaveCount(0);
+  await expect(workspace).not.toContainText(paidOwner);
   await expect(workspace.getByText('Linked Discord member', { exact: true })).toBeVisible();
   await expect(
     workspace.getByRole('searchbox', { name: 'Discord member', exact: true }),

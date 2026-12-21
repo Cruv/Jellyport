@@ -64,7 +64,6 @@ test('quick administration visits every task without overflow, tiny controls or 
     'Users',
     'Migrate users',
     'Create account',
-    'User mappings',
     'Account roles',
     'Memberships',
     'Activity',

@@ -58,6 +58,7 @@ async function enqueue(
   const ids = rows.map((row) => row.source_user_id);
   const review = await service.preview(ids, {
     signal: auth.signal,
+    individually_reviewed_owner: command.action === 'accept' ? rows[0]?.owner?.id : undefined,
     migration_scope: 'played_favorites',
     use_snapshots: command.use_snapshots ?? false,
   });
@@ -114,6 +115,7 @@ async function enqueue(
       if (
         exact?.id !== row.owner.id ||
         exact.username !== row.owner.username ||
+        exact.joined_at !== row.owner.joined_at ||
         exact.slot !== row.owner.slot
       )
         stale();

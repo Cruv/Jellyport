@@ -52,7 +52,7 @@ export default function MigrationPreviewDialog({
   busy,
   templateUserId,
 }: {
-  review: { preview: Preview; previewId: string; draft?: SavedMigration };
+  review: { preview: Preview; previewId: string; draft?: SavedMigration;replaceDraftRevision?:string };
   api: Api;
   close: () => void;
   startMigration: (event: FormEvent<HTMLFormElement>) => void;
@@ -88,6 +88,7 @@ export default function MigrationPreviewDialog({
     review.draft,
     choices,
     !!review.preview.source_server_id,
+    review.replaceDraftRevision,
   );
   const conflicts = new Set<string>();
   const seen = new Map<string, string>();

@@ -33,6 +33,7 @@ export type MigrationLifecycle = Pick<
   cutover_pending?: 'disabling' | 'enabling';
   cutover_error?: string;
   pending_cutover_sync?: boolean;
+  last_job_id?: string;
 };
 export interface MediaUser {
   migration?: MigrationLifecycle;

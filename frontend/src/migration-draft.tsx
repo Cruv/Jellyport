@@ -160,8 +160,9 @@ export function useSaveMigration(
   initial: SavedMigration | undefined,
   choices: Choices,
   enabled: boolean,
+  replaceRevision?:string,
 ) {
-  const revision = useRef(initial?.revision ?? null);
+  const revision = useRef(initial?.revision ?? replaceRevision ?? null);
   const payload = JSON.stringify(choices);
   const [saved, setSaved] = useState<string>();
   const [issue, setIssue] = useState('');
@@ -173,7 +174,7 @@ export function useSaveMigration(
     saving.current = true;
     void api<{ draft: SavedMigration }>(path, {
       method: 'PUT',
-      body: { preview_id: previewId, revision: revision.current, choices: JSON.parse(payload) },
+      body: { preview_id: previewId, revision: revision.current,...(replaceRevision && revision.current===replaceRevision?{replace_selection:true}:{}),choices: JSON.parse(payload) },
       keepalive: payload.length < 15000,
       signal: AbortSignal.timeout(15000),
     })

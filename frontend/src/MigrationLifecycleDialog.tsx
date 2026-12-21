@@ -32,7 +32,11 @@ export function MigrationLifecycleDialog({
   queued,
   openJob,
   refreshRoster,
+  currentUsers,
+  applied,
 }: {
+  currentUsers:MediaUser[];
+  applied?:()=>void;
   api: Api;
   users: MediaUser[];
   close: () => void;
@@ -43,6 +47,8 @@ export function MigrationLifecycleDialog({
 }) {
   const [submitting, setSubmitting] = useState<Action>();
   const [results, setResults] = useState<Result[]>();
+  const [submitted,setSubmitted]=useState<{action:Action;rows:SyncUser[]}>();
+  const [confirming,setConfirming]=useState(false);
   const [error, setError] = useState('');
   const started = useRef(false);
   const eligible = users.filter(canManageSync);
@@ -56,6 +62,14 @@ export function MigrationLifecycleDialog({
   const disabling = eligible.filter((user) => user.migration.cutover_pending === 'disabling');
   const enabling = eligible.filter((user) => user.migration.cutover_pending === 'enabling');
   const names = (rows: MediaUser[]) => rows.map((row) => row.Name).join(', ');
+  // Keep the original review frozen until submission. Only a new verified
+  // revision for that same account can offer the next step in this dialog.
+  const fresh=(id:string,job:string)=>{
+    const sent=submitted?.rows.find(row=>row.Id===id);
+    const current=currentUsers.find(row=>row.Id===id && row.Name===sent?.Name);
+    return current&&sent&&canManageSync(current)&&current.migration.last_job_id===job&&current.migration.revision!==sent.migration.revision
+      &&!current.migration.cutover_pending ? current:undefined;
+  };
 
   async function apply(action: Action, rows: SyncUser[]) {
     if (disabled || started.current || !rows.length) return;
@@ -70,6 +84,9 @@ export function MigrationLifecycleDialog({
           users: rows.map((user) => ({ id: user.Id, revision: user.migration.revision })),
         },
       });
+      setSubmitted({action,rows});
+      setConfirming(false);
+      if(response.results.some(entry=>!entry.error))applied?.();
       setResults(
         rows.map(
           (user) =>
@@ -88,6 +105,7 @@ export function MigrationLifecycleDialog({
       );
       queued?.();
     } finally {
+      started.current=false;
       setSubmitting(undefined);
       void refreshRoster?.();
     }
@@ -102,7 +120,10 @@ export function MigrationLifecycleDialog({
         }
         disabled={disabled || !!submitting}
         aria-busy={submitting === action}
-        onClick={() => void apply(action, rows)}
+        onClick={()=>{
+          if(action==='cutover' && rows.length>1 && label===actions.cutover)setConfirming(true);
+          else void apply(action, rows);
+        }}
       >
         {label}
         {users.length > 1 && ` (${rows.length})`}
@@ -128,13 +149,21 @@ export function MigrationLifecycleDialog({
           <p role="alert">{error}</p>
         ) : results ? (
           <div role="status" aria-label="Sync and cutover results">
-            {results.map((result) => (
+            {results.map((result) => {
+              const now=result.job_id?fresh(result.id,result.job_id):undefined;
+              const completed=now?.migration.last_outcome==='completed';
+              const canUndo=now?.migration.state==='cut_over' && submitted?.action==='cutover';
+              return (
               <div key={result.id} className="summary-card">
                 <strong>{users.find((user) => user.Id === result.id)?.Name}</strong>
                 {result.error ? (
                   <p role="alert">{result.error}</p>
                 ) : (
-                  <p>{result.message || (result.job_id ? 'Sync queued' : 'Updated')}</p>
+                  <>
+                    <p>{canUndo?'Cut over':completed?'Sync complete':now?'Open the report to review the sync.':result.message || (result.job_id ? 'Sync queued' : 'Updated')}</p>
+                    {now && users.length===1 && canUndo && button('undo',[now])}
+                    {now && users.length===1 && completed && submitted?.action==='sync' && now.migration.state==='migrated' && button('cutover',[now])}
+                  </>
                 )}
                 {result.job_id && openJob && (
                   <button
@@ -149,8 +178,18 @@ export function MigrationLifecycleDialog({
                   </button>
                 )}
               </div>
-            ))}
+            );})}
           </div>
+        ) : confirming ? (
+          <>
+            <h3>Disable Emby for {migrated.length} accounts?</h3>
+            <p>{names(migrated)}</p>
+            <p>After each final sync, Jellyport disables that account and privately messages its linked Discord member.</p>
+            <div className="button-row">
+              <button type="button" className="btn mt-13" disabled={!!submitting} onClick={()=>setConfirming(false)}>Cancel</button>
+              {button('cutover',migrated,'Confirm cutover')}
+            </div>
+          </>
         ) : (
           <>
             {!!skipped.length && <p className="section-note">Skipped · {names(skipped)}</p>}

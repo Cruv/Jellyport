@@ -114,6 +114,7 @@ type Dialog =
       preview: Preview;
       previewId: string;
       draft?: SavedMigration;
+      replaceDraftRevision?:string;
       followUpJob?: string;
     }
   | { kind: 'job'; job: Job; submissionReceipt?: string }
@@ -1157,12 +1158,20 @@ export default function App() {
           throw new Error(
             'The saved snapshot preview is incomplete. Refresh saved snapshots in Settings or choose live Emby reads.',
           );
+        let replaceDraftRevision:string|undefined;
         if (!draft && task.preview.source_server_id) {
           const result = await api<{ draft: SavedMigration | null }>('/api/migrations/draft', {
             signal: controller.signal,
           });
           if (!active()) return;
-          if (result.draft) draft = result.draft;
+          const saved=result.draft;
+          if(saved){
+            const current=task.preview;
+            if(saved.source_server_id===current.source_server_id && saved.destination_server_id===current.destination_server_id &&
+              (saved.users.length!==current.users.length || saved.users.some((user,index)=>user.source_user_id!==current.users[index]?.source_user_id)))
+              replaceDraftRevision=saved.revision;
+            else draft=saved;
+          }
         }
         if (draft && !sameAccounts(draft, task.preview))
           throw new Error(
@@ -1181,6 +1190,7 @@ export default function App() {
           kind: 'preview',
           previewId: task.id,
           draft,
+          replaceDraftRevision,
           followUpJob,
           preview: {
             ...task.preview,

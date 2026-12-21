@@ -51,15 +51,12 @@ export function useMigrationPlan(
   const [changing, setChanging] = useState<Change>();
   const request = useRef<AbortController | null>(null);
   const previous = useRef(users);
-  // Refresh decisions after a manual sync or failed attempt. An approved
-  // batch already has its job IDs and needs no second Discord roster read.
+  // Queue acceptance predates account creation. Refresh only on lifecycle
+  // transitions so the plan picks up the created ID, completion and cutover.
   useEffect(() => {
     if (changing || dialogOpen || previous.current === users) return;
     const before = new Map(previous.current.map((user) => [user.Id, user.migration]));
     previous.current = users;
-    const accepted = new Set(
-      plan?.rows.filter((row) => row.decision === 'accepted').map((row) => row.source_user_id),
-    );
     if (
       api &&
       plan &&
@@ -69,12 +66,12 @@ export function useMigrationPlan(
         const last = before.get(user.Id);
         const current = user.migration;
         return (
-          last &&
-          current &&
-          (!accepted.has(user.Id) || current.last_outcome !== 'completed') &&
-          (last.last_synced_at !== current.last_synced_at ||
-            last.last_outcome !== current.last_outcome ||
-            (last.state === 'migrating' && current.state !== 'migrating'))
+          current && current.state!=='migrating' && !current.pending_cutover_sync &&
+          (last?.last_synced_at !== current.last_synced_at ||
+            last?.last_outcome !== current.last_outcome ||
+            last?.state !== current.state ||
+            last?.cutover_pending!==current.cutover_pending ||
+            !!last?.pending_cutover_sync)
         );
       })
     )
@@ -309,7 +306,7 @@ export function PlanDecision({
   return (
     <div className="plan-decision">
       <span className={`status ${item === 'exceptions' ? 'warn' : item === 'ready' ? 'good' : ''}`}>
-        {blocked && item === 'exceptions'
+        {row.cut_over?'Done':blocked && item === 'exceptions'
           ? 'Blocked'
           : item === 'exceptions'
             ? 'Review'
@@ -325,7 +322,7 @@ export function PlanDecision({
           Open operation
         </button>
       )}
-      {row.decision === 'accepted' && edit && (
+      {row.decision === 'accepted' && !row.cut_over && edit && (
         <button
           className="text-button"
           aria-label={`Edit migration for ${row.source_username}`}

@@ -17,6 +17,7 @@ type Choices = Record<
 >;
 interface SaveDraft {
   preview_id: string;
+  replace_selection?:boolean;
   revision: string | null;
   choices: Choices;
 }
@@ -30,6 +31,7 @@ const saveSchema = {
   required: ['preview_id', 'revision', 'choices'],
   properties: {
     preview_id: uuid,
+    replace_selection:{type:'boolean'},
     revision: { anyOf: [uuid, { type: 'null' }] },
     choices: {
       type: 'object',
@@ -148,7 +150,15 @@ export function registerMigrationDrafts(
     const result = store.transaction(() => {
       const prior = read(store, owner);
       if (prior) {
-        if (!isDeepStrictEqual(confirmed(prior.selection), confirmed(selection)))
+        const saved=prior.selection;
+        // Replace a different selection atomically, only with its exact saved
+        // revision. Never transfer the old choices or relax same-account pins.
+        const replacement=request.body.replace_selection &&
+          saved.source_server_id===selection.source_server_id &&
+          saved.destination_server_id===selection.destination_server_id &&
+          (saved.users.length!==selection.users.length ||
+           saved.users.some((user,index)=>user.source_user_id!==selection.users[index]?.source_user_id));
+        if (!replacement && !isDeepStrictEqual(confirmed(saved), confirmed(selection)))
           return 'different';
         // A retry after a lost response must not advance the revision.
         if (prior.preview_hash === preview_hash && isDeepStrictEqual(prior.choices, choices))

@@ -83,3 +83,24 @@ test('resuming after a same-name replacement keeps the original choice and block
   expect(admin.app.jellyport.store.jobs()).toHaveLength(0);
   expect(admin.stateWrites).toHaveLength(0);
 });
+
+test('a different preview opens after cancelling a saved draft and keeps the second account independent', async ({
+  page,
+  admin,
+}) => {
+  const { review } = await chooseDestination(page);
+  await review.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.getByRole('button', { name: 'Clear selection' }).click();
+  await page.getByRole('checkbox', { name: 'Select river', exact: true }).check();
+  await page.getByRole('button', { name: 'Preview migration (1)' }).click();
+  await expect(review).toBeVisible();
+  await expect(review.locator('.preview-user-header strong')).toHaveText('river');
+  await expect(review.getByRole('button', { name: 'Start migration' })).toBeEnabled();
+  await expect(
+    review.getByRole('combobox', { name: 'Jellyfin destination for river' }),
+  ).toHaveValue('j-river');
+  await expectContainedLayout(page);
+  expect(admin.app.jellyport.store.jobs()).toEqual([]);
+  expect(admin.writes).toEqual([]);
+  expect(admin.stateWrites).toEqual([]);
+});

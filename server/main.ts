@@ -1393,7 +1393,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     return {
       emby: users.emby.map((user) => {
         const record=roster?.get(user.Id);
-        const migration=publicLifecycle(record,user.Name);
+        const migration={
+          ...publicLifecycle(record,user.Name),
+          ...(record?.source.username===user.Name && record.last_job_id?{last_job_id:record.last_job_id}:{}),
+        };
         return {
           ...summary(user),
           migration: record?.source.username===user.Name && finalizingCutover(service,record.last_job_id)

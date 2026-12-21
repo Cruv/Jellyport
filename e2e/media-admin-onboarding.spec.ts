@@ -1,79 +1,89 @@
-import { test, expect, paidOwner } from './media-admin-fixtures';
+import { test, expect } from '@playwright/test';
+import { startCommunity } from '../tests-ts/fixtures/community';
+import { walkFromEmpty } from './community-walk';
 
-for (const existing of [false, true])
-  test(`paid roles welcome ${existing ? 'an approved Emby owner' : 'a new subscriber'} with no administrator action`, async ({
-    admin,
-    page,
-    mutations,
-  }) => {
-    const { service, store } = admin.app.jellyport;
-    const guild = '900000000000000001';
-    const tier = '900000000000000002';
-    const verified = '900000000000000003';
-    const tos = '900000000000000004';
-    const roles = [tier];
-    store.saveSettings({
-      ...store.settings(),
-      discord_enabled: true,
-      discord_guild_id: guild,
-      auto_provision: true,
-      auto_create_new_subscribers: true,
-      new_subscriber_source: 'mee6_roles',
-      onboarding_roles: {
-        guild_id: guild,
-        verified_role_id: verified,
-        tos_role_id: tos,
-        tiers: [{ tier_id: 'sloop', role_id: tier }],
-      },
+test.use({ trace: 'off', screenshot: 'off' });
+test('paid onboarding from empty through the real gateway', async ({ page }, info) => {
+  const fixture = await startCommunity();
+  try {
+    const { gateway, signIn, creates } = fixture;
+    const { sloop, verified, tos } = gateway.ids;
+    const owner = gateway.join('freshsailor', [verified, tos], { silent: true });
+    const record = await walkFromEmpty(page, fixture, info);
+    expect(gateway.messages.length).toBe(0);
+    gateway.update(owner, [verified, tos, sloop]);
+    await expect.poll(() => gateway.messages.length, { timeout: 15000 }).toBe(1);
+    expect(await signIn(gateway.messages[0]!)).toBe('freshsailor');
+    expect(gateway.messages[0]!.content.includes('https://watch.example.test')).toBe(true);
+    expect(creates).toEqual(['freshsailor']);
+    expect(await record('New paid member through private sign-in')).toBe(0);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('bulk matches from empty provision new accounts and deliver the exact passwords', async ({
+  page,
+}, info) => {
+  test.setTimeout(180000);
+  const fixture = await startCommunity();
+  try {
+    const { gateway, signIn, creates, media } = fixture;
+    const { sloop, verified, tos } = gateway.ids;
+    const names = new Map<string, string>();
+    media.users.emby = Array.from({ length: 89 }, (_, i) => {
+      const Name = 'sailor' + String(i + 1).padStart(3, '0'),
+        Id = 'emby-' + Name;
+      names.set(gateway.join(Name, [sloop, verified, tos], { silent: true }), Name);
+      media.played[Id] = new Set(['1', '2']);
+      return {
+        Id,
+        Name,
+        Policy: { IsAdministrator: false, IsDisabled: false, EnableAllFolders: true },
+      };
     });
-    if (existing)
-      service.mediaOwnerships.save(
-        [
-          {
-            kind: 'emby',
-            server_id: 'demo-emby',
-            account_id: 'e-alex',
-            username: 'alex',
-            discord_user_id: paidOwner,
-            slot: 1,
-          },
-        ],
-        store.settings(),
-      );
-    const bot = service.bot!;
-    bot.onboardingMember = async (id) => ({ id, username: 'crew_owner', roles });
-    let authenticated = 0;
-    bot.sendCredentials = async (id, username, password, _url, _active, _message, delivery) => {
-      delivery!.guard();
-      // This synthetic media server records the credentials it accepted on creation.
-      const account = admin.servers.users.jellyfin.find((u) => u.Name === username);
-      if (
-        id === paidOwner &&
-        account &&
-        !account.Policy?.IsDisabled &&
-        password &&
-        admin.createdCredentials.some((c) => c.username === username && c.password === password)
-      )
-        authenticated++;
-    };
-    await page.goto('/');
-    await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
-    mutations.length = 0;
-    await service.onboardingRoleChange(paidOwner, [], [tier], guild);
-    await Promise.all([...service.jobTasks.values()]);
-    expect(store.jobCount()).toBe(0);
-    roles.push(verified, tos);
-    await service.onboardingRoleChange(paidOwner, [tier], roles, guild);
-    await Promise.all([...service.jobTasks.values()]);
-    expect(store.jobCount()).toBe(1);
-    expect(store.subscriptions()[0]?.status).toBe('applied');
-    expect(authenticated).toBe(1);
-    const user = admin.servers.users.jellyfin.find(
-      (u) => u.Name === (existing ? 'alex' : 'crew_owner'),
-    )!;
-    expect(user).toBeDefined();
-    if (existing) expect(admin.servers.played[user.Id]).toEqual(new Set(['1', '2', '3']));
-    expect(store.takeCredentials(store.jobs()[0]!.id)).toHaveLength(0);
-    expect(mutations).toEqual([]);
-    console.log(`ADMIN ACTIONS paid roles ${existing ? 'approved owner' : 'new subscriber'}: 0`);
-  });
+    const record = await walkFromEmpty(page, fixture, info);
+    expect(creates.length).toBe(0);
+    await page.getByRole('button', { name: 'Approve & migrate 89 matches', exact: true }).click();
+    await expect.poll(() => gateway.messages.length, { timeout: 120000 }).toBe(names.size);
+    expect(creates.slice().sort()).toEqual([...names.values()].sort());
+    for (const message of gateway.messages) {
+      const user = names.get(message.recipient);
+      expect(user).toBeTruthy();
+      expect(await signIn(message)).toBe(user);
+      const account = media.users.jellyfin.find((u) => u.Name === user)!;
+      expect(media.played[account.Id]).toEqual(new Set(['1', '2']));
+      names.delete(message.recipient);
+    }
+    expect(names.size).toBe(0);
+    expect(await record('89 Discord matches with new accounts and private sign-in')).toBe(1);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('an Emby owner linked in Migrate qualifies through Discord without asking for credentials', async ({
+  page,
+}, info) => {
+  const f = await startCommunity();
+  try {
+    const { gateway, signIn, media } = f;
+    const { sloop, verified, tos } = gateway.ids;
+    const owner = gateway.join('alex', [verified, tos], { silent: true });
+    const record = await walkFromEmpty(page, f, info);
+    await page.getByRole('button', { name: 'Edit migration for alex', exact: true }).click();
+    const edit = page.getByRole('dialog', { name: 'Edit alex' });
+    await edit.getByRole('button', { name: 'Link Emby only' }).click();
+    await expect(edit).toHaveCount(0);
+    expect(await record('Link the existing Emby owner')).toBeGreaterThan(0);
+    expect(gateway.messages.length).toBe(0);
+    gateway.update(owner, [verified, tos, sloop]);
+    await expect.poll(() => gateway.messages.length, { timeout: 12000 }).toBe(1);
+    expect(await signIn(gateway.messages[0]!)).toBe('alex');
+    const account = media.users.jellyfin.find((u) => u.Name === 'alex')!;
+    expect(media.played[account.Id]).toEqual(new Set(['1', '2', '3']));
+    expect(await record('Paid role for an approved Emby owner')).toBe(0);
+  } finally {
+    await f.close();
+  }
+});

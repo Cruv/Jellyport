@@ -125,7 +125,7 @@ function fixture() {
   };
 }
 
-it('zero administrator actions for a new paid household, private delivery once for each of three covered accounts', async () => {
+it('delivers privately once for each of three covered accounts in a paid household', async () => {
   const f = fixture();
   f.live.roles = [verified, tos, extra];
   await Promise.all([f.trigger(), f.trigger()]);
@@ -144,7 +144,7 @@ it('zero administrator actions for a new paid household, private delivery once f
   expect(f.store.takeCredentials(f.store.jobs()[0]!.id)).toEqual([]);
   expect(f.bot.membershipActive).not.toHaveBeenCalled();
 });
-it('zero administrator actions after approved ownership, no password reset and additive independent history', async () => {
+it('uses approved ownership without a password reset and verifies additive history', async () => {
   const f = fixture();
   f.service.mediaOwnerships.save(
     [

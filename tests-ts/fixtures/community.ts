@@ -77,6 +77,10 @@ export async function startCommunity() {
     if (!address || typeof address === 'string') throw Error('Expected Jellyfin loopback port');
     const jellyfinUrl = 'http://127.0.0.1:' + address.port;
     const creates: string[] = [];
+    let lost: string | undefined;
+    const loseNextCreateFor = (name: string) => {
+      lost = name;
+    };
     app = await createApp({
       demo: false,
       dataDir: dir,
@@ -90,6 +94,10 @@ export async function startCommunity() {
           creates.push(name);
           const row = await create(name, password);
           passwords.set(row.Id, password);
+          if (name === lost) {
+            lost = undefined;
+            throw new Error('Response lost after synthetic creation.');
+          }
           return row;
         };
         client.setPassword = async (id, password) => {
@@ -120,7 +128,18 @@ export async function startCommunity() {
         ? user.Name
         : null;
     }
-    return { url, jellyfinUrl, app, admin, media, gateway, creates, signIn, close };
+    return {
+      url,
+      jellyfinUrl,
+      app,
+      admin,
+      media,
+      gateway,
+      creates,
+      signIn,
+      loseNextCreateFor,
+      close,
+    };
   } catch (error) {
     await close();
     throw error;

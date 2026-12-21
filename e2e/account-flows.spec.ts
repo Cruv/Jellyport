@@ -194,10 +194,10 @@ test('the isolated demo shows Discord members and billing with usable media acco
   await navigate(page, 'Settings');
   await page.getByRole('tab', { name: 'Stripe', exact: true }).click();
   await expect(page.getByText('Simulated subscriptions', { exact: true })).toBeVisible();
-  await page.getByRole('tab', { name: 'Review links' }).click();
+  await expect(page.getByRole('tab', { name: 'Review links' })).toHaveCount(0);
   await expect(page.getByText('Synthetic new member', { exact: true })).toBeVisible();
-  await page.getByRole('combobox', { name: 'Identity links' }).selectOption('linked');
-  const crew = page.getByRole('article').filter({ hasText: 'Synthetic crew owner' });
+  await page.getByText(/^Linked customers \(/).click();
+  const crew = page.getByRole('listitem').filter({ hasText: 'Synthetic crew owner' });
   await expect(crew).toContainText('@crew_owner');
   await expectContainedLayout(page);
   await navigate(page, 'Users');

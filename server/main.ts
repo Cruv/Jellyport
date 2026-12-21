@@ -284,6 +284,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
   const stripe: StripeIntegration = new StripeIntegration(store, {
     onEntitlement: (fact) => service.recordStripeEntitlement(fact),
     clientFactory: demo ? demoBillingClient() : options.stripeClientFactory,
+    listDiscordMembers: async () => {
+      if (!service.bot?.roleRoster) throw new ServiceError('Connect Discord to match members.');
+      return service.bot.roleRoster();
+    },
     resolveDiscordMember: async (id) => {
       const identity = await service.bot!.recipientIdentity(id, false);
       if (identity.id !== id)

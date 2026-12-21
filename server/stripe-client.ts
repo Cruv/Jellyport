@@ -199,9 +199,15 @@ function identityHints(
 ): StripeIdentityCandidate[] {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
   const metadata = value as ObjectValue;
+  // An explicitly scoped hint must never become a global Discord identity,
+  // even when Stripe sends the guild with a customer instead of Checkout.
+  const guild_id = discordIdentity(metadata.guild_id) ? metadata.guild_id : undefined;
+  if (Object.hasOwn(metadata, 'guild_id') && !guild_id) return [];
   return ['discord_id', 'discord_user_id'].flatMap((field) => {
     const candidate = metadata[field];
-    return discordIdentity(candidate) ? [{ discord_user_id: candidate, source, field }] : [];
+    return discordIdentity(candidate)
+      ? [{ discord_user_id: candidate, source, field, ...(guild_id ? { guild_id } : {}) }]
+      : [];
   });
 }
 

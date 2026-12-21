@@ -1367,11 +1367,7 @@ describe('Settings draft and submission safeguards', () => {
     const key = screen.getByLabelText('Restricted Stripe API key');
     fireEvent.change(key, { target: { value: 'rk_test_synthetic_only' } });
     fireEvent.submit(stripeForm);
-    await waitFor(() =>
-      expect(p.notify).toHaveBeenCalledWith(
-        'Stripe settings saved. Account changes remain under review.',
-      ),
-    );
+    await waitFor(() => expect(p.notify).toHaveBeenCalledWith('Stripe settings saved.'));
     expect(p.requests.some((request) => request.path === '/api/settings')).toBe(false);
     expect(
       p.requests.find((request) => request.path === '/api/stripe/config')?.options?.body,

@@ -152,7 +152,9 @@ docker compose up -d jellyport
 
 The command confirms that authentication was reset. Open Jellyport and complete the wizard again using a valid API key for the same Jellyfin server, then sign in with your Jellyfin administrator account. The reset does not revoke keys on Jellyfin.
 
-If the same Jellyfin server has moved to a new address, add `--server-url http://NEW_JELLYFIN_ADDRESS:8096` after `reset-auth.js` in the reset command. This changes the address used by the wizard while still requiring the original Jellyfin server's identity. Without this option, recovery keeps the previous address fixed.
+If the same Jellyfin server has moved to a new address, add `--server-url http://NEW_JELLYFIN_ADDRESS:8096` after `reset-auth.js` in the reset command. This changes the address used by the wizard while still requiring the original Jellyfin server's identity. Without this option, recovery keeps the previous address fixed. When pairing verifies the original server ID, accounts, roles and approved links remain attached.
+
+For an Emby move, edit its address in Settings. Jellyport compares the authenticated ID against the saved installation. Older installations without identity evidence may need both addresses reachable during the move.
 
 For a Portainer bind-mount deployment, stop the container in Portainer, then run the equivalent command on the Docker host with its actual data directory and configured UID/GID:
 

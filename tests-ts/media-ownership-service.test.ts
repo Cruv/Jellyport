@@ -180,6 +180,7 @@ describe('approved media ownership in existing migration workflows', () => {
   });
 
   it('ignores ownership records for a different Emby server and reads server identity only once per preview', async () => {
+    store.assertMediaIdentity('emby', store.settings(), 'demo-emby');
     registered('emby', 'e-alex', owner, 1, { server_id: 'retired-emby' });
     registered('emby', 'e-sam', owner, 2);
     const preview = await service.preview(['e-alex', 'e-sam']);

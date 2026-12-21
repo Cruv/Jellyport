@@ -131,7 +131,7 @@ export class StripeRoleCleanup {
           settings.discord_enabled,
           settings.discord_guild_id,
           settings.new_subscriber_source,
-          this.store.authState(),
+          this.store.relationshipAuth(),
           this.adapter?.context(),
         ]),
       )

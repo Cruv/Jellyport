@@ -158,6 +158,8 @@ For roles saved before 0.6.1, copy settings from the source account again and re
 
 ## Migrate users
 
+The roster shows the last verified sync and how much of each person's history matched. A retry that fails leaves the earlier sync visible. Open the household timeline to see each person's paired accounts, Family status, role and subscription.
+
 Select Emby users and choose **Preview migration**. Review destinations and optional Discord owners together. Jellyport suggests exact Discord usernames, including covered extra accounts such as `alex_2`. Choose another member, skip optional links, or leave an account unlinked. **Start migration** approves the choices shown. Manage subscription changes separately in Memberships.
 
 Migration transfers **played status and favorites**. A confidently matched item played or favorited in Emby gains that flag in Jellyfin. Existing Jellyfin watched items and favorites are kept, including activity recorded after the Emby backup. Source unplayed or non-favorite values never clear destination flags. Favorites also transfer for unwatched items and supported non-playable types such as series and seasons, subject to the configured source adapter’s verified media types. Resume positions, play counts, playback dates, ratings/likes, playlists, profile images and Emby preferences are not migrated. Mid-episode and mid-movie progress is unsupported. New accounts still receive normal Jellyfin role/template defaults and generated passwords.

@@ -70,6 +70,7 @@ async function fixture() {
     },
     (settings) => settings,
   );
+  store.assertMediaIdentity('emby', store.settings(), 'demo-emby');
   let service = new Service(store, { clientFactory: servers.factory });
   const bot = {
     status: () => ({ connected: true }),

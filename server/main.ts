@@ -1,3 +1,4 @@
+import { verifyEmbyEdit } from './media-server-identity.js';
 import { migrationActions, remainingMigrationIds } from './job-outcome.js';
 import Fastify, {
   type FastifyError,
@@ -37,6 +38,7 @@ import {
 } from './service.js';
 import { WorkflowReadiness } from './workflow-readiness.js';
 import { WorkflowReviews } from './workflow-reviews.js';
+import { lifecycleRoster, publicLifecycle } from './household-lifecycle.js';
 import { registerMigrationDrafts } from './migration-drafts.js';
 import { PreviewTasks } from './preview-tasks.js';
 import { CloneReviews, type CloneAccountsInput } from './account-cloning.js';
@@ -325,7 +327,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
                 'new_subscriber_source',
               ].map((field) => store.settings()[field as keyof import('./types.js').Settings]),
               service.mediaOwnerships.scope(store.settings()),
-              store.authState(),
+              store.relationshipAuth(),
             ]),
           )
           .digest('hex'),
@@ -810,6 +812,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
         request.body.api_key,
         state.previousServerId,
       );
+      if (state.previousServerId && key.serverId !== state.previousServerId)
+        throw new JellyfinAuthError(
+          'Restore the paired Jellyfin server before completing setup.',
+          403,
+        );
       const client = service.clientFactory(serverUrl, request.body.api_key, 'jellyfin');
       let templates: MediaUser[];
       try {
@@ -875,6 +882,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
         connection.apiKey,
         connection.serverId,
       );
+      if (key.serverId !== connection.serverId)
+        throw new JellyfinAuthError('The paired Jellyfin server changed. Restart setup.', 403);
       const settings = {
         ...store.settings(),
         jellyfin_url: connection.serverUrl,
@@ -1112,19 +1121,28 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
       if (Object.keys(incoming).some((key) => !Object.hasOwn(DEFAULT_SETTINGS, key)))
         throw new ServiceError('Unknown setting supplied.');
       for (const key of SECRET_FIELDS) if (incoming[key] === '') delete incoming[key];
+      if (incoming.emby_api_key === null) incoming.emby_api_key = '';
       const fields = Object.keys(incoming);
       const expected = expectedRevisions as Record<string, unknown>;
       if (fields.some((key) => !Object.hasOwn(expected, key) || typeof expected[key] !== 'string'))
         throw new ServiceError('Refresh Settings before submitting changed fields.');
-      const current = store.settingRevisions();
-      const conflicts = fields.filter((key) => expected[key] !== (current[key] ?? '0'));
-      if (conflicts.length)
-        return reply.code(409).send({
+      const conflictsSinceLoad = (dependencies: string[] = []) => {
+        const revisions = store.settingRevisions();
+        const conflicts = fields.filter((key) => expected[key] !== (revisions[key] ?? '0'));
+        if (dependencies.some((key) => current[key] !== revisions[key]))
+          for (const key of dependencies)
+            if (current[key] !== revisions[key] && !conflicts.includes(key)) conflicts.push(key);
+        if (!conflicts.length) return false;
+        reply.code(409).send({
           detail:
             'Another save changed the same settings. Review the conflicts before saving again.',
           conflicts,
-          field_revisions: Object.fromEntries(conflicts.map((key) => [key, current[key] ?? '0'])),
+          field_revisions: Object.fromEntries(conflicts.map((key) => [key, revisions[key] ?? '0'])),
         });
+        return true;
+      };
+      const current = store.settingRevisions();
+      if (conflictsSinceLoad()) return reply;
       const binding = store.authState();
       if (binding?.kind === 'configured') {
         if (
@@ -1139,13 +1157,35 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
           throw new ServiceError('Use Replace Jellyfin API key to save a pre-created API key.');
         delete incoming.jellyfin_url;
       }
-      const previous = store.settings();
-      const settings = { ...previous, ...incoming };
-      validateSettings(settings);
-      if (settings.default_role_id && !service.roles.get(settings.default_role_id, settings))
-        throw new ServiceError('Choose an account role saved for this Jellyfin server.');
-      for (const key of ['emby_url', 'jellyfin_url', 'jellyfin_public_url'] as const)
-        settings[key] = settings[key].replace(/\/+$/, '');
+      const prepare = (previous: Settings) => {
+        const settings = { ...previous, ...incoming };
+        if (incoming.emby_url === '') settings.emby_api_key = '';
+        validateSettings(settings);
+        if (settings.default_role_id && !service.roles.get(settings.default_role_id, settings))
+          throw new ServiceError('Choose an account role saved for this Jellyfin server.');
+        for (const key of ['emby_url', 'jellyfin_url', 'jellyfin_public_url'] as const)
+          settings[key] = settings[key].replace(/\/+$/, '');
+        return settings;
+      };
+      let previous = store.settings();
+      let settings = prepare(previous);
+      let verifiedEmbyId: string | undefined;
+      if (
+        previous.emby_url !== settings.emby_url ||
+        previous.emby_api_key !== settings.emby_api_key
+      ) {
+        const original = session(request);
+        verifiedEmbyId = await verifyEmbyEdit(store, service.clientFactory, previous, settings);
+        if (
+          !original ||
+          session(request) !== original ||
+          !isDeepStrictEqual(binding, store.authState())
+        )
+          throw new JellyfinAuthError('Session ended. Reload the page.', 401);
+        if (conflictsSinceLoad(['emby_url', 'emby_api_key'])) return reply;
+        previous = store.settings();
+        settings = prepare(previous);
+      }
       if (!isDeepStrictEqual(previous, settings)) {
         discordAuthorityReviews.assertCutover(
           previous,
@@ -1153,7 +1193,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
           authorityReviewToken,
           request.cookies[COOKIE]!,
         );
-        store.saveSettings(settings);
+        store.saveSettings(settings, verifiedEmbyId);
         if (!isDeepStrictEqual(reviewSettings(previous), reviewSettings(settings))) {
           previews.close();
           workflowReviews.clear();
@@ -1224,6 +1264,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
   );
   app.get('/api/users', async () => {
     const users = await service.users();
+    const sourceIdentity = store.serverIdentity('emby');
+    const roster = sourceIdentity ? lifecycleRoster(store, sourceIdentity.id) : undefined;
     // Only the fields used by the interface cross the browser boundary. Upstream user
     // DTOs can contain private configuration and new fields added by server plugins.
     const summary = (user: MediaUser) => ({
@@ -1239,7 +1281,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
       },
     });
     return {
-      emby: users.emby.map(summary),
+      emby: users.emby.map((user) => ({
+        ...summary(user),
+        migration: publicLifecycle(roster?.get(user.Id), user.Name),
+      })),
       jellyfin: users.jellyfin.map(summary),
       errors: users.errors,
       template_user_id: store.settings().template_user_id,

@@ -6,6 +6,7 @@ import type { ClientFactory, MediaItem } from './media.js';
 import type { MediaServerObservation, Settings } from './types.js';
 import type { MigrationScope } from './migration.js';
 import { ServiceError } from './errors.js';
+import { restoreCapturedIdentity } from './media-server-identity.js';
 import { snapshotProcess } from './snapshot-process.js';
 import type { SnapshotHistoryDiagnostics } from './emby-snapshot-reader.js';
 import {
@@ -160,6 +161,16 @@ export class SourceSnapshots {
   async start(): Promise<void> {
     if (!this.directory || this.options.demo || this.timer) return;
     this.key = await snapshotKey(this.directory, true);
+    // An authenticated retained capture is independent evidence on upgrades.
+    const settings = this.store.settings();
+    if (!this.store.serverIdentity('emby') && settings.emby_url)
+      for (const id of this.state.generations) {
+        const capture = await this.result(id).catch(() => null);
+        if (capture && capture.binding.url === sourceUrl(settings)) {
+          restoreCapturedIdentity(this.store, settings, capture.binding.server_id);
+          break;
+        }
+      }
     for (const name of await readdir(this.directory))
       if (/^read-[a-f0-9-]{36}-[A-Za-z0-9]+$/.test(name))
         await rm(join(this.directory, name), { recursive: true, force: true });
@@ -410,6 +421,7 @@ export class SourceSnapshots {
           throw new ServiceError(
             'Emby did not return a verifiable server identity. Check the Emby connection.',
           );
+        this.store.assertMediaIdentity('emby', settings, info.Id);
         const version = snapshotVersionProvenance(info.Version);
         binding = {
           url: sourceUrl(settings),

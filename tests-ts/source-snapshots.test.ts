@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store, DEFAULT_SETTINGS } from '../server/store.js';
 import { SourceSnapshots } from '../server/source-snapshots.js';
+import { MediaOwnerships } from '../server/media-ownership.js';
 import { ImportCoordinator } from '../server/daily-import-schedule.js';
 import type { ClientFactory, MediaAPI, MediaItem } from '../server/media.js';
 import type { Job } from '../server/service.js';
@@ -577,7 +578,10 @@ it('allows switching from a fresher legacy capture to a valid older plugin backu
 it('allows original plugin history to replace a capture from a different bound connection', async () => {
   const f = await fixture();
   await f.complete();
-  f.store.saveSettings({ ...f.settings, emby_url: 'http://replacement-emby:8096' });
+  f.store.saveSettings(
+    { ...f.settings, emby_url: 'http://replacement-emby:8096' },
+    'fixture-emby-server',
+  );
   const next = await pluginCapture(f);
   expect((await f.manager.status()).records[0]?.id).toBe(next.id);
 });
@@ -1591,3 +1595,40 @@ it.each([undefined, '4.10.2.0', { private: 'fixture' }, '../private-fixture', '4
     ]);
   },
 );
+
+it('recovers authenticated Emby identity from a retained capture before accepting a replacement at the same address', async () => {
+  const f = await fixture();
+  await f.complete();
+  f.store.db.prepare("DELETE FROM media_server_identities WHERE kind='emby'").run();
+  await f.restart();
+  expect(f.store.serverIdentity('emby')?.id).toBe('fixture-emby-server');
+  f.client.systemInfo.mockResolvedValue({ Id: 'replacement' });
+  await expect(f.manager.refresh()).rejects.toThrow(/Emby server changed/);
+  expect((await f.manager.status()).records).toHaveLength(1);
+});
+
+it('keeps startup available but rejects both Emby identities when a retained capture conflicts with a legacy owner', async () => {
+  const f = await fixture();
+  await f.complete();
+  f.store.db.prepare("DELETE FROM media_server_identities WHERE kind='emby'").run();
+  new MediaOwnerships(f.store).save(
+    [
+      {
+        kind: 'emby',
+        server_id: 'legacy-owner-server',
+        account_id: userId,
+        username: 'fixture-user',
+        slot: 1,
+        discord_user_id: '111111',
+      },
+    ],
+    f.settings,
+  );
+  await f.restart();
+  expect(f.store.serverIdentity('emby')).toBeNull();
+  for (const id of ['fixture-emby-server', 'legacy-owner-server'])
+    expect(() => f.store.assertMediaIdentity('emby', f.settings, id)).toThrow(
+      /Emby server changed/,
+    );
+  expect((await f.manager.status()).records).toHaveLength(1);
+});

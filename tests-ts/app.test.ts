@@ -20,7 +20,7 @@ const standaloneDirectories: string[] = [];
 async function setup(demo = true) {
   const directory = mkdtempSync(join(tmpdir(), 'jellyport-api-'));
   const identity = {
-    serverId: 'test-server',
+    serverId: 'demo-jellyfin',
     userId: 'test-admin',
     username: 'admin',
     accessToken: 'test-token',
@@ -323,6 +323,7 @@ it('sets security headers and secure session attributes', async () => {
 it('validates saved settings and preserves blank secrets without exposing them', async () => {
   const app = await setup(false);
   const headers = await login(app);
+  app.jellyport.service.clientFactory = new DemoServers().factory;
   let response = await saveSettings(app, headers, {
     emby_url: 'https://emby.example/',
     emby_api_key: 'secret-key',
@@ -1037,7 +1038,7 @@ it('discards ready history previews when integration settings change', async () 
     mode: 'merge',
     migration_scope: 'watched_only',
     source_server_id: 'demo-emby',
-    destination_server_id: 'test-server',
+    destination_server_id: 'demo-jellyfin',
   });
   const started = await app.inject({
     method: 'POST',
@@ -1335,8 +1336,15 @@ it('returns only browser-required user fields rather than forwarding private ups
   const response = await app.inject({ url: '/api/users', headers });
   expect(response.statusCode).toBe(200);
   expect(response.body).not.toContain('private-upstream');
-  for (const user of [...response.json().emby, ...response.json().jellyfin]) {
-    expect(Object.keys(user).sort()).toEqual(['Id', 'Name', 'Policy']);
+  const { emby, jellyfin } = response.json();
+  expect(emby.length).toBeGreaterThan(0);
+  for (const user of [...emby, ...jellyfin]) {
+    const source = emby.includes(user);
+    expect(Object.keys(user).sort()).toEqual(
+      source ? ['Id', 'Name', 'Policy', 'migration'] : ['Id', 'Name', 'Policy'],
+    );
+    if (source)
+      expect(user.migration).toEqual({ state: 'discovered', last_synced_at: null, coverage: null });
     expect(
       Object.keys(user.Policy).every((key) => ['IsAdministrator', 'IsDisabled'].includes(key)),
     ).toBe(true);
@@ -1644,4 +1652,187 @@ it('returns the same durable creation job for a recovered or concurrent submissi
   expect((await submit('different-account')).statusCode).toBe(409);
   expect((await app.inject(`/api/jobs/receipts/${receipt}`)).statusCode).toBe(401);
   expect(app.jellyport.store.jobCount()).toBe(1);
+});
+
+it('verifies an Emby move against the old endpoint once, then protects the binding through disconnect and same-URL replacement', async () => {
+  const app = await setup(false);
+  const headers = await login(app);
+  const { store, service } = app.jellyport;
+  const old = 'https://old.example.test',
+    moved = 'https://moved.example.test';
+  // An upgraded store without a server-ID record has only its old endpoint.
+  store.saveSettings({
+    ...store.settings(),
+    emby_url: old,
+    emby_api_key: 'synthetic-old-key',
+    template_user_id: 'template',
+  });
+  const servers = new DemoServers();
+  const retained = service.profiles.save(
+    { kind: 'emby', user_id: 'e-sam', family: true, notes: '', owner_name: '' },
+    store.settings(),
+  );
+  const probes: string[] = [];
+  let oldUp = false,
+    replacement = false;
+  service.clientFactory = (url, key, kind) => {
+    const client = servers.factory(url, key, kind);
+    if (kind === 'emby')
+      client.systemInfo = async () => {
+        probes.push(url);
+        if (url === old && !oldUp) throw new Error('Synthetic outage; secret must stay private');
+        return { Id: url !== old && replacement ? 'substitute' : 'original' };
+      };
+    return client;
+  };
+  const failed = await saveSettings(app, headers, {
+    emby_url: moved,
+    emby_api_key: 'synthetic-next-key',
+  });
+  expect(failed.statusCode).toBe(400);
+  expect(failed.body).not.toContain('Synthetic outage');
+  expect(probes.splice(0)).toEqual([old]);
+  expect(store.settings()).toMatchObject({ emby_url: old, emby_api_key: 'synthetic-old-key' });
+  oldUp = true;
+  replacement = true;
+  expect((await saveSettings(app, headers, { emby_url: moved })).statusCode).toBe(400);
+  expect(store.settings().emby_url).toBe(old);
+  expect(probes.splice(0)).toEqual([old, moved]);
+  replacement = false;
+  const saved = await saveSettings(app, headers, {
+    emby_url: moved,
+    emby_api_key: 'synthetic-next-key',
+  });
+  expect(saved.statusCode).toBe(200);
+  expect(saved.body).not.toContain('synthetic-next-key');
+  expect(store.serverIdentity('emby')).toEqual({ id: 'original', address: moved, storage: old });
+  expect(probes.splice(0)).toEqual([old, moved]);
+  replacement = true;
+  const roster = (await app.inject({ url: '/api/users', headers })).json();
+  expect(roster.emby).toEqual([]);
+  expect(roster.errors.emby).toMatch(/Emby server changed/);
+  await expect(service.preview(['e-alex'])).rejects.toThrow(/Emby server changed/);
+  await expect(service.migrateUsers(['e-alex'])).rejects.toThrow(/Emby server changed/);
+  await expect(
+    service.saveAccountProfile({
+      kind: 'emby',
+      user_id: 'e-alex',
+      family: true,
+      notes: '',
+      owner_name: '',
+    }),
+  ).rejects.toThrow(/Emby server changed/);
+  expect(
+    (
+      await app.inject({
+        method: 'POST',
+        url: '/api/user-mappings',
+        headers,
+        payload: { source_user_id: 'e-alex', target_username: 'alias' },
+      })
+    ).statusCode,
+  ).toBe(400);
+  expect(store.jobs()).toHaveLength(0);
+  expect(service.profiles.list(store.settings())).toEqual([retained]);
+  expect(service.mappings.list(store.settings())).toHaveLength(0);
+  expect((await saveSettings(app, headers, { emby_api_key: null })).statusCode).toBe(200);
+  expect(store.settings()).toMatchObject({ emby_url: moved, emby_api_key: '' });
+  expect((await saveSettings(app, headers, { emby_api_key: 'synthetic-new' })).statusCode).toBe(
+    400,
+  );
+  expect((await saveSettings(app, headers, { emby_url: '' })).statusCode).toBe(200);
+  expect(store.settings()).toMatchObject({ emby_url: '', emby_api_key: '' });
+  expect(store.serverIdentity('emby')?.id).toBe('original');
+  expect(
+    (await saveSettings(app, headers, { emby_url: moved, emby_api_key: 'synthetic-new' }))
+      .statusCode,
+  ).toBe(400);
+  replacement = false;
+  expect(
+    (await saveSettings(app, headers, { emby_url: moved, emby_api_key: 'synthetic-new' }))
+      .statusCode,
+  ).toBe(200);
+  expect((await service.users()).emby).toHaveLength(servers.users.emby.length);
+});
+
+it('does not forget an unverified pre-upgrade endpoint on disconnect', async () => {
+  const app = await setup(false);
+  const headers = await login(app);
+  const { store, service } = app.jellyport;
+  const old = 'https://old.example.test';
+  store.saveSettings({ ...store.settings(), emby_url: old, emby_api_key: 'synthetic' });
+  service.clientFactory = new DemoServers().factory;
+  expect((await saveSettings(app, headers, { emby_url: '' })).statusCode).toBe(200);
+  expect(store.settings().emby_api_key).toBe('');
+  expect(store.serverIdentity('emby')).toBeNull();
+  expect(
+    (
+      await saveSettings(app, headers, {
+        emby_url: 'https://new.example.test',
+        emby_api_key: 'synthetic',
+      })
+    ).statusCode,
+  ).toBe(400);
+  expect(
+    (await saveSettings(app, headers, { emby_url: old, emby_api_key: 'synthetic' })).statusCode,
+  ).toBe(200);
+  expect(store.serverIdentity('emby')).toMatchObject({
+    id: 'demo-emby',
+    address: old,
+    storage: old,
+  });
+});
+
+it('rechecks field revisions after a slow Emby verification, merging unrelated drafts and rejecting stale proof', async () => {
+  const app = await setup(false);
+  const [first, second] = await Promise.all([login(app), login(app)]);
+  const { store, service } = app.jellyport;
+  const servers = new DemoServers();
+  service.clientFactory = servers.factory;
+  const old = 'https://old.example.test';
+  expect(
+    (await saveSettings(app, first, { emby_url: old, emby_api_key: 'synthetic' })).statusCode,
+  ).toBe(200);
+  async function duringMove(next: string, changes: Record<string, unknown>) {
+    let enter!: () => void, release!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      enter = resolve;
+    });
+    const resume = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    service.clientFactory = (url, key, kind) => {
+      const client = servers.factory(url, key, kind);
+      if (url === next)
+        client.systemInfo = async () => {
+          enter();
+          await resume;
+          return { Id: 'demo-emby' };
+        };
+      return client;
+    };
+    const moving = saveSettings(app, first, { emby_url: next });
+    await entered;
+    try {
+      expect((await saveSettings(app, second, changes)).statusCode).toBe(200);
+    } finally {
+      release();
+    }
+    return moving;
+  }
+  expect((await duringMove('https://one.example.test', { password_length: 19 })).statusCode).toBe(
+    200,
+  );
+  expect(store.settings()).toMatchObject({
+    password_length: 19,
+    emby_url: 'https://one.example.test',
+  });
+  const stale = await duringMove('https://two.example.test', { emby_api_key: 'synthetic-rotated' });
+  expect(stale.statusCode).toBe(409);
+  expect(stale.json().conflicts).toContain('emby_api_key');
+  expect(store.settings()).toMatchObject({
+    emby_url: 'https://one.example.test',
+    emby_api_key: 'synthetic-rotated',
+  });
+  expect(store.serverIdentity('emby')?.address).toBe('https://one.example.test');
 });

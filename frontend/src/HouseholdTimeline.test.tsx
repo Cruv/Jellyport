@@ -1,0 +1,78 @@
+// @vitest-environment jsdom
+import { afterEach, expect, it, vi } from 'vitest';
+import { cleanup, render, screen, within } from '@testing-library/react';
+import HouseholdTimeline from './HouseholdTimeline';
+
+afterEach(cleanup);
+
+it('groups by slot, keeps conflicting IDs visible and preserves access and household history', async () => {
+  const source = {
+    kind: 'emby',
+    account_id: 'e1',
+    username: 'Source',
+    slot: 1,
+    identity: 'confirmed',
+    access: null,
+  };
+  const target = {
+    kind: 'jellyfin',
+    account_id: 'j1',
+    username: 'Target',
+    slot: 1,
+    identity: 'linked',
+    access: 'disabled_by_jellyport',
+  };
+  const at = '2026-12-20T12:00:00Z';
+  const api = vi.fn().mockResolvedValue({
+    discord_user_id: 'owner',
+    authority: 'current',
+    username: 'Owner',
+    accounts: [
+      { ...source, account_id: 'e2', username: 'Other A', slot: 2 },
+      source,
+      target,
+      { ...source, account_id: 'e3', username: 'Other B', slot: 2 },
+    ],
+    pairs: [
+      {
+        slot: 1,
+        emby: source,
+        jellyfin: target,
+        family: true,
+        role_id: 'guest',
+        role_name: 'Guest role',
+        state: 'migrated',
+        last_synced_at: at,
+        coverage: 0.7,
+      },
+      {
+        slot: 2,
+        conflict: true,
+        state: 'discovered',
+        family: false,
+        last_synced_at: null,
+        coverage: null,
+      },
+    ],
+    stripe: { customer_count: 0, subscriptions: [] },
+    milestones: [
+      { key: 'activity', type: 'access', at, username: 'Target', kind: 'jellyfin', disabled: true },
+    ],
+  });
+  render(
+    <HouseholdTimeline api={api} owner={{ id: 'owner', username: 'Owner' }} close={vi.fn()} />,
+  );
+  const slot = within(await screen.findByRole('region', { name: 'Slot 1' }));
+  expect(slot.getByText('Slot 1 · Family · Guest role')).toBeTruthy();
+  expect(slot.getByText('Source')).toBeTruthy();
+  expect(slot.getByText('Target')).toBeTruthy();
+  expect(slot.getByText(/Disabled by Jellyport/)).toBeTruthy();
+  expect(slot.getByText('Migrated')).toBeTruthy();
+  expect(slot.getByText('70.0% matched')).toBeTruthy();
+  const conflict = within(screen.getByRole('region', { name: 'Slot 2' }));
+  expect(conflict.getByText('Conflicting accounts')).toBeTruthy();
+  expect(conflict.getByText('Other A')).toBeTruthy();
+  expect(conflict.getByText('Other B')).toBeTruthy();
+  expect(conflict.queryByText(/synced/i)).toBeNull();
+  expect(screen.getByText('Disabled Jellyfin account Target')).toBeTruthy();
+});

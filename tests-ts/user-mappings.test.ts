@@ -65,7 +65,7 @@ async function apiFixture(demo = false) {
     },
   );
   const identity = {
-    serverId: 'server',
+    serverId: 'demo-jellyfin',
     userId: 'admin-id',
     username: 'admin',
     accessToken: 'private-session-token',
@@ -91,7 +91,7 @@ async function apiFixture(demo = false) {
       {
         kind: 'configured',
         serverUrl: settings.jellyfin_url,
-        serverId: 'server',
+        serverId: 'demo-jellyfin',
         apiKeyName: 'test',
       },
       () => structuredClone(settings),

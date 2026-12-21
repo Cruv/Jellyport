@@ -96,6 +96,7 @@ export class UserOrganization {
           )
             throw new Error('Unverified account list');
           const info = await client.systemInfo();
+          if (kind === 'emby') this.service.store.assertMediaIdentity(kind, settings, info.Id);
           const auth = this.service.store.authState();
           if (
             kind === 'jellyfin' &&
@@ -520,6 +521,7 @@ export class UserOrganization {
             const client = this.service.client(settings, kind);
             try {
               const info = await client.systemInfo();
+              store.assertMediaIdentity(kind, settings, info.Id);
               const auth = store.authState();
               if (
                 typeof info.Id !== 'string' ||

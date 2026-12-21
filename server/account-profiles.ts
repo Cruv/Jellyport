@@ -67,11 +67,12 @@ function scope(
 ): AccountProfileScope | null {
   const mediaUrl = accountKind === 'emby' ? settings.emby_url : settings.jellyfin_url;
   if (!mediaUrl || !settings.jellyfin_url) return null;
-  const server_url = normalizeJellyfinUrl(mediaUrl);
-  const jellyfin_server_url = normalizeJellyfinUrl(settings.jellyfin_url);
+  const server_url = store.relationshipUrl(accountKind, settings);
+  const jellyfin_server_url = store.relationshipUrl('jellyfin', settings);
   const auth = store.authState();
   if (auth?.kind === 'configured') {
-    if (normalizeJellyfinUrl(auth.serverUrl) !== jellyfin_server_url) return null;
+    if (normalizeJellyfinUrl(auth.serverUrl) !== normalizeJellyfinUrl(settings.jellyfin_url))
+      return null;
     return { server_url, jellyfin_server_url, jellyfin_server_id: auth.serverId };
   }
   return { server_url, jellyfin_server_url };

@@ -99,7 +99,7 @@ export class AdminAlerts {
       return null;
     return {
       guild_id: settings.discord_guild_id,
-      server_url,
+      server_url: this.store.relationshipUrl('jellyfin', settings),
       server_id: auth?.kind === 'configured' ? auth.serverId : null,
     };
   }

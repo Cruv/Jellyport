@@ -1167,6 +1167,28 @@ describe('configured Jellyfin administrator sessions', () => {
     });
   });
 
+  it('rejects a mismatched authenticated server at both recovery boundaries without reassigning its scopes', async () => {
+    const value = await configured();
+    const store = value.app.jellyport.store;
+    const before = store.serverIdentity('jellyfin');
+    const reset = store.resetAuth();
+    const initial = await anonymous(value.app);
+    const mismatch = { serverId: 'replacement', apiKeyName: 'fixture' };
+    value.auth.validateApiKey.mockResolvedValueOnce(mismatch);
+    const rejected = await value.app.inject({
+      method: 'POST',
+      url: '/api/setup/connect',
+      headers: headers(initial),
+      payload: { jellyfin_url: SERVER_URL, api_key: API_KEY },
+    });
+    expect(rejected.statusCode).toBe(403);
+    const connection = await connect(value, initial);
+    value.auth.validateApiKey.mockResolvedValueOnce(mismatch);
+    expect((await complete(value, connection.current)).statusCode).toBe(403);
+    expect(store.authState()).toEqual(reset);
+    expect(store.serverIdentity('jellyfin')).toEqual(before);
+  });
+
   it('allows a local server-address recovery while retaining the original Jellyfin fingerprint', async () => {
     const value = await configured();
     const relocatedUrl = 'http://relocated-jellyfin:8096';

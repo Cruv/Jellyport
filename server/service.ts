@@ -1,4 +1,11 @@
 import {
+  assertMigrationSource,
+  migrationSourceScope,
+  MigrationSourceVerificationError,
+  verifiedRoster,
+  verifiedRosters,
+} from './media-server-identity.js';
+import {
   migrationAccess,
   carryMigrationFamily,
   confirmMigrationSuggestions,
@@ -555,7 +562,6 @@ class Mutex {
 class StoppedError extends Error {}
 class CanceledError extends StoppedError {}
 class SourcePreparationError extends ServiceError {}
-class MigrationSourceVerificationError extends ServiceError {}
 class DestinationPreparationError extends ServiceError {}
 class NewSubscriberOptInRequired extends ServiceError {}
 class SubscriptionSourceChanged extends ServiceError {}
@@ -881,49 +887,19 @@ export class Service {
     for (const { job, requests, settings } of this.store.queuedJobs())
       this.schedule(job, requests, settings);
   }
-  async users(): Promise<{
-    emby: MediaUser[];
-    jellyfin: MediaUser[];
-    errors: Record<string, string>;
-  }> {
+  async users() {
     const settings = this.store.settings();
-    const fetchUsers = async (kind: MediaKind): Promise<[MediaUser[], string | null]> => {
-      if (!settings[`${kind}_url`] || !settings[`${kind}_api_key`]) return [[], null];
-      try {
-        return [await this.withClient(settings, kind, (client) => client.users()), null];
-      } catch (error) {
-        if (error instanceof MediaError || error instanceof ServiceError)
-          return [[], error.message];
-        throw error;
-      }
-    };
-    const [emby, jellyfin] = await Promise.all([fetchUsers('emby'), fetchUsers('jellyfin')]);
-    const errors: Record<string, string> = {};
-    if (emby[1]) errors.emby = emby[1];
-    if (jellyfin[1]) errors.jellyfin = jellyfin[1];
-    return { emby: emby[0], jellyfin: jellyfin[0], errors };
+    return verifiedRosters(settings, (kind, servers) =>
+      this.withClient(settings, kind, (client) =>
+        verifiedRoster(this.store, settings, kind, client, servers),
+      ),
+    );
   }
   async embyUsers(): Promise<MediaUser[]> {
-    return this.withClient(this.store.settings(), 'emby', (client) => client.users());
-  }
-  private migrationSourceScope(settings: Settings, serverId: string): string {
-    return createHash('sha256')
-      .update(JSON.stringify([normalizeJellyfinUrl(settings.emby_url), serverId]))
-      .digest('hex');
-  }
-  private assertMigrationSource(
-    binding: MigrationSourceBinding,
-    serverId: unknown,
-    account: MediaUser,
-  ): void {
-    if (
-      serverId !== binding.server_id ||
-      account.Id !== binding.user_id ||
-      account.Name !== binding.username
-    )
-      throw new MigrationSourceVerificationError(
-        'The reviewed Emby server or source account changed. Prepare a new migration review.',
-      );
+    const settings = this.store.settings();
+    return this.withClient(settings, 'emby', (client) =>
+      verifiedRoster(this.store, settings, 'emby', client),
+    );
   }
   async verifyFollowUpSource(scope: string): Promise<void> {
     const settings = this.store.settings();
@@ -931,8 +907,8 @@ export class Service {
     if (
       typeof info.Id !== 'string' ||
       !info.Id ||
-      this.migrationSourceScope(this.store.settings(), info.Id) !== scope ||
-      this.migrationSourceScope(settings, info.Id) !== scope
+      migrationSourceScope(this.store, this.store.settings(), info.Id) !== scope ||
+      migrationSourceScope(this.store, settings, info.Id) !== scope
     )
       throw new ServiceError(
         'The original Emby server changed. Select current source accounts and review them individually.',
@@ -963,6 +939,7 @@ export class Service {
         observed_at: Date.now(),
       },
     };
+    this.store.assertMediaIdentity(kind, settings, info.Id);
   }
   observedMediaServers(): Partial<Record<MediaKind, MediaServerObservation>> {
     const settings = this.store.settings();
@@ -1473,6 +1450,7 @@ export class Service {
           const historyOnlyTargets: Record<string, ReviewedHistoryTarget> = {};
           const destinationInfo = await jellyfin.systemInfo();
           const destinationServerId = destinationInfo.Id;
+          this.store.assertMediaIdentity('jellyfin', settings, destinationServerId);
           checkCanceled();
           if (typeof destinationServerId !== 'string' || !destinationServerId)
             throw new ServiceError('The Jellyfin server identity could not be verified.');
@@ -1481,6 +1459,7 @@ export class Service {
             .list(settings)
             .filter((owner) => owner.kind === 'emby');
           const sourceInfo = await emby.systemInfo();
+          this.store.assertMediaIdentity('emby', settings, sourceInfo.Id);
           checkCanceled();
           const sourceServerId = sourceInfo.Id;
           if (typeof sourceServerId !== 'string' || !sourceServerId)
@@ -1498,7 +1477,7 @@ export class Service {
               const original = options.follow_up.sources[sourceId];
               if (!original)
                 throw new ServiceError('The original Emby source binding is unavailable.');
-              this.assertMigrationSource(original, sourceServerId, sourceUser);
+              assertMigrationSource(original, sourceServerId, sourceUser);
             }
             const mapping = this.mappings.getForSource(sourceId, settings);
             if (mapping && sourceUser.Name !== mapping.source_username)
@@ -2355,6 +2334,8 @@ export class Service {
       const settings = this.store.settings();
       await this.confirmPairedServer(settings);
       return this.withClient(settings, input.kind, async (client) => {
+        if (input.kind === 'emby')
+          this.store.assertMediaIdentity('emby', settings, (await client.systemInfo()).Id);
         const target = await client.user(input.user_id);
         if (target.Id !== input.user_id)
           throw new ServiceError('The selected media account changed. Refresh and try again.');
@@ -2416,6 +2397,7 @@ export class Service {
     signal?: AbortSignal,
   ): Promise<string> {
     const info = await client.systemInfo({ signal, retry: false });
+    this.store.assertMediaIdentity(kind, settings, info.Id);
     const auth = this.store.authState();
     if (
       typeof info.Id !== 'string' ||
@@ -3333,6 +3315,7 @@ export class Service {
                 guard();
                 if (typeof info.Id !== 'string' || !info.Id)
                   throw new ServiceError('The Emby source identity could not be verified.');
+                this.store.assertMediaIdentity('emby', settings, info.Id);
                 sourceServerId = info.Id;
                 const users = await client.users();
                 guard();
@@ -3600,7 +3583,11 @@ export class Service {
       if (this.mappings.get(mapping.id, settings)?.revision !== mapping.revision)
         throw new ServiceError('A user mapping changed. Review and try again.');
     if (newSubscriber && settings.emby_url && settings.emby_api_key)
-      assertNewSources(await this.withClient(settings, 'emby', (client) => client.users()));
+      assertNewSources(
+        await this.withClient(settings, 'emby', (client) =>
+          verifiedRoster(this.store, settings, 'emby', client),
+        ),
+      );
     const reductionRequests = requests.filter(({ access_disabled }) => access_disabled === true);
     plannedReduction = {
       targets: reductionRequests.map(({ membership_slot, username, target_user_id }) => [
@@ -4292,6 +4279,7 @@ export class Service {
           'jellyfin',
           async (jellyfin) => {
             const sourceInfo = await emby.systemInfo();
+            this.store.assertMediaIdentity('emby', settings, sourceInfo.Id);
             guard();
             const source = await emby.user(input.source_user_id);
             guard();
@@ -5041,6 +5029,7 @@ export class Service {
         (ownershipServerId && observedServerId !== ownershipServerId)
       )
         throw new ServiceError('The reviewed Emby server changed. Prepare a new migration review.');
+      this.store.assertMediaIdentity('emby', settings, observedServerId);
       for (const id of sourceUserIds) {
         const live = await client.user(id);
         admissionGuard?.();
@@ -5054,7 +5043,7 @@ export class Service {
       }
       return observedServerId;
     });
-    const sourceScope = this.migrationSourceScope(settings, sourceServerId);
+    const sourceScope = migrationSourceScope(this.store, settings, sourceServerId);
     const destinationCatalogPin = await this.withClient(settings, 'jellyfin', async (client) => {
       const info = await client.systemInfo();
       admissionGuard?.();
@@ -6647,10 +6636,11 @@ export class Service {
           throw new MigrationSourceVerificationError(
             'The reviewed Emby server changed. Prepare a new migration review.',
           );
+        this.store.assertMediaIdentity('emby', settings, info.Id);
         const user = emby.user(sourcePin!.user_id);
         const account = signal ? await abortable(user, signal) : await user;
         check();
-        this.assertMigrationSource(sourcePin!, info.Id, account);
+        assertMigrationSource(sourcePin!, info.Id, account);
         return account;
       } catch (error) {
         discardSourceCatalog();
@@ -6870,7 +6860,9 @@ export class Service {
           'Verify the configured Emby connection before automatic onboarding.',
         );
       if (settings.emby_url && settings.emby_api_key) {
-        const sources = await this.withClient(settings, 'emby', (client) => client.users());
+        const sources = await this.withClient(settings, 'emby', (client) =>
+          verifiedRoster(this.store, settings, 'emby', client),
+        );
         guard();
         if (sources.some((source) => names.has(caseFold(source.Name))))
           throw new ServiceError(

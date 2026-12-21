@@ -360,7 +360,7 @@ test('120 migration candidates paginate with cross-page selections retained unti
   });
   await page.goto('/');
   await navigate(page, 'Migrate users');
-  const size = (await isCompactLayout(page)) ? 5 : 25;
+  const size = (await isCompactLayout(page)) ? 10 : 25;
   const table = page.getByRole('table');
   await expect(table.getByRole('row')).toHaveCount(size + 1);
   await page.screenshot({ path: info.outputPath('migration-120.png'), fullPage: true });

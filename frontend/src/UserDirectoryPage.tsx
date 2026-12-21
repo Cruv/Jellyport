@@ -170,7 +170,7 @@ export default function UserDirectoryPage({
   navigate: (page: Page) => void;
   created?: (job: Job) => void;
   onMigrate?: (sourceIds: string[]) => void;
-  onLinkJellyfin?: (account:{id:string;name:string})=>void;
+  onLinkJellyfin?: (account: { id: string; name: string }) => void;
   onMembership?: (member: { id: string; username: string }) => void;
 }) {
   const workspaceFormId = useId();
@@ -753,9 +753,7 @@ export default function UserDirectoryPage({
           <div className="panel-header">
             <div>
               <h2>User directory</h2>
-              <p>
-                Select a person to manage access across their accounts.
-              </p>
+              <p>Select a person to manage access across their accounts.</p>
             </div>
             {!loading && <span className="status">{users.length} users</span>}
           </div>
@@ -1490,15 +1488,24 @@ export default function UserDirectoryPage({
                   Migrate played status
                 </button>
               )}
-              {onLinkJellyfin && settings.discord_enabled && !workspaceUser.discord_user_id && selectedWorkspaceAccount?.kind==='jellyfin' && !selectedWorkspaceAccount.account.protected && (
-                 <button className="btn" type="button" disabled={busy} onClick={()=>{
-                   const {id,name}=selectedWorkspaceAccount.account;
-                   closeWorkspace();
-                   onLinkJellyfin({id,name});
-                 }}>
-                   Link owner in Migrate
-                 </button>
-              )}
+              {onLinkJellyfin &&
+                settings.discord_enabled &&
+                !workspaceUser.discord_user_id &&
+                selectedWorkspaceAccount?.kind === 'jellyfin' &&
+                !selectedWorkspaceAccount.account.protected && (
+                  <button
+                    className="btn"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      const { id, name } = selectedWorkspaceAccount.account;
+                      closeWorkspace();
+                      onLinkJellyfin({ id, name });
+                    }}
+                  >
+                    Link owner in Migrate
+                  </button>
+                )}
               {onMembership && workspaceUser.discord_user_id && (
                 <button
                   className="btn"
@@ -1507,7 +1514,10 @@ export default function UserDirectoryPage({
                   onClick={() => {
                     const member = {
                       id: workspaceUser.discord_user_id!,
-                      username: workspaceUser.discord_username || workspaceAccounts[0]?.account.name || 'Linked member',
+                      username:
+                        workspaceUser.discord_username ||
+                        workspaceAccounts[0]?.account.name ||
+                        'Linked member',
                     };
                     closeWorkspace();
                     onMembership(member);

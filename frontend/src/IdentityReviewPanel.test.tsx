@@ -1,9 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import {
-  StripeIdentityAccountReview,
-} from './IdentityReviewPanel';
+import { StripeIdentityAccountReview } from './IdentityReviewPanel';
 import type {
   IdentityReviewApplyResult,
   IdentityReviewRow,
@@ -77,24 +75,39 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
-function page(
-  value = directory(),
-  respond?: Api,
-) {
+function page(value = directory(), respond?: Api) {
   const api = vi.fn(async <T,>(path: string, options?: ApiOptions) => {
     if (respond) return respond<T>(path, options);
     return (path === '/api/identity-review/apply' ? saved : value) as T;
   }) as Api;
   const notify = vi.fn();
-  const member=value.rows[0].member!;
-  return {...render(<StripeIdentityAccountReview api={api} notify={notify} demo={false}
-  customerId="cus_synthetic0" member={{id:member.id,username:member.username,display_name:null,nickname:null,membership_active:null}}
-  onApplied={vi.fn()} onCancel={vi.fn()}/>),api,notify};
+  const member = value.rows[0].member!;
+  return {
+    ...render(
+      <StripeIdentityAccountReview
+        api={api}
+        notify={notify}
+        demo={false}
+        customerId="cus_synthetic0"
+        member={{
+          id: member.id,
+          username: member.username,
+          display_name: null,
+          nickname: null,
+          membership_active: null,
+        }}
+        onApplied={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    ),
+    api,
+    notify,
+  };
 }
 const calls = (api: Api, path: string) =>
   (api as ReturnType<typeof vi.fn>).mock.calls.filter(([value]) => value === path);
 async function openFirst() {
-  await screen.findByRole('button',{name:'Approve identity & update roles'});
+  await screen.findByRole('button', { name: 'Approve identity & update roles' });
   return document.body;
 }
 
@@ -367,5 +380,4 @@ describe('Stripe identity approval and organization role recovery', () => {
     );
     expect(calls(p.api, '/api/identity-review/apply')).toHaveLength(1);
   });
-
 });

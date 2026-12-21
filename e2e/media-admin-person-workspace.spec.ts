@@ -372,10 +372,21 @@ test('a Jellyfin owner linked on the migration plan is reused in Manage without 
     discord_enabled: true,
     discord_guild_id: '999999999999999999',
   });
-  await page.goto('/#/migrate');
-  await page.getByRole('button', { name: 'Jellyfin accounts', exact: true }).click();
-  await page.getByRole('button', { name: 'Edit owner for other_member', exact: true }).click();
+  await page.goto('/#/users');
+  await page.getByRole('searchbox', { name: 'Search users', exact: true }).fill('other_member');
+  await page.getByRole('button', { name: 'Manage other_member', exact: true }).click();
+  await page.getByRole('button', { name: 'Link owner in Migrate', exact: true }).click();
   const link = page.getByRole('dialog', { name: 'Link other_member', exact: true });
+  await expect(link).toBeVisible();
+  expect(new URL(page.url()).hash).toBe('#/migrate');
+  await link.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.reload();
+  await page.getByRole('button', { name: 'Jellyfin accounts', exact: true }).click();
+  await expect(page.getByRole('row').filter({ hasText: 'Member template' })).toContainText(
+    'Protected',
+  );
+  await expect(page.getByRole('button', { name: 'Edit owner for Member template' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Edit owner for other_member', exact: true }).click();
   await expect(link).toBeVisible();
   await chooseOwner(page);
   await expect(link).toContainText('@crew_owner');

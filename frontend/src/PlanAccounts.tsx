@@ -22,14 +22,14 @@ export function PlanAccounts({
   refresh,
   initialJellyfin,
 }: {
-  initialJellyfin?: {id:string;name:string};
+  initialJellyfin?: { id: string; name: string };
   api: Api;
   source: 'discord' | 'jellyfin';
   users: Users;
   refresh: () => void;
 }) {
-  const [query, setQuery] = useState(initialJellyfin?.name??'');
-  const handoff=useRef(initialJellyfin);
+  const [query, setQuery] = useState(initialJellyfin?.name ?? '');
+  const handoff = useRef(initialJellyfin);
   const [directory, setDirectory] = useState<IdentityReviewSnapshot>();
   const [failure, setFailure] = useState('');
   const [version, reload] = useState(0);
@@ -59,18 +59,29 @@ export function PlanAccounts({
       });
     return () => controller.abort();
   }, [api, version]);
-  useEffect(()=>{
-    const target=handoff.current;
-    if(!directory || !target || source!=='jellyfin')return;
-    handoff.current=undefined;
-    const current=users.jellyfin.find(user=>user.Id===target.id && user.Name===target.name);
-    const row=directory.accounts.find(item=>item.kind==='jellyfin' && item.id===target.id && item.name===target.name);
-    if(!directory.sources.jellyfin.complete || !current || !row || row.administrator || row.owner_discord_id || row.ownership_conflict){
+  useEffect(() => {
+    const target = handoff.current;
+    if (!directory || !target || source !== 'jellyfin') return;
+    handoff.current = undefined;
+    const current = users.jellyfin.find(
+      (user) => user.Id === target.id && user.Name === target.name,
+    );
+    const row = directory.accounts.find(
+      (item) => item.kind === 'jellyfin' && item.id === target.id && item.name === target.name,
+    );
+    if (
+      !directory.sources.jellyfin.complete ||
+      !current ||
+      !row ||
+      row.administrator ||
+      row.owner_discord_id ||
+      row.ownership_conflict
+    ) {
       setFailure(`${target.name} is no longer available for linking. Refresh the list.`);
       return;
     }
     edit(current);
-  },[directory,source,users]);
+  }, [directory, source, users]);
   const saved = () => {
     edit(undefined);
     select(undefined);

@@ -490,7 +490,11 @@ export function registerUserMappingRoutes(app: JellyportApp): void {
         store.assertMediaIdentity('emby', settings, (await emby.systemInfo()).Id);
         store.assertMediaIdentity('jellyfin', settings, (await jellyfin.systemInfo()).Id);
         const source = await emby.user(input.source_user_id);
-        if (source.Id !== input.source_user_id || (input.expected_source_username !== undefined && input.expected_source_username !== source.Name))
+        if (
+          source.Id !== input.source_user_id ||
+          (input.expected_source_username !== undefined &&
+            input.expected_source_username !== source.Name)
+        )
           throw new ServiceError('Emby returned a different user. Reload the user list.');
         let targetId: string | null = input.target_user_id ?? null;
         let targetName: string;
@@ -559,20 +563,22 @@ export function registerUserMappingRoutes(app: JellyportApp): void {
             discord_username: discordName,
             membership_slot: input.membership_slot ?? 1,
           },
-          settings, input.expected_revision,
+          settings,
+          input.expected_revision,
         );
       } finally {
         await Promise.allSettled([emby.close(), ...(jellyfin ? [jellyfin.close()] : [])]);
       }
     },
   );
-  app.delete<{ Params: { id: string }; Querystring: {expected_revision?:string} }>(
+  app.delete<{ Params: { id: string }; Querystring: { expected_revision?: string } }>(
     '/api/user-mappings/:id',
     {
       schema: {
         querystring: {
-          type: 'object', additionalProperties: false,
-          properties: { expected_revision: identifier }
+          type: 'object',
+          additionalProperties: false,
+          properties: { expected_revision: identifier },
         },
         params: {
           type: 'object',
@@ -584,8 +590,11 @@ export function registerUserMappingRoutes(app: JellyportApp): void {
     },
     async (request) => {
       if (service.demo) throw new ServiceError('Demo user mappings are read-only.');
-      const settings=store.settings();
-      if (request.query.expected_revision && mappings.get(request.params.id, settings)?.revision !== request.query.expected_revision)
+      const settings = store.settings();
+      if (
+        request.query.expected_revision &&
+        mappings.get(request.params.id, settings)?.revision !== request.query.expected_revision
+      )
         throw new ServiceError('The account link changed. Reload the plan.');
       mappings.delete(request.params.id, settings);
       return { deleted: true };

@@ -727,7 +727,7 @@ describe('membership task workflow', () => {
           ...plan,
           ...(problem === 'wrong-owner'
             ? { discord_user_id: '223456789012345678' }
-            : {account_limit:1}),
+            : { account_limit: 1 }),
         }),
       });
       await manage();
@@ -826,5 +826,4 @@ describe('membership task workflow', () => {
     expect(screen.queryByRole('searchbox', { name: 'Discord member' })).toBeNull();
     expect(writes(f.requests)).toEqual([]);
   });
-
 });

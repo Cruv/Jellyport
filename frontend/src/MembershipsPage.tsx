@@ -256,15 +256,7 @@ export default function MembershipsPage({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [
-    api,
-    requestKey,
-    checkVersion,
-    busy,
-    active,
-    view,
-    createAction.ready,
-  ]);
+  }, [api, requestKey, checkVersion, busy, active, view, createAction.ready]);
   useEffect(() => {
     if (review && review.draftKey !== requestKey && !busyRef.current) setReview(null);
   }, [requestKey, review]);
@@ -330,11 +322,7 @@ export default function MembershipsPage({
     });
   }
   async function provision() {
-    if (
-      !review ||
-      busyRef.current
-    )
-      return;
+    if (!review || busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
     setError('');
@@ -601,228 +589,226 @@ export default function MembershipsPage({
               </span>
             </div>
             <div className="panel-body form-stack">
-                <form className="form-stack" onSubmit={showReview}>
-                  <DiscordMemberPicker
-                    api={api}
-                    value={member}
-                    onChange={selectMember}
-                    disabled={busy || loading}
-                    allowInactive={accessMode === 'complimentary'}
-                  />
-                  {member && (
-                    <section
-                      className="summary-card form-stack"
-                      aria-label="Member workflow requirements"
+              <form className="form-stack" onSubmit={showReview}>
+                <DiscordMemberPicker
+                  api={api}
+                  value={member}
+                  onChange={selectMember}
+                  disabled={busy || loading}
+                  allowInactive={accessMode === 'complimentary'}
+                />
+                {member && (
+                  <section
+                    className="summary-card form-stack"
+                    aria-label="Member workflow requirements"
+                  >
+                    <div>
+                      <h3>@{member.username}</h3>
+                      <p className="section-note">
+                        {existing
+                          ? 'Saved membership and confirmed account relationships are reused.'
+                          : 'New membership. Jellyfin access remains optional.'}
+                      </p>
+                    </div>
+                    {currentCheck.pending && (
+                      <p role="status">Checking account requirements before review…</p>
+                    )}
+                    {currentCheck.error && (
+                      <Callout warning title="Resolve this before updating accounts">
+                        <p>{currentCheck.error}</p>
+                      </Callout>
+                    )}
+                    {currentCheck.error && provisionJellyfin && !createAction.ready && (
+                      <WorkflowRequirements action="create_account" compact />
+                    )}
+                    {currentCheck.value && (
+                      <p className="section-note">
+                        {currentCheck.value.policy_only
+                          ? 'Policy-only update: no media account or identity mapping is required.'
+                          : `${currentCheck.value.accounts.length} account ${currentCheck.value.accounts.length === 1 ? 'change' : 'changes'} checked. Existing accounts keep their confirmed owner and names.`}
+                      </p>
+                    )}
+                    {existing?.links.length ? (
+                      <p className="section-note">
+                        Linked Jellyfin accounts:{' '}
+                        {existing.links.map((link) => link.username).join(', ')}
+                      </p>
+                    ) : null}
+                    <div className="button-row">
+                      <button
+                        type="button"
+                        className="btn btn-quiet"
+                        onClick={() =>
+                          setTimelineOwner({ id: member.id, username: member.username })
+                        }
+                      >
+                        Open household timeline
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-quiet"
+                        disabled={busy || loading}
+                        onClick={() => navigateWorkspace({ page: 'migrate' })}
+                      >
+                        Edit accounts in Migrate
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-quiet"
+                        disabled={busy || currentCheck.pending}
+                        onClick={() => setCheckVersion((value) => value + 1)}
+                      >
+                        Check requirements again
+                      </button>
+                    </div>
+                  </section>
+                )}
+                {stripePriceReview && (
+                  <div className="support-note">
+                    <strong>Review verified Stripe access</strong>
+                    <p>This review uses the member and tier from the Stripe event.</p>
+                    <button
+                      type="button"
+                      className="text-button"
+                      disabled={busy}
+                      onClick={() => selectMember(member)}
                     >
-                      <div>
-                        <h3>@{member.username}</h3>
-                        <p className="section-note">
-                          {existing
-                            ? 'Saved membership and confirmed account relationships are reused.'
-                            : 'New membership. Jellyfin access remains optional.'}
-                        </p>
-                      </div>
-                      {currentCheck.pending && (
-                        <p role="status">Checking account requirements before review…</p>
-                      )}
-                      {currentCheck.error && (
-                        <Callout warning title="Resolve this before updating accounts">
-                          <p>{currentCheck.error}</p>
-                        </Callout>
-                      )}
-                      {currentCheck.error && provisionJellyfin && !createAction.ready && (
-                        <WorkflowRequirements action="create_account" compact />
-                      )}
-                      {currentCheck.value && (
-                        <p className="section-note">
-                          {currentCheck.value.policy_only
-                            ? 'Policy-only update: no media account or identity mapping is required.'
-                            : `${currentCheck.value.accounts.length} account ${currentCheck.value.accounts.length === 1 ? 'change' : 'changes'} checked. Existing accounts keep their confirmed owner and names.`}
-                        </p>
-                      )}
-                      {existing?.links.length ? (
-                        <p className="section-note">
-                          Linked Jellyfin accounts:{' '}
-                          {existing.links.map((link) => link.username).join(', ')}
-                        </p>
-                      ) : null}
-                      <div className="button-row">
-                        <button
-                          type="button"
-                          className="btn btn-quiet"
-                          onClick={() =>
-                            setTimelineOwner({ id: member.id, username: member.username })
-                          }
-                        >
-                          Open household timeline
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-quiet"
-                          disabled={busy || loading}
-                          onClick={() => navigateWorkspace({ page: 'migrate' })}
-                        >
-                          Edit accounts in Migrate
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-quiet"
-                          disabled={busy || currentCheck.pending}
-                          onClick={() => setCheckVersion((value) => value + 1)}
-                        >
-                          Check requirements again
-                        </button>
-                      </div>
-                    </section>
-                  )}
-                  {stripePriceReview && (
-                    <div className="support-note">
-                      <strong>Review verified Stripe access</strong>
-                      <p>This review uses the member and tier from the Stripe event.</p>
+                      Start independent policy edit
+                    </button>
+                  </div>
+                )}
+                <div className="field-row">
+                  <div className="field">
+                    <label htmlFor="membership-access-mode">Access policy</label>
+                    <select
+                      id="membership-access-mode"
+                      value={accessMode}
+                      disabled={busy || loading || !!stripePriceReview}
+                      onChange={(event) =>
+                        setAccessMode(event.target.value as 'subscription' | 'complimentary')
+                      }
+                    >
+                      <option value="subscription">Subscription managed</option>
+                      <option value="complimentary">Complimentary · admin managed</option>
+                    </select>
+                    <small>
+                      Use complimentary access for family and other non-paying Discord members.
+                      Users without Discord can have independent accounts from{' '}
                       <button
                         type="button"
                         className="text-button"
-                        disabled={busy}
-                        onClick={() => selectMember(member)}
+                        onClick={() => navigateWorkspace({ page: 'accounts' })}
                       >
-                        Start independent policy edit
+                        Create account
                       </button>
-                    </div>
-                  )}
-                  <div className="field-row">
+                      .
+                    </small>
+                  </div>
+                  {accessMode === 'subscription' ? (
                     <div className="field">
-                      <label htmlFor="membership-access-mode">Access policy</label>
+                      <label htmlFor="membership-tier">Membership tier</label>
                       <select
-                        id="membership-access-mode"
-                        value={accessMode}
+                        id="membership-tier"
+                        value={tierId}
+                        onChange={(event) => setTierId(event.target.value)}
                         disabled={busy || loading || !!stripePriceReview}
-                        onChange={(event) =>
-                          setAccessMode(event.target.value as 'subscription' | 'complimentary')
-                        }
+                        required
                       >
-                        <option value="subscription">Subscription managed</option>
-                        <option value="complimentary">Complimentary · admin managed</option>
+                        {!tiers.some((item) => item.id === tierId) && (
+                          <option value="">Select a configured tier</option>
+                        )}
+                        {tiers.map((item) => (
+                          <option key={item.id} value={item.id}>
+                            {item.name} · {item.account_limit}{' '}
+                            {item.account_limit === 1 ? 'account' : 'accounts'}
+                          </option>
+                        ))}
                       </select>
                       <small>
-                        Use complimentary access for family and other non-paying Discord members.
-                        Users without Discord can have independent accounts from{' '}
-                        <button
-                          type="button"
-                          className="text-button"
-                          onClick={() => navigateWorkspace({ page: 'accounts' })}
-                        >
-                          Create account
-                        </button>
-                        .
+                        Tier names, trusted subscription plan names, and account limits can be
+                        changed in Settings.
                       </small>
                     </div>
-                    {accessMode === 'subscription' ? (
-                      <div className="field">
-                        <label htmlFor="membership-tier">Membership tier</label>
-                        <select
-                          id="membership-tier"
-                          value={tierId}
-                          onChange={(event) => setTierId(event.target.value)}
-                          disabled={busy || loading || !!stripePriceReview}
-                          required
-                        >
-                          {!tiers.some((item) => item.id === tierId) && (
-                            <option value="">Select a configured tier</option>
-                          )}
-                          {tiers.map((item) => (
-                            <option key={item.id} value={item.id}>
-                              {item.name} · {item.account_limit}{' '}
-                              {item.account_limit === 1 ? 'account' : 'accounts'}
-                            </option>
-                          ))}
-                        </select>
-                        <small>
-                          Tier names, trusted subscription plan names, and account limits can be
-                          changed in Settings.
-                        </small>
-                      </div>
-                    ) : (
-                      <div className="field">
-                        <label htmlFor="complimentary-allowance">
-                          Complimentary account allowance
-                        </label>
-                        <select
-                          id="complimentary-allowance"
-                          value={complimentaryLimit}
-                          disabled={busy || loading}
-                          onChange={(event) => setComplimentaryLimit(Number(event.target.value))}
-                        >
-                          {[1, 2, 3].map((count) => (
-                            <option key={count} value={count}>
-                              {count} {count === 1 ? 'account' : 'accounts'}
-                            </option>
-                          ))}
-                        </select>
-                        <small>
-                          Billing events do not disable these accounts. Save this policy to protect
-                          existing accounts without creating or changing any accounts.
-                        </small>
-                      </div>
-                    )}
-                  </div>
-                  <label className="check-card">
-                    <input
-                      className="checkbox"
-                      type="checkbox"
-                      aria-label="Enable Jellyfin account provisioning"
-                      checked={provisionJellyfin}
-                      disabled={busy || loading}
-                      onChange={(event) => setProvisionJellyfin(event.target.checked)}
-                    />
-                    <span>
-                      <strong>Enable Jellyfin account provisioning</strong>
+                  ) : (
+                    <div className="field">
+                      <label htmlFor="complimentary-allowance">
+                        Complimentary account allowance
+                      </label>
+                      <select
+                        id="complimentary-allowance"
+                        value={complimentaryLimit}
+                        disabled={busy || loading}
+                        onChange={(event) => setComplimentaryLimit(Number(event.target.value))}
+                      >
+                        {[1, 2, 3].map((count) => (
+                          <option key={count} value={count}>
+                            {count} {count === 1 ? 'account' : 'accounts'}
+                          </option>
+                        ))}
+                      </select>
                       <small>
-                        Optional. Leave off for Emby-only and non-media members. Saving access never
-                        creates accounts or migrates history.
+                        Billing events do not disable these accounts. Save this policy to protect
+                        existing accounts without creating or changing any accounts.
                       </small>
-                    </span>
-                  </label>
-                  {member && tier && provisionJellyfin && usernames.length > 0 && (
-                    <div className="support-note">
-                      <strong>
-                        {existing ? 'Saved account names are preserved.' : 'Expected account names'}
-                      </strong>
-                      <p>{usernames.join(', ')}</p>
-                      <p>
-                        Change account names or owners on Migrate.
-                      </p>
                     </div>
                   )}
-                  <div className="form-actions">
-                    {!stripePriceReview && (
-                      <button
-                        className="btn"
-                        type="button"
-                        disabled={!member || !tier || !loaded || loading || busy}
-                        onClick={() => void saveAccess()}
-                      >
-                        Save access policy
-                      </button>
-                    )}
-                    <button
-                      className="btn btn-primary"
-                      type="submit"
-                      disabled={
-                        !member ||
-                        !tier ||
-                        !loaded ||
-                        loading ||
-                        busy ||
-                        currentCheck.pending ||
-                        !currentCheck.value ||
-                        !!currentCheck.error
-                      }
-                    >
-                      <Icon name="check" />{' '}
-                      {currentCheck.pending ? 'Checking requirements…' : 'Review membership update'}
-                    </button>
+                </div>
+                <label className="check-card">
+                  <input
+                    className="checkbox"
+                    type="checkbox"
+                    aria-label="Enable Jellyfin account provisioning"
+                    checked={provisionJellyfin}
+                    disabled={busy || loading}
+                    onChange={(event) => setProvisionJellyfin(event.target.checked)}
+                  />
+                  <span>
+                    <strong>Enable Jellyfin account provisioning</strong>
+                    <small>
+                      Optional. Leave off for Emby-only and non-media members. Saving access never
+                      creates accounts or migrates history.
+                    </small>
+                  </span>
+                </label>
+                {member && tier && provisionJellyfin && usernames.length > 0 && (
+                  <div className="support-note">
+                    <strong>
+                      {existing ? 'Saved account names are preserved.' : 'Expected account names'}
+                    </strong>
+                    <p>{usernames.join(', ')}</p>
+                    <p>Change account names or owners on Migrate.</p>
                   </div>
-                </form>
+                )}
+                <div className="form-actions">
+                  {!stripePriceReview && (
+                    <button
+                      className="btn"
+                      type="button"
+                      disabled={!member || !tier || !loaded || loading || busy}
+                      onClick={() => void saveAccess()}
+                    >
+                      Save access policy
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-primary"
+                    type="submit"
+                    disabled={
+                      !member ||
+                      !tier ||
+                      !loaded ||
+                      loading ||
+                      busy ||
+                      currentCheck.pending ||
+                      !currentCheck.value ||
+                      !!currentCheck.error
+                    }
+                  >
+                    <Icon name="check" />{' '}
+                    {currentCheck.pending ? 'Checking requirements…' : 'Review membership update'}
+                  </button>
+                </div>
+              </form>
               <details className="help-details">
                 <summary>Access rules and available actions</summary>
                 <p>
@@ -872,11 +858,7 @@ export default function MembershipsPage({
               >
                 Cancel
               </button>
-              <button
-                className="btn btn-primary"
-                disabled={busy}
-                onClick={() => void provision()}
-              >
+              <button className="btn btn-primary" disabled={busy} onClick={() => void provision()}>
                 {busy
                   ? 'Saving…'
                   : review.plan.policy_only

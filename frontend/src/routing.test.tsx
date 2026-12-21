@@ -43,18 +43,14 @@ function UserTabs() {
 }
 
 describe('allowlisted structural workspace routes', () => {
-  it.each([
-    'overview',
-    'users',
-    'migrate',
-    'roles',
-    'accounts',
-    'activity',
-  ])('round trips the %s page without including record state', (page) => {
-    const route = parseWorkspaceRoute(`#/${page}`);
-    expect(route.page).toBe(page);
-    expect(workspaceRouteHash(route)).toBe(`#/${page}`);
-  });
+  it.each(['overview', 'users', 'migrate', 'roles', 'accounts', 'activity'])(
+    'round trips the %s page without including record state',
+    (page) => {
+      const route = parseWorkspaceRoute(`#/${page}`);
+      expect(route.page).toBe(page);
+      expect(workspaceRouteHash(route)).toBe(`#/${page}`);
+    },
+  );
   it.each([
     ['#/users/organization', 'users', 'organization'],
     ['#/roles/editor', 'roles', 'editor'],
@@ -75,11 +71,11 @@ describe('allowlisted structural workspace routes', () => {
     expect(workspaceRouteHash(parseWorkspaceRoute(hash))).toBe(hash);
   });
   it.each([
-    ['#/mappings','#/migrate'],
-    ['#/mappings/list','#/migrate'],
-    ['#/mappings/editor','#/migrate'],
-    ['#/memberships/overview','#/migrate'],
-    ['#/memberships','#/memberships/accounts/list'],
+    ['#/mappings', '#/migrate'],
+    ['#/mappings/list', '#/migrate'],
+    ['#/mappings/editor', '#/migrate'],
+    ['#/memberships/overview', '#/migrate'],
+    ['#/memberships', '#/memberships/accounts/list'],
     ['#/subscriptions', '#/memberships/events/review'],
     ['#/subscriptions/history', '#/memberships/events/history'],
     ['#/subscriptions/all', '#/memberships/events/all'],

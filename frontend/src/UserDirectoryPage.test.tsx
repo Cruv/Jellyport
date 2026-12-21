@@ -547,7 +547,7 @@ describe('User directory and Discord organization', () => {
 
   it('shows standalone family accounts and filters server presence and access independently', async () => {
     page();
-    await screen.findByRole('button', {name:'Manage Child'});
+    await screen.findByRole('button', { name: 'Manage Child' });
     expect(screen.queryByRole('button', { name: 'Link Discord owner for Admin' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Manage account access for Admin' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Family and owner notes for Admin' })).toBeNull();
@@ -899,13 +899,13 @@ describe('User directory and Discord organization', () => {
     },
   );
 
-  it('routes an unowned Jellyfin account to Migrate without a second linking surface or mutations',async()=>{
-    const {requests,link}=page();
-    fireEvent.click(await screen.findByRole('button',{name:'Manage Child'}));
-    expect(screen.queryByRole('tab',{name:'Discord owner'})).toBeNull();
-    fireEvent.click(screen.getByRole('button',{name:'Link owner in Migrate'}));
-    expect(link).toHaveBeenCalledWith({id:'jf-child',name:'Child'});
-    expect(requests.filter(entry=>entry.options?.method)).toEqual([]);
+  it('routes an unowned Jellyfin account to Migrate without a second linking surface or mutations', async () => {
+    const { requests, link } = page();
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage Child' }));
+    expect(screen.queryByRole('tab', { name: 'Discord owner' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Link owner in Migrate' }));
+    expect(link).toHaveBeenCalledWith({ id: 'jf-child', name: 'Child' });
+    expect(requests.filter((entry) => entry.options?.method)).toEqual([]);
   });
 
   it('reuses the already confirmed owner instead of requiring another search or mapping', async () => {

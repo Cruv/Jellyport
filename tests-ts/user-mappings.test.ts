@@ -481,25 +481,40 @@ describe('administrator mapping routes', () => {
     expect(bot.sendCredentials).not.toHaveBeenCalled();
     expect(app.jellyport.store.jobs()).toEqual([]);
   });
-  it('binds a custom destination and Discord owner together and refuses stale row edits or removals',async()=>{
-    const {app,headers,servers}=await apiFixture();
-    const url='/api/user-mappings';
-    const source=servers.users.emby.find(u=>u.Id==='e-alex')!;
-    const payload={source_user_id:source.Id,expected_source_username:source.Name,target_username:'different.name',discord_user_id:'123456789',discord_username:'verified.discord',membership_slot:2};
-    const post=(body:object)=>app.inject({method:'POST',url,headers,payload:body});
-    const response=await post(payload);
+  it('binds a custom destination and Discord owner together and refuses stale row edits or removals', async () => {
+    const { app, headers, servers } = await apiFixture();
+    const url = '/api/user-mappings';
+    const source = servers.users.emby.find((u) => u.Id === 'e-alex')!;
+    const payload = {
+      source_user_id: source.Id,
+      expected_source_username: source.Name,
+      target_username: 'different.name',
+      discord_user_id: '123456789',
+      discord_username: 'verified.discord',
+      membership_slot: 2,
+    };
+    const post = (body: object) => app.inject({ method: 'POST', url, headers, payload: body });
+    const response = await post(payload);
     expect(response.statusCode).toBe(200);
-    const {id,revision}=response.json();
-    expect(response.json()).toMatchObject({source_user_id:source.Id,target_username:'different.name',discord_user_id:'123456789',membership_slot:2});
-    const edit={...payload,id,expected_revision:revision,target_username:'new.name'};
-    const updated=await post(edit);
+    const { id, revision } = response.json();
+    expect(response.json()).toMatchObject({
+      source_user_id: source.Id,
+      target_username: 'different.name',
+      discord_user_id: '123456789',
+      membership_slot: 2,
+    });
+    const edit = { ...payload, id, expected_revision: revision, target_username: 'new.name' };
+    const updated = await post(edit);
     expect(updated.statusCode).toBe(200);
     expect((await post(edit)).statusCode).toBe(400);
-    const remove=(rev:string)=>app.inject({method:'DELETE',url:url+'/'+id+'?expected_revision='+rev,headers});
+    const remove = (rev: string) =>
+      app.inject({ method: 'DELETE', url: url + '/' + id + '?expected_revision=' + rev, headers });
     expect((await remove(revision)).statusCode).toBe(400);
-    source.Name='changed';
-    expect((await post({...edit,expected_revision:updated.json().revision})).statusCode).toBe(400);
-    expect((await app.inject({url,headers})).json().mappings).toEqual([updated.json()]);
+    source.Name = 'changed';
+    expect((await post({ ...edit, expected_revision: updated.json().revision })).statusCode).toBe(
+      400,
+    );
+    expect((await app.inject({ url, headers })).json().mappings).toEqual([updated.json()]);
     expect((await remove(updated.json().revision)).statusCode).toBe(200);
     expect(app.jellyport.store.jobs()).toEqual([]);
   });

@@ -1188,7 +1188,11 @@ describe('React account safeguards', () => {
           ? '#/settings/media/emby'
           : target === 'subscriptions'
             ? '#/memberships/events/review'
-            : target==='memberships' ? '#/memberships/accounts/list' : target==='mappings'? '#/migrate' : `#/${target}`,
+            : target === 'memberships'
+              ? '#/memberships/accounts/list'
+              : target === 'mappings'
+                ? '#/migrate'
+                : `#/${target}`,
       );
       view.unmount();
       render(<App />);

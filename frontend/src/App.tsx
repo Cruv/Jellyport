@@ -364,7 +364,7 @@ export default function App() {
   const [pollPaused, setPollPaused] = useState(false);
   const settingsSaveOwner = useRef<symbol | null>(null);
   const [settingsSavePending, setSettingsSavePending] = useState(false);
-  const [jellyfinHandoff,setJellyfinHandoff] = useState<{id:string;name:string}>();
+  const [jellyfinHandoff, setJellyfinHandoff] = useState<{ id: string; name: string }>();
   const [memberHandoff, setMemberHandoff] = useState<{
     id: string;
     username: string;
@@ -807,7 +807,10 @@ export default function App() {
   useEffect(() => {
     if (previousRoute.current === routeHash) return;
     previousRoute.current = routeHash;
-    if (page !== 'migrate') {cancelPreview();setJellyfinHandoff(undefined);}
+    if (page !== 'migrate') {
+      cancelPreview();
+      setJellyfinHandoff(undefined);
+    }
     closeDialog();
     setMobileOpen(false);
   }, [routeHash, page, cancelPreview, closeDialog]);
@@ -1646,7 +1649,7 @@ export default function App() {
         <MigratePage
           api={api}
           initialJellyfin={jellyfinHandoff}
-          onJellyfinConsumed={()=>setJellyfinHandoff(undefined)}
+          onJellyfinConsumed={() => setJellyfinHandoff(undefined)}
           openJob={openJob}
           dialogOpen={!!dialog}
           sourceReady={sourceDefaults === 'ready' || sourceChosen.current}
@@ -1687,7 +1690,7 @@ export default function App() {
         notify={notify}
         navigate={navigate}
         created={created}
-        onLinkJellyfin={(account)=>{
+        onLinkJellyfin={(account) => {
           setJellyfinHandoff(account);
           navigate('migrate');
         }}

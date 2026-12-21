@@ -315,8 +315,8 @@ export function MigratePage({
   rosterError,
 }: {
   api?: Api;
-  initialJellyfin?:{id:string;name:string};
-  onJellyfinConsumed?:()=>void;
+  initialJellyfin?: { id: string; name: string };
+  onJellyfinConsumed?: () => void;
   openJob?: (id: string) => void;
   queued?: () => void;
   sourceReady?: boolean;
@@ -339,8 +339,12 @@ export function MigratePage({
   const taskReadiness = useWorkflowAction(useSnapshots ? 'migrate_saved' : 'migrate');
   const rosterUnavailable = rosterError || users.errors?.emby || users.errors?.jellyfin;
   const [editing, setEditing] = useState<MigrationPlanRow>();
-  const [source, setSource] = useState<'emby' | 'jellyfin' | 'discord'>(initialJellyfin?'jellyfin':'emby');
-  useEffect(()=>{if(initialJellyfin) onJellyfinConsumed?.();},[initialJellyfin]);
+  const [source, setSource] = useState<'emby' | 'jellyfin' | 'discord'>(
+    initialJellyfin ? 'jellyfin' : 'emby',
+  );
+  useEffect(() => {
+    if (initialJellyfin) onJellyfinConsumed?.();
+  }, [initialJellyfin]);
   function refreshPlan() {
     setEditing(undefined);
     void refreshRoster?.();
@@ -423,7 +427,7 @@ export function MigratePage({
           ) : undefined
         }
       />
-      {api && (source!=='emby'||overview.connections.discord?.connected) && (
+      {api && (source !== 'emby' || overview.connections.discord?.connected) && (
         <div role="group" className="filter-tabs" aria-label="Plan accounts">
           {(['emby', 'jellyfin', 'discord'] as const).map((name, index) => (
             <button key={name} aria-pressed={name === source} onClick={() => setSource(name)}>

@@ -6,10 +6,27 @@ For paid signups, see [private onboarding with MEE6 tier roles](discord-onboardi
 
 ## Create and invite the bot
 
-1. Create an application in the [Discord Developer Portal](https://discord.com/developers/applications). Copy its application ID and generate its bot token on the Bot page. Keep the token private.
-2. Use a server/guild installation with the `bot` and `applications.commands` scopes. Jellyport uses an outbound Gateway connection; leave the Interactions Endpoint URL unset. No inbound public Discord endpoint is required.
-3. In Jellyport Settings, save the application ID, bot token, and your Discord server ID. Enable Developer Mode in Discord to copy numeric server, role, and channel IDs. Individual members can be selected through Jellyport's search without copying their user IDs.
-4. Use Jellyport's generated invite link to install the bot in that server, then enable Discord and check its connection status. Saving settings restarts the bot. Slash commands are synchronized only to the configured server.
+1. Create an application in the [Discord Developer Portal](https://discord.com/developers/applications).
+   Generate a bot token on the Bot page and keep it private. Leave the Interactions
+   Endpoint URL empty. Jellyport connects to Discord from the server.
+2. Open **Discord** on the migration checklist or in **Settings**. Paste the bot
+   token and select **Find Discord servers**. Jellyport reads the application ID
+   and lists the servers the bot has joined.
+3. If the server is missing, select **Invite bot to your server**. Authorize the
+   installation in Discord and then select **Refresh Discord choices** in
+   Jellyport. An installation through the Developer Portal uses **Guild Install**
+   with the `bot` and `applications.commands` scopes.
+4. Choose the **Discord server**. The **Authorized admin role** and **Active
+   membership role** are optional. If using announcements, expand **Trusted
+   subscription announcements** to select the channel and bot.
+5. On the checklist, select **Connect Discord**. In Settings, enable Discord
+   and save changes. Jellyport registers commands in the selected server.
+   When changing the server or subscriber role, review the affected members
+   and accounts before confirming the change.
+
+The picker reads server details without saving the draft token or changing
+roles. If two choices share a name, use their displayed IDs to tell them apart.
+You can select members by username without copying numeric IDs.
 
 The generated invite requests View Channels, Send Messages, and Read Message History. Configuring organization roles also adds Manage Roles to the invite; update the bot installation or grant that permission before applying role tags. The optional [Stripe role-cleanup backstop](stripe-automation.md#subscriber-role-cleanup-backstop) also needs Manage Roles and roles below the bot; the **Users → Update bot permissions** invite includes that permission. Administrator permission is not required. Restrict its channel access to where you run commands and, if enabled, the subscription announcement channel. Discord's [installation guide](https://docs.discord.com/developers/quick-start/getting-started) explains tokens, scopes, and guild installation.
 
@@ -17,7 +34,7 @@ The generated invite requests View Channels, Send Messages, and Read Message His
 
 Every command checks the configured server and requires either the invoking member's Administrator guild permission or the configured admin role. Commands in DMs and other servers are rejected. Default Discord command visibility is Administrator-only. If you configure a separate admin role, also grant it command access through Discord's server Integrations settings; this UI grant does not bypass Jellyport's runtime authorization.
 
-Configure an optional membership role ID to require subscription-managed recipients to hold your MEE6-managed active subscriber role. Membership is fetched afresh before provisioning and before sending credentials. Saved complimentary members do not need the subscriber role. Bot accounts cannot receive credentials. Recipients must currently belong to the configured server for bot commands and credential delivery, including complimentary recipients.
+Choose the optional membership role to require subscription-managed recipients to hold your MEE6-managed active subscriber role. Membership is fetched afresh before provisioning and before sending credentials. Saved complimentary members do not need the subscriber role. Bot accounts cannot receive credentials. Recipients must currently belong to the configured server for bot commands and credential delivery, including complimentary recipients.
 
 ```text
 /jellyport create user:@jlogan35
@@ -94,8 +111,14 @@ Privileged intents must be enabled both in the Developer Portal's Bot settings a
 | Commands and web member search only | No privileged intents | Admin account actions, member selection, and credential delivery |
 | Optional trusted message events | Message Content Intent and Server Members Intent | Read trusted announcements; resolve plain usernames against fresh member data |
 | Membership role events | Server Members Intent | Observe active role additions/removals and member departures |
+| MEE6 paid roles | Server Members Intent | Receive changes to the paid tier, Verified Crewmember and Blackbeard ToS roles |
 
-To read MEE6 announcements, set both `discord_subscription_channel_id` and `discord_subscription_bot_id`. Use the numeric ID of your subscription channel, such as `buried-treasure`, and the actual MEE6 bot user ID. Messages are accepted only from that bot account in that channel and server. Webhooks and other authors are ignored.
+For trusted message events, select the announcement channel and the MEE6
+bot in Jellyport. Check the bot's identity before saving. The picker lists bot
+accounts from Discord's managed roles, so a shared display name alone cannot
+identify the sender. Jellyport accepts messages only from the selected bot in
+that channel and server. It ignores webhooks. [Paid-role onboarding](discord-onboarding.md)
+works without announcement messages.
 
 Only these anchored plain-text templates are recognized, allowing capitalization and spacing variations:
 
@@ -130,7 +153,7 @@ Migration drafts are private to the signed-in administrator and survive restart.
 
 Downgrading disables eligible extra slots and keeps all their data; manually flagged Family accounts are protected from these tier access changes. Upgrading later can re-enable those same eligible slots rather than replacing the accounts. Downgrades do not reset passwords or copy another user's history. Automatic subscription downgrades require both automatic provisioning and automatic disabling; with only automatic provisioning enabled, the downgrade remains for review. Manually approving the update applies the downgrade regardless of those switches while preserving Family exemptions.
 
-Jellyport account roles are saved permission/preference presets, separate from Discord subscriber roles. The default account role supplies settings for new accounts, including shared server-backed Home preferences used by Web and compatible TV/mobile apps, and takes precedence over portable Emby preferences. Updating or assigning a saved account role does not automatically change existing members' settings; use the web interface to review and apply selected groups. Returning members keep their existing settings when access is restored. Automatic Discord subscription-tier-to-account-role mapping is not implemented. See [account roles and defaults](../README.md#account-roles-and-defaults).
+Jellyport account roles are saved permission/preference presets, separate from Discord subscriber roles. The default account role supplies settings for new accounts, including shared server-backed Home preferences used by Web and compatible TV/mobile apps, and takes precedence over portable Emby preferences. Updating or assigning a saved account role does not automatically change existing members' settings; use the web interface to review and apply selected groups. Returning members keep their existing settings when access is restored. Automatic Discord subscription-tier-to-account-role mapping is not implemented. See [account roles and defaults](operator-guide.md#account-roles-and-defaults).
 
 Enabling automatic disabling applies expire events to eligible linked account slots. Cancellation announcements remain for review by default: cancelling renewal does not establish when paid access ends. The separate “disable on cancellation” option also applies cancellations immediately when automatic disabling is enabled. Manually applying a cancellation event disables a subscription-managed member's eligible linked account slots immediately, regardless of that automatic-action option. Complimentary members and individually flagged Family accounts are exempt even when an old queued billing event is applied manually.
 
@@ -145,7 +168,7 @@ Jellyport does not query MEE6 billing, determine paid-through dates, or recover 
 This optional policy supports a gradual cutover: future subscribers start on Jellyfin while legacy Emby users choose when to migrate. It defaults off, including when upgrading.
 
 1. Configure the default Jellyfin account role or legacy template, public Jellyfin sign-in URL, naming formats and welcome message. Check the membership tiers. For the trusted-message source, also check exact announced plan names.
-2. Under **Settings → Automation → Membership automation**, choose the subscription authority. For trusted messages, enable **Watch trusted subscription messages** with the announcing bot and channel IDs. For Stripe, complete [billing automation setup](stripe-automation.md); announcement messages and MEE6 are optional.
+2. Under **Settings → Automation → Membership automation**, choose the subscription authority. For trusted messages, enable **Watch trusted subscription messages** and choose the announcing bot and channel. For Stripe, complete [billing automation setup](stripe-automation.md); announcement messages and MEE6 are optional.
 3. Enable **Create Jellyfin accounts for new subscribers** and **Automatically provision subscribed members**, then save. The two switches are independent; leaving automatic provisioning off pauses account creation.
 
 Saving the new-subscriber switch establishes a private activation cutoff. With the trusted-message authority, only a human who joined this Discord server after that cutoff and receives a fresh trusted MEE6 subscribe message with an exact configured tier can be enrolled automatically. The message must be no older than ten minutes and must have been emitted after activation; missing timestamps, old messages, unknown plans, role-only changes and startup reconciliation do not authorize first-time account creation. This intentionally leaves people already in Discord on the manual path, including legacy Emby owners whose simplified usernames have not yet been linked. For someone already in Discord who is now ready for Jellyfin, enable their provisioning policy under **Memberships → Accounts & access** and review the account changes.
@@ -176,7 +199,7 @@ Accounts for children or anyone without Discord are supported independently. Lea
 
 ## Per-account family access and private owner notes
 
-Open **Users → Family and owner notes**, select the specific media account, and manually check **Family account**. The flag applies only to that account ID on that server, not every account held by its Discord owner. A flagged Jellyfin account is protected from subscription and tier access changes, including old pending billing changes. Saving the flag does not enable an already disabled account; removing it does not disable one. An Emby family flag does not propagate to a Jellyfin account after migration, so flag the destination separately when appropriate. The whole-owner **Complimentary** policy remains a separate option in **Memberships**.
+Open **Users → Family and owner notes**, select the specific media account, and manually check **Family account**. The flag applies only to that account ID on that server, not every account held by its Discord owner. A flagged Jellyfin account is protected from subscription and tier access changes, including old pending billing changes. Saving the flag does not enable an already disabled account; removing it does not disable one. A normal account migration carries an Emby Family flag to its paired Jellyfin account while preserving existing notes. A history-only transfer leaves Family flags unchanged. The whole-owner **Complimentary** policy remains a separate option in **Memberships**.
 
 Optional **Owner name** (120 characters) and **Private owner notes** (2,000 characters) help identify family and independent accounts. They are visible only to Jellyport administrators, encrypted in Jellyport's local database, and never sent to Discord or either media server. Profiles follow selected media IDs, server URLs, and the paired Jellyfin server identity rather than usernames. Existing data is retained when upgrading; family flags must be assigned manually.
 

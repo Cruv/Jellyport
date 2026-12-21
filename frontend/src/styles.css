@@ -2527,18 +2527,13 @@ progress.progress-track::-moz-progress-bar {
 .setup-card {
   width: 500px;
 }
-.setup-progress {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px 24px;
-  padding-bottom: 20px;
-  margin-bottom: 22px;
-  border-bottom: 1px solid var(--line);
-  color: var(--subtle);
-  font-size: 12px;
+.setup-checklist .check-label span,
+.setup-checklist .setup-server span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
-.setup-progress .current {
-  color: var(--purple);
+.setup-checklist .setup-server span {
+  flex: 1;
 }
 .setup-server {
   display: flex;

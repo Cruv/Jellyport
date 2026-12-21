@@ -67,6 +67,21 @@ In Jellyport, open the source snapshot settings, capture a snapshot, and optiona
 
 File-copy capture does not open a source SQLite connection or pin a source read transaction. Its private-copy recovery can discard an uncommitted/incomplete WAL tail as part of normal SQLite behavior; the result remains best effort. The legacy Online Backup method pins a consistent `library.db` read transaction: WAL writers can continue, but checkpoint/reset can be delayed and WAL size can grow until it closes. Both methods have a five-minute worker deadline. The projection preserves migration fields only. User identity comes from a separate database and Complete-mode extras are live API reads, so neither method makes the whole migration one transaction across databases and APIs. A busy, inaccessible or unsupported source retains the last good copy, with no automatic live-history fallback. File-copy mode limits the combined source databases/WAL files to 8 GiB; Online Backup limits the source library database to 8 GiB. Published projections are also limited to 8 GiB. Retention keeps the two most recent projections and any preview/job pins, with at most eight generations; reserve work-directory space for raw databases, copied WAL files and the projection, plus exchange space for temporary decryption. Status and preview identify `source_type: file_copy` for best-effort copies; older records without a method retain Online Backup semantics. [SQLite backup API](https://sqlite.org/c3ref/backup_finish.html), [WAL concurrency](https://sqlite.org/wal.html#concurrency)
 
+## Build from source
+
+From a checkout of this repository:
+
+```sh
+cp .env.example .env
+docker compose up -d --build
+```
+
+For an HTTPS deployment, set `JELLYPORT_SECURE_COOKIE=true` and `JELLYPORT_ALLOWED_HOSTS` in `.env` before starting the container. Open [http://127.0.0.1:8000](http://127.0.0.1:8000) and complete setup with your Jellyfin server URL and a pre-created API key, then open the HTTPS reverse-proxy address to sign in with your Jellyfin administrator account. The local wizard works with secure cookies already enabled; changing the variable or restarting solely for setup is unnecessary. Compose binds to `127.0.0.1:8000` by default; an SSH tunnel can provide localhost access from another machine during setup. A proxy in another container needs a route to the host or an explicitly configured shared Docker network. For HTTP-only access, leave `JELLYPORT_SECURE_COOKIE=false`.
+
+The container must be able to reach both media servers. A server URL containing `localhost` refers to the Jellyport container itself. Use reachable hostnames or addresses; reverse proxy base paths are supported.
+
+Serve Jellyport at the root of its own host/subdomain. Run one application worker/replica: mutation coordination, the Discord Gateway connection, and admin sessions are local to that process. Account mutations are serialized, with the lock released between users in a bulk job so other account operations can run.
+
 ## Configure image access in Portainer
 
 The examples use the public image `ghcr.io/cruv/jellyport:latest`. Portainer can pull it without GitHub credentials or a registry login. It supports Linux x86-64 and ARM64. Each publication follows successful CI and smoke tests on both architectures.
@@ -81,7 +96,7 @@ Version 0.7.0 upgrades existing identity links and mappings to primary account s
 
 ## Complete first-run setup
 
-Sign in to Jellyfin as an administrator and create a dedicated key under **Dashboard → Advanced → API Keys**. Label it `Jellyport` for easy identification; any key name is accepted. Open Jellyport using its private LAN IP, local hostname, or localhost, and enter the Jellyfin server URL and paste that key in the setup wizard. Set the public Jellyfin URL that your users should receive; selecting an existing enabled, non-administrator legacy template user is optional. The wizard can finish without one. After completing setup, add the Emby source URL and API key in Settings. Pairing requires both a private/loopback connection source and a local Host header. Complete setup before exposing a reverse proxy; the first qualifying visitor can link the server. A permitted public proxy hostname cannot perform first pairing, even when the proxy connects from a private address. For loopback-only deployments, use a local browser or SSH tunnel.
+Sign in to Jellyfin as an administrator and create a dedicated key under **Dashboard → Advanced → API Keys**. Label it `Jellyport` for easy identification; any key name is accepted. Open Jellyport using its private LAN IP, local hostname, or localhost, and enter the Jellyfin server URL and paste that key in the setup wizard. Set the public Jellyfin URL that your users should receive; selecting an existing enabled, non-administrator legacy template user is optional. The wizard can finish without one. After sign-in, enter the Emby URL and API key in the [migration checklist](operator-guide.md#set-up-jellyfin-sign-in-and-your-servers). Pairing requires both a private/loopback connection source and a local Host header. Complete setup before exposing a reverse proxy; the first qualifying visitor can link the server. A permitted public proxy hostname cannot perform first pairing, even when the proxy connects from a private address. For loopback-only deployments, use a local browser or SSH tunnel.
 
 For an HTTPS deployment, set `JELLYPORT_SECURE_COOKIE=true` and your `JELLYPORT_ALLOWED_HOSTS` before starting Jellyport. Local HTTP setup uses a separate setup-only HttpOnly, SameSite Strict cookie and works with secure cookies already enabled. When pairing finishes, Jellyport clears that cookie and returns to sign-in. Open your HTTPS reverse-proxy address to sign in; changing the variable to `false` and restarting for setup is unnecessary. The setup cookie never authorizes an administrator session. Use a trusted local connection or encrypted VPN for pairing: HTTP still exposes the API key to anyone able to observe that connection.
 
@@ -91,11 +106,11 @@ When upgrading from shared-password sign-in, complete the wizard with a pre-crea
 
 ## Choose account defaults
 
-Before creating or migrating accounts, configure a default account role or an optional legacy template in Jellyport Settings. These are application settings; no additional Compose environment variables are required.
+Choose an existing Jellyfin user as the template on the first migration checklist. You can change the template later in Settings or save an account role for future users.
 
 Use **Account roles** to copy supported permissions, account preferences, and shared server-backed Home/display settings from an enabled, non-administrator Jellyfin account into a new or existing saved role. Compatible TV/mobile apps also use those shared Home settings. Save the snapshot, then select it as the default in Settings. A saved role is encrypted and scoped to the paired Jellyfin server; the original source account is no longer required. Roles and assignments are retained in the existing `/data` directory on upgrade, so keep the database and matching `secret.key` together.
 
-The default role affects future accounts and takes precedence over a selected legacy template and portable Emby preferences. It does not automatically reconfigure existing accounts. Use the separate assign/review/apply workflow to update chosen groups for up to 100 existing users. Client-local TV/mobile preferences cannot be configured universally. See [account roles and defaults](../README.md#account-roles-and-defaults) for details.
+The default role affects future accounts and takes precedence over a selected legacy template and portable Emby preferences. It does not automatically reconfigure existing accounts. Use the separate assign/review/apply workflow to update chosen groups for up to 100 existing users. Client-local TV/mobile preferences cannot be configured universally. See [account roles and defaults](operator-guide.md#account-roles-and-defaults) for details.
 
 ## Web access and server URLs
 

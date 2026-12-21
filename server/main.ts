@@ -12,6 +12,7 @@ import cookie from '@fastify/cookie';
 import staticFiles from '@fastify/static';
 import { registerUserMappingRoutes } from './user-mappings.js';
 import { registerDiscordMemberRoutes } from './discord-members.js';
+import { registerDiscordSetup } from './setup-discord.js';
 import { registerAccountRoleRoutes } from './account-roles.js';
 import { registerStripeRoutes } from './stripe-routes.js';
 import {
@@ -42,6 +43,7 @@ import { WorkflowReadiness } from './workflow-readiness.js';
 import { WorkflowReviews } from './workflow-reviews.js';
 import { lifecycleRoster, publicLifecycle } from './household-lifecycle.js';
 import { registerMigrationPlan } from './migration-plan-routes.js';
+import { registerSetupPaths } from './setup-paths.js';
 import { registerMigrationDrafts } from './migration-drafts.js';
 import { PreviewTasks } from './preview-tasks.js';
 import { CloneReviews, type CloneAccountsInput } from './account-cloning.js';
@@ -623,11 +625,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     }
     if (path === '/api/setup' && request.method === 'GET') return;
     if (
-      request.method === 'GET' &&
-      (path === '/api/jobs' ||
-        path === '/api/overview/inbox' ||
-        path.startsWith('/api/jobs/') ||
-        path.startsWith('/api/migrations/preview/'))
+      (request.method === 'POST' && path === '/api/discord/setup') ||
+      (request.method === 'GET' &&
+        (path === '/api/jobs' ||
+          path === '/api/setup/path-mappings' ||
+          path === '/api/overview/inbox' ||
+          path.startsWith('/api/jobs/') ||
+          path.startsWith('/api/migrations/preview/')))
     ) {
       // Keep both Jellyfin identity checks on every status read. A disconnected
       // poll must not keep consuming upstream work while the browser retries.
@@ -2890,8 +2894,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
   );
   registerMigrationPlan(app, service, submissionOwner, workflowRequest);
   registerLifecycle(app, service, workflowRequest);
+  registerSetupPaths(app, service, workflowRequest);
   registerUserMappingRoutes(app);
   registerDiscordMemberRoutes(app);
+  registerDiscordSetup(app, workflowRequest);
   registerAccountRoleRoutes(app);
   registerStripeRoutes(
     app,

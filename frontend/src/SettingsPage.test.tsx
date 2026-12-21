@@ -769,6 +769,7 @@ describe('Settings layout and navigation', () => {
       ...oldSettings,
       discord_enabled: true,
       discord_bot_token_set: true,
+      discord_application_id: '900006',
       discord_guild_id: '200001',
       discord_member_role_id: '200002',
       field_revisions: { discord_member_role_id: 'previous-role' },
@@ -776,6 +777,15 @@ describe('Settings layout and navigation', () => {
     const p = page(
       settings,
       vi.fn(async (path) => {
+        if (path === '/api/discord/setup')
+          return {
+            application_id: '900006',
+            guild_id: '200001',
+            guilds: [{ id: '200001', name: 'Guild' }],
+            roles: [{ id: '200003', name: 'New subscriber role' }],
+            channels: [],
+            bots: [],
+          };
         if (path === '/api/discord/authority/review')
           return {
             current: settings,
@@ -800,7 +810,9 @@ describe('Settings layout and navigation', () => {
     );
     settingsTab('Discord');
     fireEvent.click(screen.getByRole('tab', { name: 'Bot connection' }));
-    const role = screen.getByLabelText(/Active membership role ID/);
+    fireEvent.click(screen.getByRole('button', { name: 'Find Discord servers' }));
+    await screen.findAllByRole('option', { name: 'New subscriber role' });
+    const role = screen.getByLabelText(/Active membership role/);
     fireEvent.change(role, { target: { value: '200003' } });
     submit();
     const review = await screen.findByRole('dialog', { name: 'Review affected households' });
@@ -953,7 +965,6 @@ describe('Settings layout and navigation', () => {
   });
 
   it.each([
-    ['#setting-discord_application_id', 'not-numeric', 'Discord', 'Bot connection'],
     ['#membership-tier-id-0', '', 'Automation', 'Membership tiers'],
     ['#membership-tier-name-1', '', 'Automation', 'Membership tiers'],
     ['#setting-jellyfin_public_url', 'not-a-url', 'Servers', 'Jellyfin'],

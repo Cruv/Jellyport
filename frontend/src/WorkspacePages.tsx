@@ -2,6 +2,7 @@ import { jobOutcome } from './migration-outcome';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Callout, Empty, Heading, Icon, JobsTable, Status, UserCell, Modal } from './components';
 import { ConnectionRows, UserWarnings } from './SettingsPage';
+import FirstMigrationSetup from './FirstMigrationSetup';
 import DiscordMemberPicker from './DiscordMemberPicker';
 import WorkflowRequirements, { useWorkflowAction } from './WorkflowRequirements';
 import { Pagination, Tabs, TabPanel, usePagination } from './ui-layout';
@@ -39,11 +40,33 @@ interface Common {
   openJob: (id: string) => void;
 }
 export function OverviewPage({
+  setupApi,
   overview: data,
   navigate,
   openJob,
   refresh,
-}: Common & { overview: Overview; refresh: () => void }) {
+}: Common & { setupApi?: Api; overview: Overview; refresh: () => void }) {
+  const migration = useWorkflowAction('migrate');
+  const [guide, setGuide] = useState<boolean>();
+  const firstRun = !data.counts.jobs && !!data.connections.jellyfin.configured;
+  const missing =
+    data.connections.emby.configured === false ||
+    !!migration.state?.blockers.some((blocker) => blocker.code === 'account_defaults');
+  useEffect(() => {
+    if (setupApi && firstRun && missing && guide === undefined) setGuide(true);
+  }, [firstRun, missing, guide, setupApi]);
+  if (setupApi && (guide ?? (firstRun && missing))) {
+    return (
+      <FirstMigrationSetup
+        api={setupApi}
+        dismiss={() => {
+          setGuide(false);
+          refresh();
+        }}
+        migrate={() => navigate('migrate')}
+      />
+    );
+  }
   const ready = data.connections.emby.connected && data.connections.jellyfin.connected;
   const repairRoutes: Record<
     NonNullable<NonNullable<Overview['inbox']>[number]['repair']>,
@@ -64,6 +87,11 @@ export function OverviewPage({
         description="Check your servers, manage accounts, and review recent operations."
         actions={
           <>
+            {setupApi && firstRun && (
+              <button type="button" className="btn btn-quiet" onClick={() => setGuide(true)}>
+                Setup checklist
+              </button>
+            )}
             <button className="btn btn-quiet" onClick={refresh}>
               <Icon name="refresh" />
               Refresh

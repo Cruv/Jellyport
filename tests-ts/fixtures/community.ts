@@ -6,10 +6,13 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp, type JellyportApp } from '../../server/main.js';
+import { StripeClient, type StripeClientOptions } from '../../server/stripe-client.js';
 import { DemoServers } from '../../server/demo.js';
 import { startGateway, type PrivateMessage } from './gateway.js';
 
-export async function startCommunity() {
+export async function startCommunity(
+  options: { stripeTransport?: StripeClientOptions['transport'] } = {},
+) {
   const inherited = Object.entries(process.env).filter(([key]) => key.startsWith('JELLYPORT_'));
   for (const [key] of inherited) delete process.env[key];
   const dir = await mkdtemp(join(tmpdir(), 'jellyport-community-'));
@@ -86,6 +89,10 @@ export async function startCommunity() {
       dataDir: dir,
       secureCookie: false,
       allowedHosts: ['127.0.0.1'],
+      stripeClientFactory: (key) => {
+        if (!options.stripeTransport) throw Error('No synthetic billing source configured');
+        return new StripeClient(key, { transport: options.stripeTransport, requestGapMs: 0 });
+      },
       clientFactory: (url, key, kind) => {
         const client = media.factory(url, key, kind);
         const create = client.createUser.bind(client);
@@ -146,3 +153,50 @@ export async function startCommunity() {
   }
 }
 export type Community = Awaited<ReturnType<typeof startCommunity>>;
+
+// Match the 91-subscription synthetic workload. The first 59 customers have
+// Discord IDs, the next 20 have a matching email local part and the rest need
+// an administrator. The gateway assigns member IDs before the first sync.
+export function stripeMatchTransport(
+  roster: readonly { id: string; username: string }[],
+): NonNullable<StripeClientOptions['transport']> {
+  const subscriptions = () =>
+    roster.map(({ id, username }, i) => ({
+      object: 'subscription',
+      id: 'sub_' + i,
+      livemode: false,
+      status: 'active',
+      collection_method: 'charge_automatically',
+      cancel_at_period_end: false,
+      metadata: i < 59 ? { discord_user_id: id } : {},
+      customer: {
+        object: 'customer',
+        id: 'cus_' + i,
+        livemode: false,
+        name: 'Customer ' + i,
+        email: (i >= 59 && i < 79 ? username : 'payer' + i) + '@example.test',
+      },
+      items: {
+        has_more: false,
+        data: [
+          {
+            id: 'si_' + i,
+            quantity: 1,
+            current_period_end: Math.floor(Date.now() / 1000) + 86400,
+            price: { id: 'price_Crew', product: 'prod_Crew' },
+          },
+        ],
+      },
+    }));
+  return async (address, init) => {
+    if (init.method !== 'GET') throw Error('Unexpected Stripe mutation');
+    const path = new URL(address).pathname;
+    const data =
+      path === '/v1/subscriptions'
+        ? subscriptions()
+        : path === '/v1/products'
+          ? [{ id: 'prod_Crew', object: 'product', active: true, livemode: false, name: 'Sloop' }]
+          : [];
+    return Response.json({ object: 'list', has_more: false, data });
+  };
+}

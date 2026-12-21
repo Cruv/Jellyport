@@ -1,3 +1,4 @@
+import { stripeMatchTransport } from '../tests-ts/fixtures/community';
 import { test, expect, paidOwner, expectContainedLayout } from './media-admin-fixtures';
 
 test('subscriber role cleanup can remove expired roles while media automation stays off', async ({
@@ -249,44 +250,7 @@ test('91 subscriptions link 59 verified Discord IDs automatically, 20 names in o
       tiers: [{ tier_id: 'sloop', role_id: sloop }],
     },
   });
-  const subscriptions = roster.map(({ id, username }, i) => ({
-    object: 'subscription',
-    id: 'sub_' + i,
-    livemode: false,
-    status: 'active',
-    collection_method: 'charge_automatically',
-    cancel_at_period_end: false,
-    metadata: i < 59 ? { discord_user_id: id } : {},
-    customer: {
-      object: 'customer',
-      id: 'cus_' + i,
-      livemode: false,
-      name: 'Customer ' + i,
-      email: (i >= 59 && i < 79 ? username : 'payer' + i) + '@example.test',
-    },
-    items: {
-      has_more: false,
-      data: [
-        {
-          id: 'si_' + i,
-          quantity: 1,
-          current_period_end: Math.floor(Date.now() / 1000) + 86400,
-          price: { id: 'price_Crew', product: 'prod_Crew' },
-        },
-      ],
-    },
-  }));
-  admin.setStripeHttpTransport(async (address, init) => {
-    expect(init.method).toBe('GET');
-    const path = new URL(address).pathname;
-    const data =
-      path === '/v1/subscriptions'
-        ? subscriptions
-        : path === '/v1/products'
-          ? [{ id: 'prod_Crew', object: 'product', active: true, livemode: false, name: 'Sloop' }]
-          : [];
-    return Response.json({ object: 'list', has_more: false, data });
-  });
+  admin.setStripeHttpTransport(stripeMatchTransport(roster));
   await page.goto('/#/settings/stripe');
   await page
     .getByLabel('Restricted Stripe API key')

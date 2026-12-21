@@ -123,7 +123,6 @@ export default function StripeIntegrationPanel({
     api,
     notify,
     active,
-    demo,
     identityResult,
     setIdentityResult,
     identityRoleRefresh,
@@ -168,7 +167,7 @@ export default function StripeIntegrationPanel({
 
   const read = useCallback(
     async (manual = false, rows = false) => {
-      if (changing.current || demo) return;
+      if (changing.current) return;
       if (manual) setIdentityRoleRefresh((value) => value + 1);
       controller.current?.abort();
       const abort = new AbortController();
@@ -205,11 +204,11 @@ export default function StripeIntegrationPanel({
         if (mounted.current && !abort.signal.aborted && current === version.current) setBusy('');
       }
     },
-    [api, notify, demo, acceptStatus],
+    [api, notify, acceptStatus],
   );
 
   useEffect(() => {
-    if (!active || demo) return;
+    if (!active) return;
     mounted.current = true;
     setPriceReview(null);
     void read();
@@ -224,12 +223,12 @@ export default function StripeIntegrationPanel({
       if (field) field.value = '';
       if (key.current) key.current.value = '';
     };
-  }, [active, demo, read]);
+  }, [active, read]);
 
   useEffect(() => {
-    if (active && !demo && tab === 'review' && !loadedRows && status?.configured && !status.running)
+    if (active && tab === 'review' && !loadedRows && status?.configured && !status.running)
       void read(false, true);
-  }, [active, demo, tab, status?.revision, status?.running, read]);
+  }, [active, tab, status?.revision, status?.running, read]);
 
   useEffect(() => {
     if (!active || demo || tab !== 'cleanup' || !status?.configured) return;
@@ -527,7 +526,6 @@ export default function StripeIntegrationPanel({
             ? 'Stripe access remains read-only. Verified paid periods can drive the Jellyport account actions you enabled; uncertain billing preserves existing access. Family and complimentary access remain admin-managed.'
             : 'Stripe reads subscription status. Syncing and approving identity links do not create, disable, or change media accounts. Family and complimentary access remain admin-managed.'}
       </Callout>
-      {demo && <p className="section-note">Stripe connections are unavailable in the demo.</p>}
       <IdentityReviewResult result={identityResult} />
       <Tabs
         id="settings-stripe"
@@ -550,17 +548,19 @@ export default function StripeIntegrationPanel({
           <div>
             <h2>Stripe subscriptions</h2>
             <p>
-              {status
-                ? status.configured
-                  ? `${status.mode === 'test' ? 'Test' : 'Live'} restricted key saved`
-                  : 'Not connected'
-                : 'Connect billing to Discord identities.'}
+              {demo
+                ? 'Simulated subscriptions'
+                : status
+                  ? status.configured
+                    ? `${status.mode === 'test' ? 'Test' : 'Live'} restricted key saved`
+                    : 'Not connected'
+                  : 'Connect billing to Discord identities.'}
             </p>
           </div>
           <button
             className="btn btn-small btn-quiet"
             type="button"
-            disabled={demo || !!busy}
+            disabled={!!busy}
             onClick={() => void read(true, tab === 'review')}
           >
             <Icon name="refresh" /> Refresh status
@@ -572,7 +572,7 @@ export default function StripeIntegrationPanel({
               {error}
             </p>
           )}
-          {!status && !error && !demo && <p role="status">Loading Stripe connection…</p>}
+          {!status && !error && <p role="status">Loading Stripe connection…</p>}
           {status && (
             <>
               <div className="job-meta">

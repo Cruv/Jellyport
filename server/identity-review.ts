@@ -512,7 +512,6 @@ export class IdentityReview {
     input: IdentityReviewApplyInput,
     authorize: () => void = () => {},
   ): Promise<IdentityReviewApplyResult> {
-    if (this.service.demo) throw new ServiceError('Demo identity approvals are read-only.');
     if (this.closed || this.applying)
       throw new ServiceError('Wait for the current identity approval to finish.');
     if (

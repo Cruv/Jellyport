@@ -101,3 +101,10 @@ export const DEMO_SETTINGS: Settings = {
   jellyfin_public_url: 'https://jellyfin.example.com',
   template_user_id: 'template',
 };
+
+export const DEMO_COMMUNITY_SETTINGS: Settings = {
+  ...structuredClone(DEMO_SETTINGS),
+  discord_enabled: true,
+  discord_guild_id: '333333333333333333',
+  discord_member_role_id: '555555555555555555',
+};

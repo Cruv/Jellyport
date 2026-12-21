@@ -2211,7 +2211,7 @@ function DialogContent({
                 Delete report…
               </button>
             )}
-            {migrationJob && finishedJob(job) && job.status !== 'completed' && (
+            {migrationJob && finishedJob(job) && jobOutcome(job).value !== 'completed' && (
               <button
                 className="btn btn-quiet"
                 disabled={busy.has('follow-up')}

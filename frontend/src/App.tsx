@@ -201,6 +201,27 @@ const nextPreviewPoll = (signal: AbortSignal) =>
     if (signal.aborted) abort();
   });
 
+function rosterChanged(previous: LiveOperations, next: LiveOperations) {
+  // A long job may have fallen outside the recent list. A missing active ID
+  // proves it finished only when the active list itself is complete.
+  const activeComplete = next.active_count === next.active.length;
+  const finished = previous.active.some((job) =>
+    activeComplete
+      ? !next.active.some((item) => item.id === job.id)
+      : next.recent.some((item) => item.id === job.id && !activeJob(item)),
+  );
+  if (finished) return true;
+  // A short migration can start and finish between live reads. Refresh
+  // once on those transitions, never for progress ticks on the same job.
+  const known = new Set([...previous.active, ...previous.recent].map((job) => job.id));
+  return [...next.active, ...next.recent].some(
+    (job) =>
+      ['migrate', 'migration'].includes(job.kind) &&
+      !known.has(job.id) &&
+      (activeJob(job) || next.total > previous.total),
+  );
+}
+
 export default function App() {
   const { navigationDrawer, compactRecords } = useClientLayout();
   useVisualViewport();
@@ -923,9 +944,8 @@ export default function App() {
           throw new Error('Operation status is unavailable.');
         if (previous && previous.revision !== next.revision && pageRef.current === 'activity')
           setActivityRefresh((current) => current + 1);
-        const finished = previous?.active.some((job) =>
-          next.recent.some((item) => item.id === job.id && !activeJob(item)),
-        );
+        const changedRoster =
+          pageRef.current === 'migrate' && previous && rosterChanged(previous, next);
         previous = next;
         setLive(next);
         setOverview((current) =>
@@ -937,8 +957,7 @@ export default function App() {
               }
             : current,
         );
-        if (finished && pageRef.current === 'migrate')
-          void refreshMigrationRoster(controller.signal);
+        if (changedRoster) void refreshMigrationRoster(controller.signal);
 
         const current = displayedJob();
         const version = dialogVersion.current;

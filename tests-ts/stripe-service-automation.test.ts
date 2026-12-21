@@ -84,7 +84,7 @@ describe('Stripe-first membership automation without MEE6', () => {
             return (...parameters: unknown[]) => {
               if (kind === 'emby') {
                 reads.push(String(property));
-                if (!['users', 'close'].includes(String(property)))
+                if (!['users', 'systemInfo', 'close'].includes(String(property)))
                   throw new Error('Unexpected source history read');
               }
               if (['createUser', 'setPassword', 'setPolicy'].includes(String(property)))
@@ -174,7 +174,7 @@ describe('Stripe-first membership automation without MEE6', () => {
     expect(
       service.memberships.get(owner, store.settings())?.new_subscriber_pending,
     ).toBeUndefined();
-    expect(reads.every((name) => ['users', 'close'].includes(name))).toBe(true);
+    expect(reads.every((name) => ['users', 'systemInfo', 'close'].includes(name))).toBe(true);
     await stripe.sync();
     expect(store.jobs()).toHaveLength(1);
     expect(bot.sendCredentials).toHaveBeenCalledTimes(1);
@@ -196,7 +196,7 @@ describe('Stripe-first membership automation without MEE6', () => {
       ['new.member_3', 3],
     ]);
     expect(bot.sendCredentials).toHaveBeenCalledTimes(3);
-    expect(reads.every((name) => ['users', 'close'].includes(name))).toBe(true);
+    expect(reads.every((name) => ['users', 'systemInfo', 'close'].includes(name))).toBe(true);
     await stripe.sync();
     expect(bot.sendCredentials).toHaveBeenCalledTimes(3);
   });
@@ -259,7 +259,7 @@ describe('Stripe-first membership automation without MEE6', () => {
       expect(bot.sendCredentials).not.toHaveBeenCalled();
       expect(writes).toEqual([]);
       expect(service.memberships.get(owner, store.settings())?.provision_jellyfin).toBe(false);
-      expect(reads.every((method) => ['users', 'close'].includes(method))).toBe(true);
+      expect(reads.every((method) => ['users', 'systemInfo', 'close'].includes(method))).toBe(true);
     },
   );
   it('allows only this enrollment’s own created siblings when checking custom three-slot names', async () => {
@@ -283,7 +283,7 @@ describe('Stripe-first membership automation without MEE6', () => {
     ]);
     expect(bot.sendCredentials).toHaveBeenCalledTimes(3);
     expect(reads.filter((name) => name === 'users')).toHaveLength(5);
-    expect(reads.every((method) => ['users', 'close'].includes(method))).toBe(true);
+    expect(reads.every((method) => ['users', 'systemInfo', 'close'].includes(method))).toBe(true);
   });
   it('disables only after a confirmed ended subscription and expired paid period', async () => {
     await newSubscription();

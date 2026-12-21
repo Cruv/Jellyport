@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Store } from './store.js';
 import type { Settings } from './types.js';
-import { normalizeJellyfinUrl } from './jellyfin-auth.js';
 import { ServiceError } from './errors.js';
 
 export interface NewSubscriberActivation {
@@ -22,8 +21,8 @@ export class NewSubscriberPolicy {
       .update(
         JSON.stringify([
           settings.discord_guild_id,
-          settings.emby_url ? normalizeJellyfinUrl(settings.emby_url) : '',
-          settings.jellyfin_url ? normalizeJellyfinUrl(settings.jellyfin_url) : '',
+          this.store.relationshipUrl('emby', settings),
+          this.store.relationshipUrl('jellyfin', settings),
           auth?.kind === 'configured' ? auth.serverId : null,
           settings.new_subscriber_source ?? 'trusted_messages',
         ]),

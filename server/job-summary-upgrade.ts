@@ -2,7 +2,7 @@
  * Project older jobs inside SQLite during the one-time summary backfill. The
  * outcome classifier gets its evidence without loading item diagnostics into JS.
  */
-export const legacyJobSummaryInput = `
+const projectedJob = `
   SELECT json_object(
     'id', jobs.id,
     'kind', COALESCE(json_extract(payload, '$.kind'), 'operation'),
@@ -19,6 +19,10 @@ export const legacyJobSummaryInput = `
     'destination_catalog_id', json_extract(payload, '$.destination_catalog_id'),
     'results', json((SELECT json_group_array(json_object(
       'username', json_extract(value, '$.username'),
+      'source_user_id', json_extract(value, '$.source_user_id'),
+      'source_username', json_extract(value, '$.source_username'),
+      'target_user_id', json_extract(value, '$.target_user_id'),
+      'history_only', json_extract(value, '$.history_only'),
       'status', json_extract(value, '$.status'),
       'matched', json_extract(value, '$.matched'),
       'unmatched', json_extract(value, '$.unmatched'),
@@ -42,5 +46,11 @@ export const legacyJobSummaryInput = `
     )) FROM json_each(jobs.payload, '$.results') WHERE json_each.type='object'))
   ) AS payload
   FROM jobs
+`;
+export const legacyJobSummaryInput = `${projectedJob}
   WHERE NOT EXISTS(SELECT 1 FROM job_summaries WHERE job_summaries.id=jobs.id)
+`;
+export const legacyMigrationResults = `${projectedJob}
+  JOIN migration_source_bindings ON migration_source_bindings.job_id=jobs.id
+  ORDER BY jobs.rowid
 `;

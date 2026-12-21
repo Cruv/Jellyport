@@ -120,7 +120,10 @@ export class AccountRoles {
     const url = normalizeJellyfinUrl(settings.jellyfin_url);
     const auth = this.store.authState();
     if (auth?.kind === 'configured' && normalizeJellyfinUrl(auth.serverUrl) === url)
-      return { server_url: url, server_id: auth.serverId };
+      return {
+        server_url: this.store.relationshipUrl('jellyfin', settings),
+        server_id: auth.serverId,
+      };
     if (this.demo && !auth) return { server_url: url, server_id: 'demo-jellyfin' };
     return null;
   }

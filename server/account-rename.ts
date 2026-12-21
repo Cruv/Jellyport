@@ -79,7 +79,10 @@ export class AccountRenames {
       (serverId !== undefined && auth.serverId !== serverId)
     )
       throw new ServiceError('The Jellyfin server changed. Reload the account before renaming it.');
-    return { server_url: url, server_id: auth.serverId };
+    return {
+      server_url: this.store.relationshipUrl('jellyfin', settings),
+      server_id: auth.serverId,
+    };
   }
 
   get(userId: string, settings: Settings): RenamePin | null {
@@ -159,7 +162,7 @@ export class AccountRenames {
       const binding = this.store.accountIdentityBinding(kind, key);
       if (
         binding &&
-        (binding.server_url !== scope.server_url ||
+        (binding.server_url !== normalizeJellyfinUrl(settings.jellyfin_url) ||
           binding.server_id !== scope.server_id ||
           binding.remote_id !== remoteId ||
           binding.username !== recordUsername)

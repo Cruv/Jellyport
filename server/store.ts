@@ -1,3 +1,12 @@
+import {
+  assertMediaIdentity,
+  bindEmby,
+  disconnectEmby,
+  pairJellyfin,
+  readServerIdentity,
+  relationshipUrl,
+  type ServerIdentity,
+} from './media-server-identity.js';
 import { DatabaseSync } from 'node:sqlite';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -14,6 +23,12 @@ import {
 } from './types.js';
 import { jobRetentionTimestamp, type JobRetentionCursor } from './job-retention.js';
 import { finishJob } from './job-recovery.js';
+import {
+  lifecycleSchema,
+  upgradeHouseholds,
+  queueLifecycle,
+  finishLifecycle,
+} from './household-lifecycle.js';
 import { removeAcceptedMigrationDraft } from './migration-drafts.js';
 import { jobOutcome } from './job-outcome.js';
 import { legacyJobSummaryInput } from './job-summary-upgrade.js';
@@ -248,6 +263,7 @@ export class Store {
       CREATE TRIGGER IF NOT EXISTS migration_source_bindings_delete AFTER DELETE ON jobs
         BEGIN DELETE FROM migration_source_bindings WHERE job_id=OLD.id; END;
       CREATE TABLE IF NOT EXISTS migration_playlists (id TEXT PRIMARY KEY, encrypted BLOB NOT NULL);
+      ${lifecycleSchema}
       CREATE TABLE IF NOT EXISTS migration_drafts (owner TEXT PRIMARY KEY, encrypted BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS user_mappings (id TEXT PRIMARY KEY, encrypted BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS account_roles (id TEXT PRIMARY KEY, encrypted BLOB NOT NULL);
@@ -261,6 +277,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS source_snapshot_state (id INTEGER PRIMARY KEY CHECK(id=1), encrypted BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS destination_catalog_state (id INTEGER PRIMARY KEY CHECK(id=1), encrypted BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS stripe_integration_state (id INTEGER PRIMARY KEY CHECK(id=1), encrypted BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS media_server_identities (kind TEXT PRIMARY KEY, encrypted BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS media_ownership (id TEXT PRIMARY KEY, encrypted BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS identity_review_exceptions (id TEXT PRIMARY KEY, encrypted BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS identity_role_sync_tasks (id TEXT PRIMARY KEY, created_ms REAL NOT NULL, encrypted BLOB NOT NULL);
@@ -334,7 +351,7 @@ export class Store {
       UNION ALL SELECT 1 FROM subscriptions UNION ALL SELECT 1 FROM job_queue
       UNION ALL SELECT 1 FROM household_access_history
       UNION ALL SELECT 1 FROM migration_playlists UNION ALL SELECT 1 FROM user_mappings
-      UNION ALL SELECT 1 FROM migration_drafts
+      UNION ALL SELECT 1 FROM household_accounts UNION ALL SELECT 1 FROM migration_drafts
       UNION ALL SELECT 1 FROM account_roles UNION ALL SELECT 1 FROM account_role_assignments
       UNION ALL SELECT 1 FROM memberships UNION ALL SELECT 1 FROM account_profiles
       UNION ALL SELECT 1 FROM account_renames
@@ -342,6 +359,7 @@ export class Store {
       UNION ALL SELECT 1 FROM admin_alert_config UNION ALL SELECT 1 FROM admin_alert_receipts
       UNION ALL SELECT 1 FROM source_snapshot_state UNION ALL SELECT 1 FROM destination_catalog_state
       UNION ALL SELECT 1 FROM stripe_integration_state
+      UNION ALL SELECT 1 FROM media_server_identities
       UNION ALL SELECT 1 FROM media_ownership UNION ALL SELECT 1 FROM identity_review_exceptions
       UNION ALL SELECT 1 FROM identity_role_sync_tasks
       UNION ALL SELECT 1 FROM new_subscriber_policy
@@ -394,6 +412,7 @@ export class Store {
       }
     });
     this.transaction(() => {
+      upgradeHouseholds(this);
       for (const job of this.recoverableJobs()) {
         job.status = 'interrupted';
         job.error =
@@ -475,10 +494,32 @@ export class Store {
         .map((row) => [String(row.field), String(row.revision)]),
     );
   }
-  saveSettings(settings: Settings): void {
+
+  serverIdentity(kind: MediaKind): ServerIdentity | null {
+    return readServerIdentity(this, kind);
+  }
+  relationshipUrl(kind: MediaKind, settings: Settings): string {
+    return relationshipUrl(this, kind, settings);
+  }
+  relationshipAuth(): AuthState | null {
+    const auth = this.authState();
+    if (auth?.kind !== 'configured') return auth;
+    const identity = this.serverIdentity('jellyfin');
+    return identity &&
+      identity.id === auth.serverId &&
+      identity.address === normalizeJellyfinUrl(auth.serverUrl)
+      ? { ...auth, serverUrl: identity.storage }
+      : auth;
+  }
+  assertMediaIdentity(kind: MediaKind, settings: Settings, id: unknown) {
+    assertMediaIdentity(this, kind, settings, id);
+  }
+  saveSettings(settings: Settings, verifiedEmbyId?: string): void {
     const previous = this.settings();
     this.db.exec('SAVEPOINT new_subscriber_settings');
     try {
+      if (!settings.emby_url && previous.emby_url) disconnectEmby(this, previous);
+      if (verifiedEmbyId !== undefined) bindEmby(this, previous, settings, verifiedEmbyId);
       this.db.prepare('INSERT OR REPLACE INTO settings VALUES (1,?)').run(this.encrypt(settings));
       const revise = this.db.prepare(
         'INSERT OR REPLACE INTO setting_revisions (field,revision) VALUES (?,?)',
@@ -658,7 +699,12 @@ export class Store {
     const row = this.db
       .prepare('SELECT encrypted FROM account_identity_bindings WHERE id=?')
       .get(this.identityBindingId(kind, key));
-    return row ? this.decrypt<AccountIdentityBinding>(row.encrypted as Uint8Array) : null;
+    if (!row) return null;
+    const binding = this.decrypt<AccountIdentityBinding>(row.encrypted as Uint8Array);
+    const identity = this.serverIdentity('jellyfin');
+    return identity && binding.server_id === identity.id && binding.server_url === identity.storage
+      ? { ...binding, server_url: identity.address }
+      : binding;
   }
   deleteAccountIdentityBinding(kind: 'account' | 'link', key: string): void {
     this.db
@@ -685,7 +731,7 @@ export class Store {
       .run(
         this.identityBindingId(kind, key),
         this.encrypt({
-          server_url: normalizeJellyfinUrl(auth.serverUrl),
+          server_url: this.relationshipUrl('jellyfin', settings),
           server_id: auth.serverId,
           remote_id: remoteId,
           username,
@@ -738,8 +784,11 @@ export class Store {
     return this.transaction(() => {
       const current = this.authState();
       if (current?.kind !== 'pending' || current.generation !== generation) return false;
-      this.saveSettings(updateSettings(this.settings()));
+      const previous = this.settings();
+      const settings = updateSettings(previous);
+      pairJellyfin(this, previous, current.previousServerId, state.serverId, state.serverUrl);
       this.db.prepare('UPDATE auth_state SET encrypted=? WHERE id=1').run(this.encrypt(state));
+      this.saveSettings(settings);
       return true;
     });
   }
@@ -768,6 +817,7 @@ export class Store {
         .prepare('INSERT OR REPLACE INTO job_retention (job_id,age_ms) VALUES (?,?)')
         .run(job.id, jobRetentionTimestamp(job));
       this.saveJobSummary(job);
+      finishLifecycle(this, job);
       this.db.exec('RELEASE jellyport_save_job');
       this.jobRevision++;
     } catch (error) {
@@ -1096,6 +1146,7 @@ export class Store {
   ): void {
     this.transaction(() => {
       beforePersist?.();
+      queueLifecycle(this, job, requests);
       this.saveJob(job);
       this.db
         .prepare('INSERT INTO job_queue VALUES (?,?)')
@@ -1499,8 +1550,8 @@ export class Store {
       .update(
         JSON.stringify([
           discordId,
-          settings.jellyfin_url,
-          settings.emby_url,
+          this.relationshipUrl('jellyfin', settings),
+          this.relationshipUrl('emby', settings),
           auth?.kind === 'configured' ? auth.serverId : null,
         ]),
       )

@@ -560,6 +560,62 @@ describe('Workspace navigation and migration controls', () => {
     expect(navigate).toHaveBeenCalledWith('subscriptions');
   });
 
+  it('shows the last sync separately from a failed retry, zero coverage and same-name matches', () => {
+    const at = '2026-12-20T12:00:00Z';
+    render(
+      <MigratePage
+        users={{
+          emby: [
+            {
+              Id: 'source-1',
+              Name: 'Alex',
+              migration: { state: 'discovered', last_synced_at: null, coverage: null },
+            },
+            {
+              Id: 'source-2',
+              Name: 'Sam',
+              migration: {
+                state: 'migrated',
+                last_synced_at: at,
+                coverage: 0.875,
+                last_outcome: 'failed',
+              },
+            },
+            {
+              Id: 'source-3',
+              Name: 'Jo',
+              migration: { state: 'cut_over', last_synced_at: at, coverage: 0 },
+            },
+            { Id: 'source-4', Name: 'Legacy' },
+          ],
+          jellyfin: [{ Id: 'matching', Name: 'Alex' }],
+        }}
+        overview={overview}
+        selected={new Set()}
+        select={vi.fn()}
+        search=""
+        setSearch={vi.fn()}
+        preview={vi.fn()}
+        useSnapshots={true}
+        setUseSnapshots={vi.fn()}
+        busy={false}
+        navigate={vi.fn()}
+      />,
+    );
+    const row = (name: string) =>
+      within(screen.getByRole('checkbox', { name: `Select ${name}` }).closest('tr')!);
+    expect(row('Alex').getByText('Username match')).toBeTruthy();
+    expect(row('Alex').getByText('Never synced')).toBeTruthy();
+    expect(row('Alex').queryByText(/% matched/)).toBeNull();
+    expect(row('Sam').getByText('Migrated')).toBeTruthy();
+    expect(row('Sam').getByText('Last attempt failed')).toBeTruthy();
+    expect(row('Sam').getByText('87.5% matched')).toBeTruthy();
+    expect(row('Sam').getByText('Last synced').querySelector('time')?.dateTime).toBe(at);
+    expect(row('Jo').getByText('Cut over')).toBeTruthy();
+    expect(row('Jo').getByText('0.0% matched')).toBeTruthy();
+    expect(row('Legacy').getByText('No sync record')).toBeTruthy();
+  });
+
   it('keeps migration review explicit and snapshot controls available beside user selection', () => {
     const preview = vi.fn();
     const navigate = vi.fn();

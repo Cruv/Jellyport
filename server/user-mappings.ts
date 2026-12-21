@@ -77,8 +77,10 @@ const mappingSchema = {
   },
 };
 
-function serverPair(settings: Settings): [string, string] | null {
+function serverPair(settings: Settings, store?: Store): [string, string] | null {
   if (!settings.emby_url || !settings.jellyfin_url) return null;
+  if (store)
+    return [store.relationshipUrl('emby', settings), store.relationshipUrl('jellyfin', settings)];
   return [normalizeJellyfinUrl(settings.emby_url), normalizeJellyfinUrl(settings.jellyfin_url)];
 }
 function sameServers(mapping: UserMapping, servers: [string, string]): boolean {
@@ -219,7 +221,7 @@ export class UserMappings {
     return records;
   }
   list(settings: Settings): UserMapping[] {
-    const servers = serverPair(settings);
+    const servers = serverPair(settings, this.store);
     if (!servers) return [];
     return structuredClone(
       this.all()
@@ -230,14 +232,14 @@ export class UserMappings {
     );
   }
   get(id: string, settings: Settings): UserMapping | null {
-    const servers = serverPair(settings);
+    const servers = serverPair(settings, this.store);
     if (!servers) return null;
     this.all();
     const mapping = mappingCaches.get(this.store)!.byId.get(id);
     return mapping && sameServers(mapping, servers) ? structuredClone(mapping) : null;
   }
   getForSource(sourceUserId: string, settings: Settings): UserMapping | null {
-    const servers = serverPair(settings);
+    const servers = serverPair(settings, this.store);
     if (!servers) return null;
     this.all();
     const mapping = mappingCaches.get(this.store)!.bySource.get(identityKey(servers, sourceUserId));
@@ -245,7 +247,7 @@ export class UserMappings {
   }
   getForDiscord(discordUserId: string, settings: Settings, slot = 1): UserMapping | null {
     validateMembershipSlot(slot);
-    const servers = serverPair(settings);
+    const servers = serverPair(settings, this.store);
     if (!servers) return null;
     this.all();
     const mapping = mappingCaches
@@ -261,7 +263,7 @@ export class UserMappings {
     targetName: string,
     settings: Settings,
   ): UserMapping | null {
-    const servers = serverPair(settings);
+    const servers = serverPair(settings, this.store);
     if (!servers) return null;
     this.all();
     const cache = mappingCaches.get(this.store)!;
@@ -333,7 +335,7 @@ export class UserMappings {
     expectedRevision?: string,
   ): UserMapping {
     validateInput(input);
-    const servers = serverPair(settings);
+    const servers = serverPair(settings, this.store);
     if (!servers)
       throw new ServiceError('Configure both media servers before creating user mappings.');
     const all = this.all();
@@ -478,6 +480,8 @@ export function registerUserMappingRoutes(app: JellyportApp): void {
       let jellyfin: MediaAPI | undefined;
       try {
         jellyfin = service.client(settings, 'jellyfin');
+        store.assertMediaIdentity('emby', settings, (await emby.systemInfo()).Id);
+        store.assertMediaIdentity('jellyfin', settings, (await jellyfin.systemInfo()).Id);
         const source = await emby.user(input.source_user_id);
         if (source.Id !== input.source_user_id)
           throw new ServiceError('Emby returned a different user. Reload the user list.');

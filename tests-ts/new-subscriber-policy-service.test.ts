@@ -75,7 +75,7 @@ describe('future new-subscriber automatic Jellyfin onboarding', () => {
               if (kind === 'emby' && property === 'users') await embyRead?.();
               if (kind === 'jellyfin' && property === 'users') await jellyfinRead?.();
               if (property === 'createUser') creates.push(String(parameters[0]));
-              if (kind === 'emby' && !['users', 'close'].includes(String(property)))
+              if (kind === 'emby' && !['users', 'systemInfo', 'close'].includes(String(property)))
                 throw new Error('Automatic onboarding must not read source history or catalogs');
               return Reflect.apply(value, target, parameters);
             };
@@ -110,7 +110,7 @@ describe('future new-subscriber automatic Jellyfin onboarding', () => {
     expect(
       calls
         .filter((call) => call.kind === 'emby')
-        .every((call) => ['users', 'close'].includes(call.method)),
+        .every((call) => ['users', 'systemInfo', 'close'].includes(call.method)),
     ).toBe(true);
   }
 
@@ -146,7 +146,7 @@ describe('future new-subscriber automatic Jellyfin onboarding', () => {
     expect(
       calls
         .filter((call) => call.kind === 'emby')
-        .every((call) => ['users', 'close'].includes(call.method)),
+        .every((call) => ['users', 'systemInfo', 'close'].includes(call.method)),
     ).toBe(true);
     expect(JSON.stringify(service.getJob(event.job_id!))).not.toContain('source_user_id');
     expect(calls.filter((call) => call.kind === 'emby' && call.method === 'users').length).toBe(

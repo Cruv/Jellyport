@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import type { Store } from './store.js';
 import type { Settings } from './types.js';
 import type { IdentityException, IdentityMediaKind } from './identity-review-types.js';
-import { normalizeJellyfinUrl } from './jellyfin-auth.js';
 import { ServiceError } from './errors.js';
 
 export interface MediaOwnership {
@@ -29,8 +28,8 @@ export class MediaOwnerships {
     const auth = this.store.authState();
     return hash([
       settings.discord_guild_id ?? '',
-      settings.emby_url ? normalizeJellyfinUrl(settings.emby_url) : '',
-      settings.jellyfin_url ? normalizeJellyfinUrl(settings.jellyfin_url) : '',
+      this.store.relationshipUrl('emby', settings),
+      this.store.relationshipUrl('jellyfin', settings),
       auth?.kind === 'configured' ? auth.serverId : null,
     ]);
   }

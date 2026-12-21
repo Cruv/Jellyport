@@ -1172,7 +1172,7 @@ describe('administrator membership HTTP endpoints', () => {
     expect(servers.users.jellyfin).toEqual(before);
     expect(app.jellyport.store.membershipRecords()).toEqual([]);
   });
-  it('does not synthesize a lower-tier legacy membership from links belonging to another paired URL', async () => {
+  it('does not synthesize a lower-tier legacy membership on a different paired server', async () => {
     const { app, headers, servers, provision } = await fixture();
     await provision('galleon');
     const { store } = app.jellyport;
@@ -1183,7 +1183,7 @@ describe('administrator membership HTTP endpoints', () => {
       {
         kind: 'configured',
         serverUrl: 'https://renamed-jellyfin.example',
-        serverId: 'demo-jellyfin',
+        serverId: 'other-server',
         apiKeyName: 'fixture',
       },
       (settings) => ({ ...settings, jellyfin_url: 'https://renamed-jellyfin.example' }),

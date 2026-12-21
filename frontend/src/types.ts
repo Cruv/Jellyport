@@ -26,7 +26,12 @@ export interface SetupConnection {
   templates: MediaUser[];
   defaults: { template_user_id: string; jellyfin_public_url: string };
 }
+export type MigrationLifecycle = Pick<
+  import('../../server/household-lifecycle').AccountLifecycle,
+  'state' | 'last_synced_at' | 'coverage' | 'last_outcome'
+>;
 export interface MediaUser {
+  migration?: MigrationLifecycle;
   Id: string;
   Name: string;
   Policy?: { IsDisabled?: boolean; IsAdministrator?: boolean };

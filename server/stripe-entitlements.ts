@@ -57,8 +57,8 @@ export function stripeAuthorityScope(store: Store): string {
     settings.discord_guild_id,
     settings.discord_member_role_id,
     settings.new_subscriber_source,
-    settings.emby_url,
-    settings.jellyfin_url,
+    store.relationshipUrl('emby', settings),
+    store.relationshipUrl('jellyfin', settings),
     auth?.kind === 'configured' ? auth.serverId : null,
     (settings.membership_tiers ?? DEFAULT_MEMBERSHIP_TIERS)
       .map((tier) => [tier.id, tier.account_limit])
@@ -275,8 +275,8 @@ export class StripeEntitlements {
       auth = this.store.authState();
     return digest([
       settings.discord_guild_id,
-      settings.emby_url,
-      settings.jellyfin_url,
+      this.store.relationshipUrl('emby', settings),
+      this.store.relationshipUrl('jellyfin', settings),
       auth?.kind === 'configured' ? auth.serverId : null,
       settings.new_subscriber_source,
     ]);

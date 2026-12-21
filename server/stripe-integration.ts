@@ -497,8 +497,8 @@ export class StripeIntegration {
     return migrationDigest([
       discordAuthority(settings),
       settings.new_subscriber_source,
-      settings.emby_url,
-      settings.jellyfin_url,
+      this.store.relationshipUrl('emby', settings),
+      this.store.relationshipUrl('jellyfin', settings),
       auth?.kind === 'configured' ? auth.serverId : null,
       tier_id,
       limit,

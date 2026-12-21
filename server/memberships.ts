@@ -132,10 +132,11 @@ function validateInput(value: MembershipInput): void {
 type ServerScope = { server_url: string; server_id?: string };
 function scope(store: Store, settings: Settings): ServerScope | null {
   if (!settings.jellyfin_url) return null;
-  const server_url = normalizeJellyfinUrl(settings.jellyfin_url);
+  const server_url = store.relationshipUrl('jellyfin', settings);
   const auth = store.authState();
   if (auth?.kind === 'configured') {
-    if (normalizeJellyfinUrl(auth.serverUrl) !== server_url) return null;
+    if (normalizeJellyfinUrl(auth.serverUrl) !== normalizeJellyfinUrl(settings.jellyfin_url))
+      return null;
     return { server_url, server_id: auth.serverId };
   }
   return { server_url };

@@ -917,6 +917,50 @@ describe('React account safeguards', () => {
     expect((screen.getByLabelText('Username') as HTMLInputElement).value).toBe('');
   });
 
+  it('refreshes an open roster on starts and quick completions while keeping selection and skipping progress probes', async () => {
+    const report = { ...job, id: 'migration-in-another-tab', kind: 'migrate', status: 'running' };
+    const roster = (state: string) => ({
+      emby: [
+        { Id: 'e-sam', Name: 'sam', migration: { state, last_synced_at: null, coverage: null } },
+      ],
+      jellyfin: [],
+    });
+    responses['/api/users'] = roster('discovered');
+    const calls = (path: string) => requests.filter((request) => request.path === path).length;
+    render(<App />);
+    const nav = within(await screen.findByRole('complementary', { name: 'Main navigation' }));
+    fireEvent.click(nav.getByRole('button', { name: 'Migrate users' }));
+    const checked = await screen.findByRole('checkbox', { name: 'Select sam' });
+    fireEvent.click(checked);
+    const before = calls('/api/users');
+    const tick = async (jobs: Job[]) => {
+      const polls = calls('/api/jobs/live');
+      responses['/api/jobs'] = { jobs };
+      await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+      expect(calls('/api/jobs/live')).toBe(polls + 1);
+    };
+    responses['/api/users'] = roster('migrating');
+    await tick([report, job]);
+    expect(calls('/api/users')).toBe(before + 1);
+    expect(screen.getByText('Migrating')).toBeTruthy();
+    await tick([{ ...report, progress: { processed: 1, total: 3 } }, job]);
+    expect(calls('/api/users')).toBe(before + 1);
+    // More than six newer operations push a slow migration outside the recent list.
+    const newer = Array.from({ length: 7 }, (_, i) => ({ ...job, id: `newer-${i}` }));
+    await tick([...newer, report, job]);
+    expect(calls('/api/users')).toBe(before + 1);
+    responses['/api/users'] = roster('migrated');
+    const completed = [...newer, { ...report, status: 'completed' }, job];
+    await tick(completed);
+    expect(calls('/api/users')).toBe(before + 2);
+    expect(screen.getByText('Migrated')).toBeTruthy();
+    const quick = { ...report, id: 'short-migration', status: 'completed' };
+    await tick([quick, ...completed]);
+    await tick([quick, ...completed]);
+    expect(calls('/api/users')).toBe(before + 3);
+    expect(screen.getByRole('checkbox', { name: 'Select sam' })).toHaveProperty('checked', true);
+  });
+
   it('discovers external work at idle cadence and recovers when a status response hangs', async () => {
     const timers = new Map<number, () => void>();
     const realTimeout = globalThis.setTimeout;

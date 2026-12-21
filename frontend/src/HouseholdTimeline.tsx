@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { HouseholdTimeline as Timeline } from '../../server/household-timeline';
 import { Callout, Loading, Modal, Status } from './components';
 import { navigateWorkspace } from './routing';
-import { date, type Api } from './types';
+import { date, type Api, type MigrationLifecycle } from './types';
 
 const serverLabel = { emby: 'Emby', jellyfin: 'Jellyfin' };
 const eventAction = {
@@ -10,6 +10,89 @@ const eventAction = {
   cancel: 'Subscription canceled',
   expire: 'Subscription expired',
 };
+
+const stageLabel = {
+  discovered: 'Never synced',
+  invited: 'Invited',
+  claimed: 'Claimed',
+  provisioned: 'Provisioned',
+  migrating: 'Migrating',
+  migrated: 'Migrated',
+  cut_over: 'Cut over',
+};
+const attempts: Record<string, string> = {
+  failed: 'Last attempt failed',
+  partial: 'Last attempt incomplete',
+  interrupted: 'Last attempt interrupted',
+  cancelled: 'Last attempt canceled',
+  canceled: 'Last attempt canceled',
+};
+export function AccountMigration({ migration }: { migration?: MigrationLifecycle }) {
+  if (!migration) return <span className="section-note">No sync record</span>;
+  const { state, last_synced_at, coverage, last_outcome } = migration;
+  const warning = state !== 'migrating' && last_outcome && attempts[last_outcome];
+  const tone =
+    state === 'migrating' ? 'running' : state === 'migrated' || state === 'cut_over' ? 'good' : '';
+  return (
+    <div>
+      <span className={`status ${tone}`}>{stageLabel[state]}</span>
+      {last_synced_at && (
+        <small className="section-note">
+          Last synced <time dateTime={last_synced_at}>{date(last_synced_at)}</time>
+        </small>
+      )}
+      {coverage !== null && (
+        <small className="section-note">{(coverage * 100).toFixed(1)}% matched</small>
+      )}
+      {warning && <small className="section-note">{warning}</small>}
+    </div>
+  );
+}
+
+function Accounts({ timeline }: { timeline: Timeline }) {
+  const slots = new Map((timeline.pairs ?? []).map((pair) => [pair.slot, pair]));
+  // Keep every account visible, including conflicting IDs and older responses without pairs.
+  const grouped = new Map<number, Timeline['accounts']>();
+  for (const account of timeline.accounts) {
+    const accounts = grouped.get(account.slot) ?? [];
+    accounts.push(account);
+    grouped.set(account.slot, accounts);
+  }
+  if (!grouped.size) return <p>No confirmed or linked media accounts.</p>;
+  return [...grouped]
+    .sort(([a], [b]) => a - b)
+    .map(([slot, accounts]) => {
+      const pair = slots.get(slot);
+      return (
+        <section key={slot} className="inline-panel account-cell" aria-label={`Slot ${slot}`}>
+          <strong>
+            Slot {slot}
+            {pair?.family && ' · Family'}
+            {pair?.role_name && ` · ${pair.role_name}`}
+          </strong>
+          <ul className="account-slot-list">
+            {accounts.map((account) => (
+              <li key={`${account.kind}:${account.account_id}`}>
+                <strong>
+                  {serverLabel[account.kind]} · <span>{account.username}</span>
+                </strong>
+                <span className="section-note">
+                  {account.identity}
+                  {account.access === 'pending' && ' · Access update pending'}
+                  {account.access === 'disabled_by_jellyport' && ' · Disabled by Jellyport'}
+                </span>
+              </li>
+            ))}
+          </ul>
+          {pair?.conflict ? (
+            <span className="status warn">Conflicting accounts</span>
+          ) : (
+            pair && <AccountMigration migration={pair} />
+          )}
+        </section>
+      );
+    });
+}
 
 export default function HouseholdTimeline({
   api,
@@ -109,22 +192,7 @@ export default function HouseholdTimeline({
           </section>
           <section className="summary-card form-stack" aria-label="Confirmed accounts">
             <h3>Accounts and slots</h3>
-            {timeline.accounts.length ? (
-              <ul className="account-slot-list">
-                {timeline.accounts.map((account) => (
-                  <li key={`${account.kind}:${account.account_id}`}>
-                    <strong>{account.username}</strong>
-                    <span className="section-note">
-                      {serverLabel[account.kind]} · Slot {account.slot} · {account.identity}
-                      {account.access === 'pending' && ' · Access update pending'}
-                      {account.access === 'disabled_by_jellyport' && ' · Disabled by Jellyport'}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p>No confirmed or linked media accounts.</p>
-            )}
+            <Accounts timeline={timeline} />
           </section>
           <section className="summary-card form-stack" aria-label="Stripe billing evidence">
             <h3>Stripe billing evidence</h3>

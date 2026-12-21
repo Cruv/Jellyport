@@ -12,6 +12,7 @@ import {
   type WorkspaceRoute,
 } from './routing';
 import MembershipsPage from './MembershipsPage';
+import { AccountMigration } from './HouseholdTimeline';
 import { useWorkspaceDraftState } from './workspace-drafts';
 import {
   activeJob,
@@ -470,6 +471,7 @@ export function MigratePage({
                     <th className="check-col" aria-label="Selection" />
                     <th>Username</th>
                     <th>Jellyfin account</th>
+                    <th>Migration</th>
                     <th className="right">Emby access</th>
                   </tr>
                 </thead>
@@ -500,6 +502,9 @@ export function MigratePage({
                             ? 'Username match'
                             : 'Destination checked in review'}
                         </span>
+                      </td>
+                      <td data-label="Migration">
+                        <AccountMigration migration={user.migration} />
                       </td>
                       <td className="right" data-label="Emby access">
                         <span className="subtle">

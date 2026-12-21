@@ -1,5 +1,11 @@
 # Jellyport changelog
 
+## [0.36.0] - 2026-12-20
+
+- See each Emby user's migration progress, last successful sync and matching coverage on the roster.
+- View paired Emby and Jellyfin accounts, Family status and account roles together on the household timeline.
+- Keep approved relationships when a verified media server moves to another address.
+
 ## [0.35.0] - 2026-12-20
 
 - Review migration destinations and optional Discord owners on one screen. Exact usernames and eligible numbered accounts appear as suggestions.

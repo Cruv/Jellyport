@@ -145,42 +145,26 @@ export class IdentityReview {
       emby: [],
       jellyfin: [],
       errors: { emby: 'Unavailable', jellyfin: 'Unavailable' },
+      servers: {} as Discovery['servers'],
     }));
     const userIndexes = {
       emby: new Map(users.emby.map((account) => [account.Id, account])),
       jellyfin: new Map(users.jellyfin.map((account) => [account.Id, account])),
     };
     const servers: Discovery['servers'] = {};
-    await Promise.all(
-      kinds.map(async (kind) => {
-        if (!settings[`${kind}_url`] || !settings[`${kind}_api_key`]) {
-          sources[kind].error = `${kind === 'emby' ? 'Emby' : 'Jellyfin'} is not configured.`;
-          return;
-        }
-        if (users.errors[kind] || users[kind].length > 10_000) {
-          sources[kind].error = 'The account list could not be read completely. Access is unknown.';
-          return;
-        }
-        const client = this.service.client(settings, kind);
-        try {
-          const info = await client.systemInfo();
-          const auth = this.service.store.authState();
-          if (
-            typeof info.Id !== 'string' ||
-            !info.Id ||
-            (kind === 'jellyfin' && auth?.kind === 'configured' && info.Id !== auth.serverId)
-          )
-            throw new Error('server_changed');
-          servers[kind] = info.Id;
-          sources[kind] = { available: true, complete: true, updated_at: generated };
-        } catch {
-          sources[kind].error =
-            'The media server identity could not be verified. Access is unknown.';
-        } finally {
-          await client.close();
-        }
-      }),
-    );
+    // The authenticated server proofs come from the same client reads as the
+    // roster. A second, independent request could observe a different endpoint.
+    for (const kind of kinds) {
+      const id = users.servers[kind];
+      if (!settings[`${kind}_url`] || !settings[`${kind}_api_key`])
+        sources[kind].error = `${kind === 'emby' ? 'Emby' : 'Jellyfin'} is not configured.`;
+      else if (users.errors[kind] || users[kind].length > 10_000 || !id)
+        sources[kind].error = 'The account list could not be read completely. Access is unknown.';
+      else {
+        servers[kind] = id;
+        sources[kind] = { available: true, complete: true, updated_at: generated };
+      }
+    }
     await rosterTask;
     if (
       this.closed ||

@@ -142,60 +142,67 @@ afterEach(async () => {
 });
 
 describe('Emby cutover', () => {
-  it('only restores a paid MEE6 slot with fresh payment, verified and ToS roles and unchanged policy', async () => {
-    link(2);
-    const member = {
-      discord_user_id: owner,
-      base_username: 'river',
-      tier_id: 'brigantine',
-      account_limit: 2,
-    };
-    const paid = '800001',
-      verified = '800002',
-      tos = '800003';
-    store.saveSettings({
-      ...store.settings(),
-      new_subscriber_source: 'mee6_roles',
-      onboarding_roles: {
-        guild_id: guild,
-        verified_role_id: verified,
-        tos_role_id: tos,
-        tiers: [{ role_id: paid, tier_id: 'brigantine' }],
-      },
-    });
-    service.memberships.save(member, store.settings());
-    const eligible = { id: owner, username: 'river', roles: [paid, verified, tos] };
-    const live = vi.fn(async () => eligible);
-    service.bot!.onboardingMember = live;
-    sync();
-    await run();
-    for (const missing of eligible.roles) {
-      live.mockResolvedValueOnce({
-        ...eligible,
-        roles: eligible.roles.filter((role) => role !== missing),
+  it.each([false, true])(
+    'only restores a paid MEE6 slot with fresh payment, verified and ToS roles and unchanged policy (cached tier stale: %s)',
+    async (stale) => {
+      link(2);
+      const member = {
+        discord_user_id: owner,
+        base_username: 'river',
+        tier_id: 'brigantine',
+        account_limit: 2,
+      };
+      const paid = '800001',
+        verified = '800002',
+        tos = '800003';
+      store.saveSettings({
+        ...store.settings(),
+        new_subscriber_source: 'mee6_roles',
+        onboarding_roles: {
+          guild_id: guild,
+          verified_role_id: verified,
+          tos_role_id: tos,
+          tiers: [{ role_id: paid, tier_id: 'brigantine' }],
+        },
       });
-      await expect(run(false)).rejects.toThrow('Verify the paid tier');
-    }
-    live.mockImplementationOnce(async () => {
-      emby().Policy!.EnabledFolders = ['newer'];
-      return eligible;
-    });
-    await expect(run(false)).rejects.toThrow('changed');
-    expect(emby().Policy!.EnabledFolders).toEqual(['newer']);
-    emby().Policy!.EnabledFolders = ['approved'];
-    live.mockImplementationOnce(async () => {
-      service.memberships.save({ ...member, active: false }, store.settings());
-      return eligible;
-    });
-    await expect(run(false)).rejects.toThrow();
-    expect(writes).toHaveLength(1);
-    expect(read().cutover?.phase).toBe('disabled');
-    service.memberships.save(member, store.settings());
-    await run(false);
-    expect(live).toHaveBeenCalledTimes(6);
-    expect(writes).toHaveLength(2);
-    expect(read().cutover?.phase).toBe('enabled');
-  });
+      service.memberships.save(member, store.settings());
+      const eligible = { id: owner, username: 'river', roles: [paid, verified, tos] };
+      const live = vi.fn(async () => eligible);
+      service.bot!.onboardingMember = live;
+      sync();
+      await run();
+      for (const missing of eligible.roles) {
+        live.mockResolvedValueOnce({
+          ...eligible,
+          roles: eligible.roles.filter((role) => role !== missing),
+        });
+        await expect(run(false)).rejects.toThrow('Verify the paid tier');
+      }
+      live.mockImplementationOnce(async () => {
+        emby().Policy!.EnabledFolders = ['newer'];
+        return eligible;
+      });
+      await expect(run(false)).rejects.toThrow('changed');
+      expect(emby().Policy!.EnabledFolders).toEqual(['newer']);
+      emby().Policy!.EnabledFolders = ['approved'];
+      live.mockImplementationOnce(async () => {
+        service.memberships.save({ ...member, active: false }, store.settings());
+        return eligible;
+      });
+      await expect(run(false)).rejects.toThrow();
+      expect(writes).toHaveLength(1);
+      expect(read().cutover?.phase).toBe('disabled');
+      // A newly upgraded household may still have a one-account cached tier.
+      service.memberships.save(
+        stale ? { ...member, tier_id: 'sloop', account_limit: 1 } : member,
+        store.settings(),
+      );
+      await run(false);
+      expect(live).toHaveBeenCalledTimes(6);
+      expect(writes).toHaveLength(2);
+      expect(read().cutover?.phase).toBe('enabled');
+    },
+  );
   it.each(['tier reduction', 'inactive', 'billing expiry'])(
     'refuses to restore a linked slot after %s while Jellyfin remains enabled',
     async (change) => {

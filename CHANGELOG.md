@@ -1,5 +1,11 @@
 # Jellyport changelog
 
+## [0.41.0] - 2026-12-21
+
+- Welcome new paid members even when the bot missed a role change. Approve existing eligible members together in Memberships.
+- Restore all accounts covered by the current Discord tier and see conflicting roles by member name in Events.
+- Apply automatic expiry to eligible household accounts, with one approval for unusually large groups.
+
 ## [0.40.0] - 2026-12-20
 
 - Set up a first migration from one checklist. Connect Emby, pick a Jellyfin template and choose suggested library folders.

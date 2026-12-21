@@ -202,6 +202,7 @@ export class Store {
       PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, encrypted BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS setting_revisions (field TEXT PRIMARY KEY, revision TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS role_reconciliation (id INTEGER PRIMARY KEY CHECK(id=1), encrypted BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS new_subscriber_policy (id INTEGER PRIMARY KEY CHECK(id=1), encrypted BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS stripe_entitlement_policy (id INTEGER PRIMARY KEY CHECK(id=1), encrypted BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS stripe_role_cleanup_policy (id INTEGER PRIMARY KEY CHECK(id=1), encrypted BLOB NOT NULL);

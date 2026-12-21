@@ -10,6 +10,7 @@ import { discordAuthority } from './discord-authority.js';
 import type { StripeMigrationMembershipProof } from './stripe-integration.js';
 import { ServiceError } from './errors.js';
 import { DEFAULT_MEMBERSHIP_TIERS } from './memberships.js';
+import { paidRoleTier } from './mee6-membership.js';
 import { sameReviewSettings } from './settings.js';
 
 // The worker checks live evidence immediately before provisioning. Discovery
@@ -24,26 +25,15 @@ export function eligibleSlot(
   if (
     saved?.new_subscriber_pending ||
     saved?.active === false ||
-    (!saved && service.memberships.hasOtherScope(member.id, settings)) ||
-    (saved && slot > saved.account_limit)
+    (!saved && service.memberships.hasOtherScope(member.id, settings))
   )
     return false;
-  if (saved?.access_mode === 'complimentary') return true;
+  if (saved?.access_mode === 'complimentary') return slot <= saved.account_limit;
   const tiers = settings.membership_tiers ?? DEFAULT_MEMBERSHIP_TIERS;
   const limit = (id: string) => tiers.find((tier) => tier.id === id)?.account_limit ?? 0;
-  if (saved && slot > limit(saved.tier_id)) return false;
-  if (settings.new_subscriber_source === 'mee6_roles') {
-    const roles = settings.onboarding_roles;
-    const tier = selectedPaidTier(settings, member.roles);
-    return (
-      !!roles &&
-      roles.guild_id === settings.discord_guild_id &&
-      !!tier &&
-      member.roles.includes(roles.verified_role_id) &&
-      member.roles.includes(roles.tos_role_id) &&
-      slot <= limit(tier)
-    );
-  }
+  if (settings.new_subscriber_source === 'mee6_roles')
+    return slot <= (paidRoleTier(settings, member.roles)?.account_limit ?? 0);
+  if (saved && (slot > saved.account_limit || slot > limit(saved.tier_id))) return false;
   if (settings.new_subscriber_source === 'stripe') {
     const proof = service.currentStripeAccountEntitlement?.(member.id);
     return (
@@ -96,12 +86,12 @@ export async function migrationAccess(
   let limit = member
     ? Math.min(member.account_limit, complimentary ? 3 : slots(member.tier_id))
     : 0;
-  if (member && !limit) return denied;
+  if (member && !limit && !mee6) return denied;
   let roles: OnboardingDelivery | undefined;
   if (mee6 && !complimentary) {
     try {
       roles = await requireOnboardingRoles(service, owner, settings);
-      limit = Math.min(member ? limit : 3, slots(selectedPaidTier(settings, roles.role_ids)!));
+      limit = slots(selectedPaidTier(settings, roles.role_ids)!);
     } catch {
       return denied;
     }

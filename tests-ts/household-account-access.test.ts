@@ -163,6 +163,79 @@ describe('reviewed household account access', () => {
     expect(store.link(owner, 2)?.disabled_by_jellyport).toBe(1);
   });
 
+  function paidRoles() {
+    const live = { id: owner, username: 'example-owner', roles: ['310001', '310002', '310003'] };
+    const sources = service.mediaOwnerships.forOwner(owner, store.settings());
+    store.saveSettings({
+      ...store.settings(),
+      discord_enabled: true,
+      discord_guild_id: '666666',
+      new_subscriber_source: 'mee6_roles',
+      onboarding_roles: {
+        guild_id: '666666',
+        verified_role_id: '310001',
+        tos_role_id: '310002',
+        tiers: [
+          { tier_id: 'galleon', role_id: '310003' },
+          { tier_id: 'sloop', role_id: '310004' },
+        ],
+      },
+    });
+    const current = store.settings();
+    service.mediaOwnerships.save(sources, current);
+    service.memberships.approveDiscordAuthority(
+      owner,
+      current,
+      service.memberships.get(owner, current)!.revision,
+    );
+    for (const link of store.linksForMember(owner)) store.approveLinkAuthority(link, current);
+    service.bot = {
+      status: () => ({ connected: true }),
+      recipientIdentity: async () => live,
+      validateRecipient: async () => {},
+      membershipActive: async () => false,
+      onboardingMember: async () => structuredClone(live),
+      sendCredentials: async () => {},
+    };
+    return live;
+  }
+
+  it('uses current paid roles for both servers and refuses stale restores after a tier change', async () => {
+    saveTier('sloop', 1);
+    const live = paidRoles();
+    const third = mediaUser('target-third', 'Third');
+    media.users.jellyfin.push(third);
+    store.saveLink(owner, third.Name, third.Id, true, 3);
+    const full = await service.reviewHouseholdAccess(primary);
+    expect(full.summary.account_limit).toBe(3);
+    expect(full.summary.accounts.every((row) => row.eligible)).toBe(true);
+    live.roles[2] = '310004';
+    await expect(service.applyHouseholdAccess(full)).rejects.toThrow(/changed/);
+    expect(writes).toEqual([]);
+    const downgrade = await service.reviewHouseholdAccess(primary);
+    expect(
+      downgrade.summary.accounts
+        .filter((row) => row.exclusion === 'tier')
+        .map((row) => row.username),
+    ).toEqual([extra.Name, third.Name]);
+    await expect(service.applyHouseholdAccess(downgrade)).resolves.toMatchObject({ changed: 2 });
+    live.roles[2] = '310003';
+    const restored = await service.reviewHouseholdAccess(primary);
+    await expect(service.applyHouseholdAccess(restored)).resolves.toMatchObject({ changed: 2 });
+    expect([source, target, extra, third].every((user) => user.Policy?.IsDisabled === false)).toBe(
+      true,
+    );
+    expect(service.memberships.get(owner, store.settings())).toMatchObject({
+      tier_id: 'galleon',
+      account_limit: 3,
+    });
+    live.roles.push('310004');
+    const off = await service.reviewHouseholdAccess({ ...primary, disabled: true });
+    await expect(service.applyHouseholdAccess(off)).resolves.toMatchObject({ changed: 4 });
+    const blocked = await service.reviewHouseholdAccess(primary);
+    expect(blocked.summary.accounts.some((row) => row.eligible)).toBe(false);
+  });
+
   it('uses the current verified Stripe tier while its reduction is pending and rejects the earlier review', async () => {
     store.saveSettings({ ...store.settings(), new_subscriber_source: 'stripe' });
     const base: StripeEntitlementFact = {

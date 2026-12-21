@@ -1555,6 +1555,29 @@ export default function App() {
     });
   }
   function reviewSubscription(event: SubscriptionEvent) {
+    if (event.source === 'mee6_roles') {
+      if (event.job_id) {
+        void openJob(event.job_id);
+        return;
+      }
+      if (event.error?.includes('Emby')) {
+        navigate('migrate');
+        return;
+      }
+      if (event.discord_user_id && event.username && !event.error?.includes('Refresh')) {
+        setMemberHandoff({ id: event.discord_user_id, username: event.username, key: Date.now() });
+        navigate('memberships');
+        return;
+      }
+      void work('event', async () => {
+        await api('/api/discord/role-review', {
+          method: 'POST',
+          body: { action: 'refresh', revision: '' },
+        });
+        await load('memberships');
+      });
+      return;
+    }
     if (event.stripe_price_review_required && event.discord_user_id) {
       setMemberHandoff({
         id: event.discord_user_id,

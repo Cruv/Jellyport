@@ -203,6 +203,7 @@ export function bindOnboarding(
   service.store.saveSubscription({
     ...event,
     job_id: job.id,
+    error: null,
     status: 'processing',
     result: 'Creating accounts.',
   });
@@ -267,6 +268,12 @@ async function attempt(service: Service, event: SubscriptionEvent) {
     try {
       await requireOnboardingRoles(service, owner, settings, tier, 1, guard);
     } catch {
+      const current = service.store.subscription(event.id);
+      if (current?.status === 'pending' && !current.job_id && event.username)
+        service.store.saveSubscription({
+          ...current,
+          error: 'Could not verify the member. Refresh Discord members.',
+        });
       return;
     }
     try {
@@ -299,9 +306,10 @@ async function attempt(service: Service, event: SubscriptionEvent) {
 export async function onboardingRoleChange(
   service: Service,
   owner: string,
-  before: string[],
+  _before: string[],
   after: string[],
   guild: string,
+  username?: string,
 ) {
   const settings = service.store.settings();
   if (
@@ -315,8 +323,7 @@ export async function onboardingRoleChange(
   const activation = service.newSubscriberPolicy.activation(settings);
   const tier = selectedPaidTier(settings, after);
   if (!tier || !activation) return;
-  const roles = required(settings, tier);
-  if (!roles.some((id) => !before.includes(id) && after.includes(id))) return;
+  required(settings, tier);
   const definition = (settings.membership_tiers ?? DEFAULT_MEMBERSHIP_TIERS).find(
     (t) => t.id === tier,
   );
@@ -327,6 +334,7 @@ export async function onboardingRoleChange(
   const event: SubscriptionEvent = previous ?? {
     id,
     source,
+    username,
     action: 'subscribe',
     discord_user_id: owner,
     discord_authority: discordAuthority(settings),

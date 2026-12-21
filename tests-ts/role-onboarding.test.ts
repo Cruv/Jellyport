@@ -187,9 +187,8 @@ it.each([verified, tos, tier])(
     expect(f.delivered.size).toBe(1);
   },
 );
-it('does not adopt the current roster, conflicting tiers, a different server or a substituted recipient', async () => {
+it('rejects conflicting tiers, another server or a substituted recipient without a job', async () => {
   const f = fixture();
-  await f.trigger(roles);
   await f.service.onboardingRoleChange(owner, [], roles, 'other');
   await f.trigger([], roles.concat(extra));
   expect(f.store.subscriptions()).toEqual([]);

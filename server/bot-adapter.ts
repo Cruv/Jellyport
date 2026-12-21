@@ -4,6 +4,8 @@ import type { IdentityRoster } from './identity-review-types.js';
 import type { OnboardingDelivery } from './role-onboarding.js';
 
 export interface BotAdapter {
+  roleRoster?(): Promise<IdentityRoster['members']>;
+  verifyRoleLoss?(id: string): Promise<IdentityRoster['members'][number] | null>;
   onboardingRoles?(): Promise<{ guild_id: string; roles: Array<{ id: string; name: string }> }>;
   onboardingMember?(id: string): Promise<{ id: string; username: string; roles: string[] }>;
   sendCutover?(

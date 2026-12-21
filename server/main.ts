@@ -1,3 +1,4 @@
+import { currentRoleReview, scanRoles } from './role-reconciliation.js';
 import type { CreateAccountInput as AccountRequest } from './account-creation.js';
 import { registerLifecycle, reconcileLifecycle } from './lifecycle-actions.js';
 import { scheduleCatchUp } from './catch-up.js';
@@ -964,6 +965,39 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     return result;
   }
   app.get('/api/settings', async () => publicSettings());
+  app.get('/api/discord/role-review', async () => currentRoleReview(service));
+  app.post<{ Body: { action: 'welcome' | 'disable' | 'refresh'; revision: string } }>(
+    '/api/discord/role-review',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['action', 'revision'],
+          properties: {
+            action: { enum: ['welcome', 'disable', 'refresh'] },
+            revision: { type: 'string', maxLength: 64 },
+          },
+        },
+      },
+    },
+    async (request) => {
+      if (demo) throw new ServiceError('Demo settings are read-only.');
+      const original = session(request);
+      const authorize = () => {
+        if (!original || session(request) !== original)
+          throw new JellyfinAuthError('Session ended. Reload the page.', 401);
+      };
+      const { action, revision } = request.body;
+      await scanRoles(
+        service,
+        new Map(),
+        action === 'refresh' ? undefined : { action, revision, authorize },
+      );
+      authorize();
+      return currentRoleReview(service);
+    },
+  );
   app.get('/api/discord/onboarding-roles', async (request, reply) => {
     const read = workflowRequest(request, reply);
     try {
@@ -2507,6 +2541,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
       stripe_entitlement: _privateEvidence,
       stripe_price_review_revision: _privateReviewRevision,
       discord_authority: _authority,
+      role_expiry_revision: _roleExpiry,
       ...summary
     } = event;
     return summary;

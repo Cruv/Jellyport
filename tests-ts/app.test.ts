@@ -1668,6 +1668,10 @@ it('verifies an Emby move against the old endpoint once, then protects the bindi
     template_user_id: 'template',
   });
   const servers = new DemoServers();
+  const retained = service.profiles.save(
+    { kind: 'emby', user_id: 'e-sam', family: true, notes: '', owner_name: '' },
+    store.settings(),
+  );
   const probes: string[] = [];
   let oldUp = false,
     replacement = false;
@@ -1729,7 +1733,7 @@ it('verifies an Emby move against the old endpoint once, then protects the bindi
     ).statusCode,
   ).toBe(400);
   expect(store.jobs()).toHaveLength(0);
-  expect(service.profiles.list(store.settings())).toHaveLength(0);
+  expect(service.profiles.list(store.settings())).toEqual([retained]);
   expect(service.mappings.list(store.settings())).toHaveLength(0);
   expect((await saveSettings(app, headers, { emby_api_key: null })).statusCode).toBe(200);
   expect(store.settings()).toMatchObject({ emby_url: moved, emby_api_key: '' });

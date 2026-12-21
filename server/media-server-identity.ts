@@ -280,7 +280,11 @@ export async function verifyEmbyEdit(
       try {
         expected = await probeEmby(factory, previous);
       } catch {
-        throw new ServiceError('Reconnect the original Emby server before changing its address.');
+        // A never-connected installation can have a saved typo and nothing
+        // to carry over. Always verify the new endpoint, and require the old
+        // identity whenever an existing relationship could be inherited.
+        if (hasLegacyRelationships(store))
+          throw new ServiceError('Reconnect the original Emby server before changing its address.');
       }
     } else if (anchor || hasLegacyRelationships(store))
       throw new ServiceError('Verify the original Emby address before moving saved accounts.');

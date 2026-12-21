@@ -23,6 +23,7 @@ import type { Job, SubscriptionInput } from './service.js';
 import type { MediaUser } from './media.js';
 import type { UserMapping } from './user-mappings.js';
 import { DEFAULT_MEMBERSHIP_TIERS } from './memberships.js';
+import { sameReviewSettings } from './settings.js';
 import { readRoleRoster, parseRoleMember } from './role-roster.js';
 import { onboardingRoleIds } from './onboarding-role-settings.js';
 import type { OnboardingDelivery } from './role-onboarding.js';
@@ -511,7 +512,14 @@ export class BotManager {
         !isDeepStrictEqual(botIntents(previous), botIntents(settings)))
     )
       return this.restart(settings);
-    if (!botRuntimeFields.some(changed)) return Promise.resolve();
+    // First-run Discord can precede Emby pairing and template selection.
+    // Reconcile the held names against the new provisioning inputs without
+    // reconnecting the gateway or waiting for the next periodic pass.
+    const refreshReview =
+      settings.discord_enabled &&
+      settings.new_subscriber_source === 'mee6_roles' &&
+      !sameReviewSettings(previous, settings);
+    if (!botRuntimeFields.some(changed) && !refreshReview) return Promise.resolve();
     const operation = this.changing.then(() => {
       this.settings = { ...settings };
       if (this.adminAlertTimer) clearInterval(this.adminAlertTimer);

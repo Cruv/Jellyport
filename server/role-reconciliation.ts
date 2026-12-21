@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { reviewSettings } from './settings.js';
 import { ServiceError } from './errors.js';
 import { discordAuthority } from './discord-authority.js';
 import { onboardingRoleScope } from './onboarding-role-settings.js';
@@ -21,6 +22,7 @@ type Action = 'welcome' | 'disable';
 type Review = { members: Candidate[]; revision: string };
 interface State {
   scope: string;
+  provisioning?: string;
   welcome: Review;
   disable: Review;
   // Per-tier hashes of the exact owner, slots, links and exceptions after a
@@ -42,7 +44,24 @@ function load(service: Service, scope: string) {
     .prepare('SELECT encrypted FROM role_reconciliation WHERE id=1')
     .get();
   const state = row && service.store.decrypt<State>(row.encrypted as Uint8Array);
-  return state?.scope === scope ? state : undefined;
+  if (state?.scope !== scope) return;
+  // A freshly saved template or path choice can precede the next gateway
+  // scan. Bind a newly displayed welcome list to current local inputs now.
+  // Approval still verifies the entire live list and the exact revision.
+  if (
+    state.welcome.members.length &&
+    state.provisioning !== hash(reviewSettings(service.store.settings()))
+  ) {
+    state.welcome = review(
+      scope,
+      'welcome',
+      state.welcome.members.map((member) => ({
+        ...member,
+        context: service.membershipWorkflowContext(member.id),
+      })),
+    );
+  }
+  return state;
 }
 function review(scope: string, action: Action, members: Candidate[]): Review {
   return { members, revision: hash([scope, action, members]) };
@@ -322,6 +341,7 @@ async function pass(service: Service, changed: Map<string, string>, approval?: A
   const hold = large || losses.some((l) => previous?.disable.members.some((m) => m.id === l.id));
   const next: State = {
     scope,
+    provisioning: hash(reviewSettings(settings)),
     welcome: review(scope, 'welcome', welcome),
     disable: review(scope, 'disable', hold ? losses : []),
     settled: stillSettled,

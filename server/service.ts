@@ -346,6 +346,7 @@ export interface JobResult extends Partial<JobStats> {
   source_user_id?: string;
   target_user_id?: string;
   discord_delivery?: string;
+  delivery_only_partial?: true;
   delivery_issue?: DiscordDeliveryIssue;
   delivery_error?: string;
   error?: string;
@@ -6083,6 +6084,22 @@ export class Service {
       result.discord_delivery = 'sent';
       delete result.delivery_issue;
       delete result.delivery_error;
+      // Only resolve a partial status that was recorded as delivery alone.
+      if (
+        result.delivery_only_partial &&
+        result.status === 'partial' &&
+        !result.error &&
+        !result.warnings?.length
+      ) {
+        result.status = 'completed';
+        delete result.delivery_only_partial;
+        if (
+          job.status === 'partial' &&
+          !job.error &&
+          job.results.every((r) => r.status === 'completed')
+        )
+          job.status = 'completed';
+      }
       this.save(job);
     } finally {
       this.sendingCredentials.delete(id);
@@ -8212,15 +8229,21 @@ export class Service {
           unresolved_source_history: savedMetadata?.diagnostics?.orphan_state_items ?? 0,
         };
       }
-      result.status =
+      const otherIssues =
         result.unmatched ||
         result.ambiguous ||
-        result.discord_delivery === 'failed' ||
         result.data?.failed_items ||
         result.data?.warnings.length ||
-        result.warnings?.length
-          ? 'partial'
-          : 'completed';
+        result.warnings?.length;
+      if (
+        result.discord_delivery === 'failed' &&
+        !otherIssues &&
+        !source &&
+        result.created &&
+        !result.error
+      )
+        result.delivery_only_partial = true;
+      result.status = otherIssues || result.discord_delivery === 'failed' ? 'partial' : 'completed';
     } catch (error) {
       const sourceFailure = error instanceof MigrationSourceVerificationError ? error : null;
       const recoveryTarget = sourceFailure && result.created ? result.target_user_id : undefined;

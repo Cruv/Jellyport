@@ -877,3 +877,37 @@ it('F-11 protects a second paid member’s exact name from another household’s
   expect(messages.filter(({ name }) => name === 'party_2')).toEqual([{ id: b, name: 'party_2' }]);
   expect(f.creates.filter((name) => name === 'party_2')).toHaveLength(1);
 });
+
+it('F-1 shows a current welcome approval after completing the media setup while the bot was connected', async () => {
+  const f = await install();
+  const id = f.gateway.join('alreadyhere', f.positive, { silent: true });
+  await f.save(f.connect());
+  const path = '/api/discord/role-review';
+  await waitFor(async () => expect((await f.request(path)).welcome.members.length).toBe(1));
+  const before = (await f.request(path)).welcome;
+  await f.save({ emby_url: 'http://emby.example.test', emby_api_key: randomUUID() });
+  await waitFor(async () => expect((await f.request(path)).welcome.members).toHaveLength(1));
+  const paired = (await f.request(path)).welcome;
+  expect(paired.revision).not.toEqual(before.revision);
+  await f.save({ path_mappings: [{ source: '/media/movies', target: '/library/movies' }] });
+  const after = (await f.request(path)).welcome;
+  expect(after.revision).not.toEqual(paired.revision);
+  expect(after.members).toEqual(before.members);
+  await expect(f.request(path, { action: 'welcome', revision: before.revision })).rejects.toThrow(
+    /400/,
+  );
+  expect(f.creates).toEqual([]);
+  f.gateway.refused.add(id);
+  await f.request(path, { action: 'welcome', revision: after.revision });
+  const event = async () =>
+    (await f.request('/api/subscriptions')).events.find(
+      (e: { username: string }) => e.username === 'alreadyhere',
+    );
+  await waitFor(async () => expect((await event())?.status).toBe('failed'));
+  f.gateway.refused.delete(id);
+  const job = (await event()).job_id;
+  await f.request('/api/jobs/' + job + '/resend', { username: 'alreadyhere' });
+  expect(await f.signIn(f.gateway.messages.at(-1)!)).toBe('alreadyhere');
+  expect((await event()).status).toBe('applied');
+  expect(f.creates).toEqual(['alreadyhere']);
+});

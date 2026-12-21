@@ -1036,7 +1036,7 @@ describe('React account safeguards', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Memberships' }));
     await screen.findByRole('heading', { name: 'Memberships', level: 1 });
     fireEvent.click(screen.getByRole('tab', { name: /^Events/ }));
-    fireEvent.click(screen.getByRole('button', { name: 'Review' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Review' }));
     const dialog = await screen.findByRole('dialog');
     fireEvent.click(within(dialog).getByRole('button', { name: /Apply/ }));
     await screen.findByText(
@@ -2299,7 +2299,7 @@ describe('React account safeguards', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Memberships' }));
     await screen.findByRole('heading', { name: 'Memberships', level: 1 });
     fireEvent.click(screen.getByRole('tab', { name: /^Events/ }));
-    fireEvent.click(screen.getByRole('button', { name: 'Review' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Review' }));
     const dialog = await screen.findByRole('dialog');
     expect(
       within(dialog).getByText(

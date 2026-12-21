@@ -797,9 +797,10 @@ export default function App() {
       });
     return () => controller.abort();
   }, [api]);
+  const viewingEvents = page === 'memberships' && route.tab === 'events';
   useEffect(() => {
     if (session?.authenticated) void load(page);
-  }, [session?.authenticated, page, load]);
+  }, [session?.authenticated, page, viewingEvents, load]);
   function navigate(target: Page) {
     if (target !== 'migrate') cancelPreview();
     closeDialog();
@@ -1384,6 +1385,7 @@ export default function App() {
       if (action === 'continue') created(next);
       else {
         await openJob(job.id);
+        if (pageRef.current === 'memberships') await load('memberships');
         setActivityRefresh((value) => value + 1);
       }
     });

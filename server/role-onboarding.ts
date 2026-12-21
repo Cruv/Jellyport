@@ -224,7 +224,7 @@ export function finishOnboarding(store: Store, job: Job) {
     .get(job.id);
   if (!row) return;
   const event = store.subscription(String(row.id));
-  if (!event || event.status !== 'processing') return;
+  if (!event || !['processing', 'failed'].includes(event.status)) return;
   const delivered =
     ['completed', 'partial'].includes(job.status) &&
     !job.error &&
@@ -234,6 +234,10 @@ export function finishOnboarding(store: Store, job: Job) {
         row.discord_delivery === 'sent' &&
         resultOutcome(row, job.migration_scope).value === 'completed',
     );
+  // A successful, explicit resend can finish the exact linked job. Keep
+  // failed or uncertain work in review until every delivery is confirmed.
+  if (event.status === 'failed' && (!delivered || event.error || event.action !== 'subscribe'))
+    return;
   store.saveSubscription({
     ...event,
     status: delivered ? 'applied' : job.status === 'canceled' ? 'canceled' : 'failed',

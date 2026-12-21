@@ -115,7 +115,13 @@ export function stripeMatches(
       continue;
     }
     const proven = sub.identity_candidates.some(
-      (h) => h.source === 'customer_metadata' || h.source === 'subscription_metadata',
+      (h) =>
+        h.source === 'customer_metadata' ||
+        h.source === 'subscription_metadata' ||
+        (h.source === 'checkout_metadata' &&
+          (h.field === 'discord_user_id' ||
+            h.field === 'discord_id' ||
+            (h.field === 'user_id' && h.guild_id === rules.guild_id))),
     );
     (proven ? auto : matches).push({
       ...customer,

@@ -284,6 +284,29 @@ describe('matching Stripe customers to current Discord tier roles', () => {
     }
   });
 
+  it('links a completed MEE6 checkout with its own guild and current tier, never a foreign one', async () => {
+    const { integration, configure, roster, rows, setData, checkout } = matchingFixture(2);
+    for (const sub of rows.subscriptions) sub.identity_candidates = [];
+    checkout.mockImplementation(async (id) => {
+      const index = rows.subscriptions.findIndex((s) => s.id === id);
+      return [
+        {
+          source: 'checkout_metadata',
+          field: 'user_id',
+          guild_id: index ? '543210' : guild,
+          discord_user_id: roster[index]!.id,
+        },
+      ];
+    });
+    setData(rows);
+    await configure();
+    await integration.sync();
+    expect(integration.subscriptions().map((s) => s.linked_discord_id)).toEqual([
+      roster[0]!.id,
+      null,
+    ]);
+  });
+
   it('uses an explicit price mapping before product names and never switches an approved owner on sync', async () => {
     const { integration, configure, roster, rows, setData } = matchingFixture(2);
     roster[1]!.roles = [otherPaid];

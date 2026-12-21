@@ -101,6 +101,19 @@ export class DemoBot extends BotManager {
     await this.recipientIdentity(id);
     return { content: '' };
   }
+
+  override async sendCutover(
+    owner: string,
+    guild: string,
+    _username: string,
+    _url: string,
+    guard: () => void,
+  ) {
+    if (guild !== DEMO_COMMUNITY_SETTINGS.discord_guild_id)
+      throw new BotError('Select the demo server.');
+    await this.recipientIdentity(owner);
+    guard();
+  }
 }
 
 // Model paid live-mode invoices locally. No Stripe client, key from the caller,

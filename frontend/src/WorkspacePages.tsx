@@ -12,6 +12,7 @@ import {
   type WorkspaceRoute,
 } from './routing';
 import MembershipsPage from './MembershipsPage';
+import { canManageSync, MigrationLifecycleDialog } from './MigrationLifecycleDialog';
 import { AccountMigration } from './HouseholdTimeline';
 import { PlanSummary, ProposedAccount, PlanDecision, useMigrationPlan } from './MigrationPlan';
 import { useWorkspaceDraftState } from './workspace-drafts';
@@ -25,6 +26,7 @@ import {
   type DiscordMember,
   type Job,
   type Notify,
+  type MediaUser,
   type Overview,
   type Page,
   type Recovery,
@@ -301,7 +303,15 @@ export function MigratePage({
 }) {
   const taskReadiness = useWorkflowAction(useSnapshots ? 'migrate_saved' : 'migrate');
   const rosterUnavailable = rosterError || users.errors?.emby || users.errors?.jellyfin;
-  const plan = useMigrationPlan(api, users.emby, !!rosterUnavailable, dialogOpen, queued);
+  const [syncUsers, setSyncUsers] = useState<MediaUser[]>();
+  const checked = users.emby.filter((user) => selected.has(user.Id));
+  const plan = useMigrationPlan(
+    api,
+    users.emby,
+    !!rosterUnavailable,
+    dialogOpen || !!syncUsers,
+    queued,
+  );
   const disabled = !!(busy || rosterPending || plan.changing || rosterUnavailable);
   const ready = sourceReady && taskReadiness.ready;
   const rosterLabel =
@@ -327,6 +337,17 @@ export function MigratePage({
   }, [selectedVisible, pagination.items.length]);
   return (
     <div className="page-stack">
+      {api && syncUsers && (
+        <MigrationLifecycleDialog
+          api={api}
+          users={syncUsers}
+          close={() => setSyncUsers(undefined)}
+          disabled={disabled}
+          openJob={openJob}
+          queued={queued}
+          refreshRoster={refreshRoster}
+        />
+      )}
       <Heading
         title="Migrate users"
         description="Merge played status and favorites from Emby into Jellyfin."
@@ -474,6 +495,16 @@ export function MigratePage({
                 Select this page
               </label>
               <span className="selection-info">{num(selected.size)} selected</span>
+              {api && checked.some(canManageSync) && (
+                <button
+                  type="button"
+                  className="btn btn-quiet"
+                  disabled={disabled || checked.length > 100}
+                  onClick={() => setSyncUsers(checked)}
+                >
+                  Sync &amp; cutover ({checked.length})
+                </button>
+              )}
               <button
                 id="preview-migration"
                 className={`btn ${selected.size ? 'btn-primary' : 'btn-quiet'}`}
@@ -549,6 +580,17 @@ export function MigratePage({
                         )}
                         <td data-label="Migration">
                           <AccountMigration migration={user.migration} />
+                          {api && canManageSync(user) && (
+                            <button
+                              type="button"
+                              className="text-button"
+                              disabled={disabled}
+                              aria-label={`Sync & cutover for ${user.Name}`}
+                              onClick={() => setSyncUsers([user])}
+                            >
+                              Sync &amp; cutover
+                            </button>
+                          )}
                         </td>
                         <td className="right" data-label="Emby access">
                           <span className="subtle">

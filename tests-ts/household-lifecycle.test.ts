@@ -90,6 +90,8 @@ it('keeps verified progress through later failure, report cleanup and restart, w
   expect(lifecycleRoster(store, 'replacement').size).toBe(0);
   expect(publicLifecycle(synced, 'renamed').last_synced_at).toBeNull();
   expect(publicLifecycle(synced, source.username)).toEqual({
+    revision: expect.stringMatching(/^[0-9a-f]{64}$/),
+    catch_up: false,
     state: 'migrated',
     last_synced_at: at,
     coverage: 0.75,
@@ -122,4 +124,57 @@ it('rolls back household work with an unsuccessful queue transaction', () => {
   );
   expect(() => queue('broken')).toThrow('fixture');
   expect(lifecycleRoster(store, source.server_id).size).toBe(0);
+});
+
+it.each(['canceled', 'interrupted', 'failed', 'partial', 'cancel_requested', 'error', 'snapshot'])(
+  'keeps a verified row but withdraws cutover authority after %s',
+  async (reason) => {
+    const { saveLifecycle } = await import('../server/household-lifecycle.js');
+    const job = queue('final');
+    const live = readLifecycle(store, source);
+    saveLifecycle(store, {
+      ...live,
+      target_id: destination.target_user_id,
+      target_username: destination.username,
+      target_server_id: destination.server_id,
+      scope: 'played_favorites',
+      pendingCutover: { proof: 'test', requested_at: at, job_id: job.id, use_snapshots: false },
+    });
+    if (reason !== 'snapshot') {
+      const row = store.db
+        .prepare('SELECT encrypted FROM household_migrations WHERE job_id=?')
+        .get(job.id)!;
+      const op = store.decrypt<{ use_snapshots: boolean }>(row.encrypted as Uint8Array);
+      op.use_snapshots = false;
+      store.db
+        .prepare('UPDATE household_migrations SET encrypted=? WHERE job_id=?')
+        .run(store.encrypt(op), job.id);
+    }
+    if (reason === 'cancel_requested') job.cancel_requested = true;
+    if (reason === 'error') job.error = 'stopped after verification';
+    finish(
+      job,
+      [verified],
+      ['cancel_requested', 'error', 'snapshot'].includes(reason) ? 'completed' : reason,
+    );
+    const stored = readLifecycle(store, source);
+    expect(stored.last_synced_at).toBe(at);
+    expect(stored.pendingCutover).toBeUndefined();
+    expect(stored.cutover_error).toMatch(/final live sync/);
+  },
+);
+
+it('keeps pending cutover by server and stable ID when the source name changes', async () => {
+  const { saveLifecycle, queueLifecycle } = await import('../server/household-lifecycle.js');
+  const before = {
+    ...readLifecycle(store, source),
+    pendingCutover: { proof: 'test', requested_at: at, job_id: 'old', use_snapshots: false },
+  };
+  saveLifecycle(store, before);
+  expect(() =>
+    queueLifecycle(store, { id: 'other' } as Job, [
+      { ...request, migration_source: { ...source, username: 'renamed' } },
+    ]),
+  ).toThrow(/active Emby cutover/);
+  expect(readLifecycle(store, source)).toEqual(before);
 });

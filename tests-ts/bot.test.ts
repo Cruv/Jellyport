@@ -1511,6 +1511,43 @@ describe('Private credential delivery and membership', () => {
     expect(admin.send).not.toHaveBeenCalled();
   });
 
+  it('sends a password-free cutover notice to the exact owner by private DM', async () => {
+    const { manager, recipient, guild, admin } = await fixture();
+    const current = vi.fn();
+    await manager.sendCutover('22', '123', 'Selected', 'https://public.example.test', current);
+    expect(guild.members.fetch).toHaveBeenCalledWith({ user: '22', force: true, cache: false });
+    expect(current).toHaveBeenCalledBefore(recipient.send);
+    expect(recipient.send).toHaveBeenCalledExactlyOnceWith({
+      content:
+        'Your Emby access is now off. Sign in to Jellyfin as Selected.\nhttps://public.example.test',
+      allowedMentions: { parse: [], repliedUser: false },
+      flags: MessageFlags.SuppressEmbeds,
+    });
+    expect(admin.send).not.toHaveBeenCalled();
+  });
+
+  it('withholds cutover DMs on a guild or recipient mismatch or changed approval', async () => {
+    const { manager, guild, recipient } = await fixture();
+    const send = (guard = () => {}) => manager.sendCutover('22', '123', 'Selected', '', guard);
+    await expect(manager.sendCutover('22', '456', 'Selected', '', () => {})).rejects.toThrow();
+    for (const invalid of [
+      member('33'),
+      member('22', 'bot', { bot: true }),
+      member('22', 'outsider', { guildId: '456' }),
+      { ...member(), partial: true },
+    ]) {
+      guild.members.fetch.mockResolvedValueOnce(invalid);
+      await expect(send()).rejects.toThrow();
+      expect(invalid.send).not.toHaveBeenCalled();
+    }
+    await expect(
+      send(() => {
+        throw new Error('stale');
+      }),
+    ).rejects.toThrow('stale');
+    expect(recipient.send).not.toHaveBeenCalled();
+  });
+
   it('reports a safe send error and distinguishes an offline bot before any send', async () => {
     const { manager, recipient, client } = await fixture();
     recipient.send.mockRejectedValue(new Error('private-password secret-token'));

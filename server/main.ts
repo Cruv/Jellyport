@@ -1,3 +1,5 @@
+import { registerLifecycle, reconcileLifecycle } from './lifecycle-actions.js';
+import { scheduleCatchUp } from './catch-up.js';
 import { verifyEmbyEdit } from './media-server-identity.js';
 import { migrationActions, remainingMigrationIds } from './job-outcome.js';
 import Fastify, {
@@ -2887,6 +2889,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
       publicSubscription(await service.ignoreSubscription(request.params.event_id)),
   );
   registerMigrationPlan(app, service, submissionOwner, workflowRequest);
+  registerLifecycle(app, service, workflowRequest);
   registerUserMappingRoutes(app);
   registerDiscordMemberRoutes(app);
   registerAccountRoleRoutes(app);
@@ -2982,6 +2985,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     },
     async () => {
       if (pairedForUpkeep()) await service.reconcileMemberships();
+    },
+    async () => {
+      if (pairedForUpkeep()) await reconcileLifecycle(service, pairedForUpkeep);
+    },
+    async () => {
+      if (pairedForUpkeep()) await scheduleCatchUp(service);
     },
     async () => {
       if (pairedForUpkeep()) await organization.reconcile();

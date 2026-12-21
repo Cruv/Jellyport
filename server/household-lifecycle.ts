@@ -1,3 +1,4 @@
+import { ServiceError } from './errors.js';
 import { createHash } from 'node:crypto';
 import type { Job, JobRequest, MigrationSourceBinding } from './service.js';
 import type { Store } from './store.js';
@@ -17,6 +18,13 @@ interface Operation {
   history_only: boolean;
 }
 export interface AccountLifecycle {
+  catch_up?: boolean;
+  catch_up_owner?: string;
+  verified_job_id?: string;
+  cutover_error?: string;
+  last_attempt_at?: string;
+  cutover?: import('./cutover.js').CutoverJournal;
+  pendingCutover?: { proof: string; job_id: string; requested_at: string; use_snapshots: boolean };
   source: MigrationSourceBinding;
   state: HouseholdStage;
   last_synced_at: string | null;
@@ -44,29 +52,46 @@ export const lifecycleSchema = `
     job_id TEXT NOT NULL, account TEXT NOT NULL, encrypted BLOB NOT NULL, PRIMARY KEY(job_id,account)
   );
   CREATE INDEX IF NOT EXISTS household_migrations_account ON household_migrations(account);
+  CREATE TABLE IF NOT EXISTS household_cutovers (account TEXT PRIMARY KEY, job_id TEXT UNIQUE NOT NULL);
   CREATE TABLE IF NOT EXISTS household_upgrades (name TEXT PRIMARY KEY);
 `;
 
-export function readLifecycle(store: Store, source: MigrationSourceBinding): AccountLifecycle {
+function indexedLifecycle(store: Store, source: MigrationSourceBinding) {
   const row = store.db
     .prepare('SELECT encrypted FROM household_accounts WHERE account=?')
     .get(index(source));
   if (row) {
     const record = store.decrypt<AccountLifecycle>(row.encrypted as Uint8Array);
-    if (
-      record.source.server_id === source.server_id &&
-      record.source.user_id === source.user_id &&
-      record.source.username === source.username
-    )
+    if (record.source.server_id === source.server_id && record.source.user_id === source.user_id)
       return record;
   }
+}
+export function readLifecycle(store: Store, source: MigrationSourceBinding): AccountLifecycle {
+  const record = indexedLifecycle(store, source);
+  if (record?.source.username === source.username) return record;
   return { source, state: 'discovered', last_synced_at: null, coverage: null };
 }
 
 export function saveLifecycle(store: Store, record: AccountLifecycle) {
-  store.db
-    .prepare('INSERT OR REPLACE INTO household_accounts(account,server,encrypted) VALUES(?,?,?)')
-    .run(index(record.source), key(record.source.server_id), store.encrypt(record));
+  const account = index(record.source);
+  const encrypted = store.encrypt(record);
+  store.db.exec('SAVEPOINT lifecycle_record');
+  try {
+    store.db
+      .prepare('INSERT OR REPLACE INTO household_accounts(account,server,encrypted) VALUES(?,?,?)')
+      .run(account, key(record.source.server_id), encrypted);
+    if (record.pendingCutover)
+      store.db
+        .prepare(
+          'INSERT INTO household_cutovers(account,job_id) VALUES(?,?) ON CONFLICT(account) DO UPDATE SET job_id=excluded.job_id',
+        )
+        .run(account, record.pendingCutover.job_id);
+    else store.db.prepare('DELETE FROM household_cutovers WHERE account=?').run(account);
+    store.db.exec('RELEASE lifecycle_record');
+  } catch (error) {
+    store.db.exec('ROLLBACK TO lifecycle_record; RELEASE lifecycle_record');
+    throw error;
+  }
 }
 
 export function queueLifecycle(store: Store, job: Job, requests: JobRequest[]) {
@@ -74,6 +99,15 @@ export function queueLifecycle(store: Store, job: Job, requests: JobRequest[]) {
     const source = request.migration_source;
     if (!source?.server_id || !source.user_id || source.user_id !== request.source_user_id)
       continue;
+    const prior = indexedLifecycle(store, source);
+    if (
+      (prior?.cutover && prior.cutover.phase !== 'enabled') ||
+      (prior?.pendingCutover &&
+        (prior.pendingCutover.job_id !== job.id || prior.source.username !== source.username))
+    )
+      throw new ServiceError(
+        'This account has an active Emby cutover. Review it on the migration roster.',
+      );
     begin(store, job.id, {
       source,
       destination_server_id: request.migration_destination?.server_id,
@@ -121,13 +155,32 @@ export function finishLifecycle(store: Store, job: Job) {
     // A failed retry cannot clear a previous sync. A completed row survives cancellation of siblings.
     if (verified && (!prior.last_synced_at || prior.last_synced_at <= at)) {
       next.last_synced_at = at;
+      next.verified_job_id = job.id;
       next.target_id = result.target_user_id;
       next.target_username = result.username;
       next.target_server_id = request.destination_server_id;
       next.scope = request.scope;
       next.history_only = request.history_only;
-      next.use_snapshots = request.use_snapshots;
+      next.use_snapshots = prior.pendingCutover?.use_snapshots ?? request.use_snapshots;
       next.coverage = matchingCoverage(result)?.ratio ?? null;
+    }
+    if (
+      prior.pendingCutover?.job_id === job.id &&
+      (!verified ||
+        job.status !== 'completed' ||
+        job.cancel_requested ||
+        job.error ||
+        request.use_snapshots ||
+        job.results.length !== 1 ||
+        work.length !== 1 ||
+        request.destination_id !== prior.target_id ||
+        request.destination_server_id !== prior.target_server_id ||
+        result.username !== prior.target_username ||
+        request.scope !== prior.scope)
+    ) {
+      delete next.pendingCutover;
+      next.cutover_error =
+        'The final live sync did not finish. Review the operation before cutover.';
     }
     const active = store.db
       .prepare('SELECT 1 FROM household_migrations WHERE account=? LIMIT 1')
@@ -180,9 +233,26 @@ export function lifecycleRoster(store: Store, serverId: string) {
   }
   return result;
 }
+export const lifecycleRevision = (record: AccountLifecycle) => key(JSON.stringify(record));
 export function publicLifecycle(record: AccountLifecycle | undefined, username: string) {
   if (!record || record.source.username !== username)
     return { state: 'discovered', last_synced_at: null, coverage: null };
   const { state, last_synced_at, coverage, last_outcome } = record;
-  return { state, last_synced_at, coverage, last_outcome };
+  const basic = { state, last_synced_at, coverage, last_outcome };
+  if (!record.last_synced_at || !record.target_id || !record.target_server_id || !record.scope)
+    return basic;
+  const pending = record.cutover?.phase;
+  const notification = record.cutover?.notification;
+  return {
+    ...basic,
+    revision: lifecycleRevision(record),
+    catch_up: !!record.catch_up,
+    ...(pending === 'disabling' || pending === 'enabling' ? { cutover_pending: pending } : {}),
+    ...(record.pendingCutover ? { pending_cutover_sync: true } : {}),
+    cutover_error:
+      record.cutover_error ??
+      (pending === 'disabled' && notification && notification !== 'sent'
+        ? 'Emby access is off. Send the Jellyfin sign-in address to the member.'
+        : undefined),
+  };
 }

@@ -13,6 +13,7 @@ import {
 } from './routing';
 import MembershipsPage from './MembershipsPage';
 import { AccountMigration } from './HouseholdTimeline';
+import { PlanSummary, ProposedAccount, PlanDecision, useMigrationPlan } from './MigrationPlan';
 import { useWorkspaceDraftState } from './workspace-drafts';
 import {
   activeJob,
@@ -258,6 +259,11 @@ export function OverviewPage({
   );
 }
 export function MigratePage({
+  api,
+  openJob,
+  queued,
+  sourceReady = true,
+  dialogOpen = false,
   users,
   overview,
   selected,
@@ -273,13 +279,18 @@ export function MigratePage({
   rosterPending,
   rosterError,
 }: {
+  api?: Api;
+  openJob?: (id: string) => void;
+  queued?: () => void;
+  sourceReady?: boolean;
+  dialogOpen?: boolean;
   users: Users;
   overview: Overview;
   selected: Set<string>;
   select: (value: Set<string>) => void;
   search: string;
   setSearch: (value: string) => void;
-  preview: () => void;
+  preview: (ids?: string[]) => void;
   useSnapshots: boolean;
   setUseSnapshots: (value: boolean) => void;
   busy: boolean;
@@ -290,6 +301,9 @@ export function MigratePage({
 }) {
   const taskReadiness = useWorkflowAction(useSnapshots ? 'migrate_saved' : 'migrate');
   const rosterUnavailable = rosterError || users.errors?.emby || users.errors?.jellyfin;
+  const plan = useMigrationPlan(api, users.emby, !!rosterUnavailable, dialogOpen, queued);
+  const disabled = !!(busy || rosterPending || plan.changing || rosterUnavailable);
+  const ready = sourceReady && taskReadiness.ready;
   const rosterLabel =
     rosterError || (users.errors?.emby && users.errors?.jellyfin)
       ? 'user rosters'
@@ -299,10 +313,11 @@ export function MigratePage({
   async function retryRoster() {
     if ((await refreshRoster?.()) && !taskReadiness.ready) await taskReadiness.refresh();
   }
-  const filtered = users.emby.filter((user) =>
-    user.Name.toLowerCase().includes(search.trim().toLowerCase()),
+  const query = search.trim().toLowerCase();
+  const filtered = users.emby.filter(
+    (user) => plan.matches(user.Id) && user.Name.toLowerCase().includes(query),
   );
-  const pagination = usePagination(filtered, 25, search.trim().toLowerCase());
+  const pagination = usePagination(filtered, 25, plan.active + ':' + query);
   const targets = new Set(users.jellyfin.map((user) => user.Name.toLowerCase()));
   const all = useRef<HTMLInputElement>(null);
   const selectedVisible = pagination.items.filter((user) => selected.has(user.Id)).length;
@@ -314,26 +329,23 @@ export function MigratePage({
     <div className="page-stack">
       <Heading
         title="Migrate users"
-        description="Select Emby accounts, review the migration, and add their played status and favorites to Jellyfin."
+        description="Merge played status and favorites from Emby into Jellyfin."
         actions={
-          <button
-            id="preview-migration"
-            className="btn btn-primary"
-            onClick={preview}
-            disabled={
-              !taskReadiness.ready ||
-              !!rosterUnavailable ||
-              rosterPending ||
-              !selected.size ||
-              selected.size > 100 ||
-              busy
-            }
-          >
-            {busy ? <span className="spinner" /> : <Icon name="migrate" />}
-            {busy
-              ? 'Preparing review…'
-              : `Preview migration${selected.size ? ` (${selected.size})` : ''}`}
-          </button>
+          plan.rows &&
+          plan.counts.ready > 0 &&
+          !selected.size &&
+          !query &&
+          ['all', 'ready'].includes(plan.active) ? (
+            <button
+              className="btn btn-primary"
+              disabled={disabled || !ready}
+              onClick={() => void plan.change({ action: 'bulk' }, useSnapshots)}
+            >
+              <Icon name="migrate" />
+              Approve &amp; migrate {num(plan.counts.ready)}{' '}
+              {plan.counts.ready === 1 ? 'match' : 'matches'}
+            </button>
+          ) : undefined
         }
       />
       <WorkflowRequirements
@@ -342,19 +354,6 @@ export function MigratePage({
           await refreshRoster?.();
         }}
       />
-      <div className="steps" aria-label="Migration steps">
-        <span className="step active" aria-current="step">
-          <span className="step-number">1</span>Select users
-        </span>
-        <span className="step-separator" />
-        <span className="step">
-          <span className="step-number">2</span>Review accounts
-        </span>
-        <span className="step-separator" />
-        <span className="step">
-          <span className="step-number">3</span>Migrate &amp; deliver
-        </span>
-      </div>
       <UserWarnings users={users} />
       {rosterError && (
         <Callout icon="warning" warning title="User rosters could not be loaded.">
@@ -419,13 +418,27 @@ export function MigratePage({
             <div>
               <h2>Emby users</h2>
               <p>
-                Select up to 100 users. Preview resolves saved mappings and checks account access.
+                {plan.rows
+                  ? 'Ready accounts have confirmed links, exact usernames or entitled household slots. Approval starts migration. '
+                  : 'Preview resolves saved mappings and checks account access. '}
+                For custom changes, select up to 100 users and preview.
                 {!taskReadiness.ready &&
                   ' You can select accounts while the migration requirements are resolved.'}
               </p>
             </div>
             <span className="status">{num(users.emby.length)} users</span>
           </div>
+          {api && !rosterUnavailable && (
+            <PlanSummary
+              plan={plan}
+              openJob={openJob}
+              disabled={disabled}
+              refresh={() => {
+                void refreshRoster?.();
+                plan.reload();
+              }}
+            />
+          )}
           <div className="toolbar">
             <div className="search-wrap">
               <Icon name="search" />
@@ -461,6 +474,17 @@ export function MigratePage({
                 Select this page
               </label>
               <span className="selection-info">{num(selected.size)} selected</span>
+              <button
+                id="preview-migration"
+                className={`btn ${selected.size ? 'btn-primary' : 'btn-quiet'}`}
+                onClick={() => preview()}
+                disabled={!taskReadiness.ready || disabled || !selected.size || selected.size > 100}
+              >
+                {busy ? <span className="spinner" /> : <Icon name="migrate" />}
+                {busy
+                  ? 'Preparing review…'
+                  : `Preview migration${selected.size ? ` (${selected.size})` : ''}`}
+              </button>
             </div>
           </div>
           {filtered.length ? (
@@ -471,54 +495,88 @@ export function MigratePage({
                     <th className="check-col" aria-label="Selection" />
                     <th>Username</th>
                     <th>Jellyfin account</th>
+                    {plan.rows && <th>Decision</th>}
                     <th>Migration</th>
                     <th className="right">Emby access</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {pagination.items.map((user) => (
-                    <tr key={user.Id}>
-                      <td className="check-col">
-                        <input
-                          className="checkbox"
-                          type="checkbox"
-                          aria-label={`Select ${user.Name}`}
-                          checked={selected.has(user.Id)}
-                          disabled={busy || (!selected.has(user.Id) && selected.size >= 100)}
-                          onChange={(event) => {
-                            const next = new Set(selected);
-                            if (event.target.checked) next.add(user.Id);
-                            else next.delete(user.Id);
-                            select(next);
-                          }}
-                        />
-                      </td>
-                      <td data-label="Username">
-                        <UserCell name={user.Name} />
-                      </td>
-                      <td data-label="Jellyfin">
-                        <span className="status">
-                          {targets.has(user.Name.toLowerCase())
-                            ? 'Username match'
-                            : 'Destination checked in review'}
-                        </span>
-                      </td>
-                      <td data-label="Migration">
-                        <AccountMigration migration={user.migration} />
-                      </td>
-                      <td className="right" data-label="Emby access">
-                        <span className="subtle">
-                          {user.Policy?.IsDisabled
-                            ? 'Disabled'
-                            : user.Policy?.IsAdministrator
-                              ? 'Administrator'
-                              : 'User'}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
+                  {pagination.items.map((user) => {
+                    const proposal = plan.rows?.get(user.Id);
+                    return (
+                      <tr key={user.Id}>
+                        <td className="check-col">
+                          <input
+                            className="checkbox"
+                            type="checkbox"
+                            aria-label={`Select ${user.Name}`}
+                            checked={selected.has(user.Id)}
+                            disabled={busy || (!selected.has(user.Id) && selected.size >= 100)}
+                            onChange={(event) => {
+                              const next = new Set(selected);
+                              if (event.target.checked) next.add(user.Id);
+                              else next.delete(user.Id);
+                              select(next);
+                            }}
+                          />
+                        </td>
+                        <td data-label="Username">
+                          <UserCell name={user.Name} />
+                        </td>
+                        <td data-label="Jellyfin">
+                          {proposal ? (
+                            <ProposedAccount row={proposal} />
+                          ) : (
+                            <span className="status">
+                              {targets.has(user.Name.toLowerCase())
+                                ? 'Username match'
+                                : 'Destination checked in review'}
+                            </span>
+                          )}
+                        </td>
+                        {proposal && (
+                          <td data-label="Decision">
+                            <PlanDecision
+                              row={proposal}
+                              plan={plan}
+                              disabled={disabled}
+                              ready={ready}
+                              useSnapshots={useSnapshots}
+                              previewOne={selected.size ? undefined : () => preview([user.Id])}
+                              openJob={openJob}
+                            />
+                          </td>
+                        )}
+                        <td data-label="Migration">
+                          <AccountMigration migration={user.migration} />
+                        </td>
+                        <td className="right" data-label="Emby access">
+                          <span className="subtle">
+                            {user.Policy?.IsDisabled
+                              ? 'Disabled'
+                              : user.Policy?.IsAdministrator
+                                ? 'Administrator'
+                                : 'User'}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
+            </div>
+          ) : plan.active !== 'all' ? (
+            <div className="panel-body">
+              <p>No users in this group match the current search.</p>
+              <button
+                className="text-button"
+                onClick={() => {
+                  plan.setFilter('all');
+                  setSearch('');
+                }}
+              >
+                Show all users
+              </button>
             </div>
           ) : (
             <Empty

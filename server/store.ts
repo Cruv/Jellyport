@@ -117,6 +117,7 @@ export interface JobSummaryQuery {
   oldestFirst?: boolean;
 }
 export interface MigrationSubmission {
+  onQueue?: (jobId: string) => void;
   key: string;
   owner: string;
   requestHash: string;
@@ -251,6 +252,7 @@ export class Store {
         job_id TEXT PRIMARY KEY, encrypted BLOB NOT NULL
       );
       CREATE INDEX IF NOT EXISTS migration_submissions_owner ON migration_submissions(owner_scope);
+      CREATE INDEX IF NOT EXISTS migration_submissions_request ON migration_submissions(request_hash, owner_scope);
       CREATE TRIGGER IF NOT EXISTS migration_submissions_delete AFTER DELETE ON jobs
         BEGIN DELETE FROM migration_submissions WHERE job_id=OLD.id; END;
       CREATE TABLE IF NOT EXISTS account_job_submissions (
@@ -1146,6 +1148,7 @@ export class Store {
   ): void {
     this.transaction(() => {
       beforePersist?.();
+      if (job.kind === 'migrate') submission?.onQueue?.(job.id);
       queueLifecycle(this, job, requests);
       this.saveJob(job);
       this.db

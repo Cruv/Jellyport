@@ -39,6 +39,7 @@ import {
 import { WorkflowReadiness } from './workflow-readiness.js';
 import { WorkflowReviews } from './workflow-reviews.js';
 import { lifecycleRoster, publicLifecycle } from './household-lifecycle.js';
+import { registerMigrationPlan } from './migration-plan-routes.js';
 import { registerMigrationDrafts } from './migration-drafts.js';
 import { PreviewTasks } from './preview-tasks.js';
 import { CloneReviews, type CloneAccountsInput } from './account-cloning.js';
@@ -2483,7 +2484,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
         throw new ServiceError('Configuration changed. Check this account workflow again.');
     };
   };
-  function workflowRequest(request: FastifyRequest, reply: FastifyReply) {
+  function workflowRequest(request: FastifyRequest, reply: FastifyReply, timeout = 20_000) {
     const context = previewContext();
     const authorize = workflowGuard(request, context);
     const controller = new AbortController();
@@ -2493,7 +2494,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     };
     request.raw.once('aborted', abort);
     reply.raw.once('close', close);
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeout)]);
     return {
       context,
       signal,
@@ -2821,6 +2822,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     async (request) =>
       publicSubscription(await service.ignoreSubscription(request.params.event_id)),
   );
+  registerMigrationPlan(app, service, submissionOwner, workflowRequest);
   registerUserMappingRoutes(app);
   registerDiscordMemberRoutes(app);
   registerAccountRoleRoutes(app);

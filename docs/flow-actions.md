@@ -41,3 +41,17 @@ The original baseline included two actions to identify and confirm an unlinked S
 The seven desktop actions open Migrate, select two accounts, open the preview, fill the owner search, choose the member and start. The browser verifies the two exact links, delivery records and independent history results. The subscriber flow is unchanged. Mobile includes the navigation drawer.
 
 Run the current spec with the commands above. To reproduce the prelinked baseline on Node 24.22.3, take the v0.34.0 action spec in the isolated baseline checkout and add the current `stripe.linkCustomer` call at the end of `prepare`. Remove only the two customer checkboxes from the original `migrate` gestures. Run the baseline command above. All four profiles were measured on December 20, 2026. This comparison excludes establishing a billing link. A new unverified subscription cannot authorize an additional account.
+
+## Bulk plan
+
+The same 102-person fixture has 100 exact Jellyfin matches and two unmatched users. The administrator starts on the signed-in Overview. The one-person comparisons start on Migrate with the account in view. The original wizard did not save skips.
+
+| Task | bdc7d6b desktop | bdc7d6b mobile | Phase 3 desktop | Phase 3 mobile |
+| --- | ---: | ---: | ---: | ---: |
+| Migrate 100 exact matches | 10 | 11 | 2 | 3 |
+| Approve one unmatched person | 5 | 5 | 1 | 1 |
+| Skip one unmatched person | unavailable | unavailable | 1 | 1 |
+
+Previously an administrator searched, set the page size to 50, selected both pages separately, opened the preview, advanced twice, and started the migration. Now the administrator opens Migrate and approves all ready accounts. The mobile navigation drawer adds one action. Each browser run verifies the exact submitted IDs, destination played flags and the untouched skipped account.
+
+Run `npm run build` and `npm run test:e2e -- e2e/media-admin-plan.spec.ts` on Node 24. For the baseline, build a clean `git archive bdc7d6b` checkout with `npm ci` and `npm run build`. Copy [the baseline scenario](../scripts/baseline-bdc7d6b/media-admin-plan-baseline.spec.ts) and [its configuration](../scripts/baseline-bdc7d6b/playwright.config.ts) into a directory named `measurement` at that checkout's root. Run `npx playwright test --config measurement/playwright.config.ts` there. The baseline scripts use that revision's wizard and synthetic loopback fixtures. All four profiles were measured on December 20, 2026 with Node 24.22.3.

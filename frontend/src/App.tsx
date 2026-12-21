@@ -1634,13 +1634,18 @@ export default function App() {
           </div>
         )}
         <MigratePage
+          api={api}
+          openJob={openJob}
+          dialogOpen={!!dialog}
+          sourceReady={sourceDefaults === 'ready' || sourceChosen.current}
+          queued={() => wakeOperations.current()}
           users={users}
           overview={overview}
           selected={selected}
           select={setSelected}
           search={search}
           setSearch={setSearch}
-          preview={() => preview()}
+          preview={(ids) => preview(ids)}
           useSnapshots={useSnapshots}
           setUseSnapshots={chooseHistorySource}
           busy={busy.has('preview')}

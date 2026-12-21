@@ -684,18 +684,32 @@ describe('user directory and informational Discord organization', () => {
     },
   );
 
-  it('expires reviews after five minutes, consumes used reviews and rejects unknown tokens', async () => {
+  it('retains the paused review for its exact session and rejects consumed and unknown tokens', async () => {
     linked();
     vi.useFakeTimers();
-    const expired = await organization.preview();
-    vi.advanceTimersByTime(300_000);
-    await expect(organization.apply(expired.token)).rejects.toThrow('expired');
+    const review = await organization.preview('first');
+    vi.advanceTimersByTime(12 * 60 * 60_000);
+    await expect(organization.apply(review.token, 'second')).rejects.toThrow('unavailable');
     expect(bot.updateTagRoles).not.toHaveBeenCalled();
-    const usable = await organization.preview();
-    await organization.apply(usable.token);
-    await expect(organization.apply(usable.token)).rejects.toThrow('expired');
-    await expect(organization.apply('unknown-token')).rejects.toThrow('expired');
+    await organization.apply(review.token, 'first');
+    await expect(organization.apply(review.token, 'first')).rejects.toThrow('unavailable');
+    await expect(organization.apply('unknown-token', 'first')).rejects.toThrow('unavailable');
     expect(bot.updateTagRoles).toHaveBeenCalledOnce();
+  });
+  it('discards a superseded or signed-out session review and rechecks authorization before role writes', async () => {
+    linked();
+    const replaced = await organization.preview('first');
+    const current = await organization.preview('first');
+    const another = await organization.preview('second');
+    organization.cancelOwner('second');
+    await expect(organization.apply(replaced.token, 'first')).rejects.toThrow('unavailable');
+    await expect(organization.apply(another.token, 'second')).rejects.toThrow('unavailable');
+    await expect(
+      organization.apply(current.token, 'first', () => {
+        throw new Error('Signed out');
+      }),
+    ).rejects.toThrow('Signed out');
+    expect(bot.updateTagRoles).not.toHaveBeenCalled();
   });
 
   it.each(['settings', 'mapping', 'account', 'role'])(

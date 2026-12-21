@@ -71,7 +71,7 @@ describe('unified membership workspace', () => {
     expect(window.location.hash).toBe('#/memberships/accounts/list');
     fireEvent.click(screen.getByRole('tab', { name: 'Add member' }));
     expect(window.location.hash).toBe('#/memberships/accounts/editor');
-    expect(screen.getByLabelText('Enable Jellyfin account provisioning')).toHaveProperty(
+    expect(screen.getByLabelText('Create missing Jellyfin accounts')).toHaveProperty(
       'checked',
       false,
     );
@@ -107,7 +107,8 @@ describe('unified membership workspace', () => {
     expect(
       screen.getByRole('tab', { name: 'Accounts & access' }).getAttribute('aria-selected'),
     ).toBe('true');
-    expect(screen.getByRole('heading', { name: '@Synthetic owner' })).toBeTruthy();
+    expect(screen.getByText('@Synthetic owner')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('123456789012345678');
     expect(window.location.hash).toBe('#/memberships/accounts/editor');
     expect(window.location.hash).not.toContain('123456789012345678');
     expect(onFocusConsumed).toHaveBeenCalledExactlyOnceWith(1);

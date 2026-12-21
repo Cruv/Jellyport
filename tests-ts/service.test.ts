@@ -1003,6 +1003,7 @@ describe('account migration and subscription safety', () => {
       ...store.settings(),
       password_length: 16,
       credential_message_template: template,
+      jellyfin_public_url: 'https://watch.example.test',
     });
     service.clientFactory = (...args) => {
       const client = servers.factory(...args);
@@ -1027,7 +1028,7 @@ describe('account migration and subscription safety', () => {
     const credential = credentials[0]!;
     expect(credential.password).toHaveLength(16);
     expect(credential.message).toBe(
-      `Welcome casey!\nSign in at http://jellyfin\nPassword: ${credential.password}`,
+      `Welcome casey!\nSign in at https://watch.example.test\nPassword: ${credential.password}`,
     );
     expect(JSON.stringify(job)).not.toContain(credential.password);
     expect(JSON.stringify(job)).not.toContain(credential.message);
@@ -1392,7 +1393,8 @@ describe('account migration and subscription safety', () => {
       boolean,
       string,
     ];
-    expect(args[5]).toBe(`Ahoy alex!\nhttp://jellyfin\nYour password: ${args[2]}`);
+    expect(args[3]).toBe('');
+    expect(args[5]).toBe(`Ahoy alex!\nyour Jellyfin sign-in address\nYour password: ${args[2]}`);
     expect(store.takeCredentials(job.id)).toEqual([]);
     expect(JSON.stringify(job)).not.toContain(args[2]);
   });

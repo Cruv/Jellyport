@@ -106,7 +106,7 @@ test('family clones copy played flags and settings into independent accounts bef
   await page.screenshot({ path: info.outputPath('clone-family-form.png'), fullPage: true });
   await dialog.getByRole('button', { name: 'Review clone', exact: true }).click();
   dialog = page.getByRole('dialog', { name: 'Review account clones', exact: true });
-  await expect(dialog).toContainText(sourceId);
+  await expect(dialog).not.toContainText(sourceId);
   await expect(dialog.getByText('river', { exact: true })).toBeInViewport({ ratio: 1 });
   await expect(dialog).toContainText('family_child_two · Family, family_child_three · Family');
   await expect(dialog).toContainText(
@@ -343,7 +343,7 @@ test('a rename with uncertain readback can be confirmed after reload without rep
   await expect(
     dialog.getByRole('textbox', { name: 'New sign-in username', exact: true }),
   ).toHaveCount(0);
-  await expect(dialog).toContainText(sourceId);
+  await expect(dialog).not.toContainText(sourceId);
   await expect(dialog).toContainText('river');
   await expect(dialog).toContainText('renamed_family');
   await expectContainedLayout(page);

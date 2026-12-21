@@ -1,4 +1,20 @@
+import type { Page } from '@playwright/test';
 import { test, expect, expectContainedLayout, navigate } from './media-admin-fixtures';
+
+async function openExactReport(page: Page, username: string, id: string) {
+  const opened = page.waitForResponse(
+    (response) =>
+      response.request().method() === 'GET' &&
+      new URL(response.url()).pathname === '/api/jobs/' + id,
+  );
+  await page.getByRole('button', { name: 'Open operation for ' + username, exact: true }).click();
+  const response = await opened;
+  expect(response.ok()).toBe(true);
+  expect((await response.json()).id).toBe(id);
+  const report = page.getByRole('dialog', { name: 'Migration details' });
+  await expect(report.getByRole('heading', { name: username, exact: true })).toBeVisible();
+  await expect(report).not.toContainText(id);
+}
 
 test('administrator actions · 100 exact accounts and two independent exceptions', async ({
   page,
@@ -88,12 +104,11 @@ test('administrator actions · 100 exact accounts and two independent exceptions
   await expect(bulk).toHaveCount(0);
   await expectContainedLayout(page);
   await page.screenshot({ path: info.outputPath('plan-resumed.png'), fullPage: true });
-  await page.getByRole('button', { name: 'Open operation for guestapprove', exact: true }).click();
   const single = store
     .jobs()
     .find((job) => store.migrationSources(job.id)?.ids.includes('e-approve'));
   expect(single).toBeDefined();
-  await expect(page.getByRole('dialog')).toContainText(single!.id);
+  await openExactReport(page, 'guestapprove', single!.id);
   expect(submitted).toEqual(['bulk', 'skip', 'accept']);
   expect(
     store
@@ -126,8 +141,46 @@ test('a lost acceptance reopens its exact operation after reload without startin
     page.getByRole('button', { name: 'Approve and migrate alex', exact: true }),
   ).toHaveCount(0);
   await page.reload();
-  await page.getByRole('button', { name: 'Open operation for alex', exact: true }).click();
-  await expect(page.getByRole('dialog')).toContainText(accepted!);
+  await openExactReport(page, 'alex', accepted!);
   expect(store.jobCount()).toBe(1);
   expect(posts).toBe(1);
+});
+
+test('exceptions stay readable on phones with ten compact accounts on the first page', async ({
+  page,
+  admin,
+}, info) => {
+  const errors: string[] = [];
+  page.on('console', (entry) => {
+    if (
+      entry.type() === 'error' &&
+      /style-src|refused to apply.*style|unsafe-inline/i.test(entry.text())
+    )
+      errors.push('Blocked style');
+  });
+  admin.servers.users.emby = Array.from({ length: 14 }, (_, index) => ({
+    Id: 'exception-' + index,
+    Name: 'guest' + String(index).padStart(2, '0'),
+    Policy: { IsDisabled: false, IsAdministrator: false },
+  }));
+  await page.goto('/#/migrate');
+  await page.getByRole('button', { name: 'Exceptions 14', exact: true }).click();
+  const rows = page.locator('.migration-table tbody tr');
+  const compact = info.project.name !== 'desktop';
+  await expect(rows).toHaveCount(compact ? 10 : 14);
+  if (compact) {
+    const heights = await rows.evaluateAll((nodes) =>
+      nodes.map((node) => node.getBoundingClientRect().height),
+    );
+    expect(Math.max(...heights)).toBeLessThan(295);
+    await page
+      .getByRole('navigation', { name: 'Emby users' })
+      .getByRole('button', { name: 'Next page' })
+      .click();
+    await expect(rows).toHaveCount(4);
+    await expect(rows.last()).toContainText('guest13');
+  }
+  await expectContainedLayout(page);
+  expect(errors).toEqual([]);
+  expect(admin.writes).toEqual([]);
 });

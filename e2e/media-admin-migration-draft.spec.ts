@@ -3,7 +3,6 @@ import { test, expect, expectContainedLayout } from './media-admin-fixtures';
 
 async function chooseDestination(page: Page) {
   await page.goto('/#/migrate');
-  await page.getByRole('checkbox', { name: 'Use saved Emby snapshot' }).uncheck();
   await page.getByRole('checkbox', { name: 'Select sam', exact: true }).check();
   await page.getByRole('button', { name: 'Preview migration (1)' }).click();
   const review = page.getByRole('dialog', { name: 'Review your migration' });

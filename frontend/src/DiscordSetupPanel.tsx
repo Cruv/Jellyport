@@ -1,6 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
-import type { Api, Settings } from './types';
-import { AuthorityCutoverDialog, type AuthorityCutover } from './DiscordAuthorityPanel';
+import {
+  defaultMembershipTiers,
+  type Api,
+  type Settings,
+  type OnboardingRoles,
+  type MembershipTier,
+} from './types';
+import OnboardingRolesPanel from './OnboardingRolesPanel';
+import {
+  AuthorityCutoverDialog,
+  cutoverFields,
+  type AuthorityCutover,
+} from './DiscordAuthorityPanel';
 import { useWorkspaceDraftState } from './workspace-drafts';
 
 type Choice = { id: string; name: string };
@@ -58,7 +69,7 @@ function Picker({
       >
         <option value="">{required ? 'Choose a server' : 'None'}</option>
         {value && !choices.some((c) => c.id === value) && (
-          <option value={value}>Saved selection · {value}</option>
+          <option value={value}>Saved selection</option>
         )}
         {choices.map((c) => (
           <option key={c.id} value={c.id}>
@@ -71,16 +82,41 @@ function Picker({
   );
 }
 
+function suggestedRoles(choices: Options, tiers: MembershipTier[]): OnboardingRoles | undefined {
+  if (!choices.guild_id) return;
+  const unique = (name: string) => {
+    const found = choices.roles.filter(
+      (r) => r.name.trim().toLowerCase() === name.trim().toLowerCase(),
+    );
+    return found.length === 1 ? found[0]!.id : '';
+  };
+  const verified_role_id = unique('Verified Crewmember');
+  const tos_role_id = unique('Blackbeard ToS');
+  const paid = tiers
+    .map((t) => ({ tier_id: t.id, role_id: unique(t.name) }))
+    .filter((t) => t.role_id);
+  if (!verified_role_id && !tos_role_id && !paid.length) return;
+  return { guild_id: choices.guild_id, verified_role_id, tos_role_id, tiers: paid };
+}
 export function DiscordConnectionFields({
   api,
   settings,
   dirty,
   first = false,
+  setup,
 }: {
   api: Api;
   settings: Settings;
   dirty: boolean;
   first?: boolean;
+  setup?: {
+    active: boolean;
+    mee6: boolean;
+    tiers: MembershipTier[];
+    roles?: OnboardingRoles;
+    change: (roles?: OnboardingRoles) => void;
+    suggest: (roles: OnboardingRoles) => void;
+  };
 }) {
   const [draft, setDraft] = useWorkspaceDraftState(
     first ? 'setup.discord' : 'settings.discord.connection',
@@ -140,6 +176,10 @@ export function DiscordConnectionFields({
       }
       if (controller.signal.aborted) return;
       setOptions(result);
+      if (setup && result.guild_id && (setup.roles?.guild_id !== result.guild_id || !setup.roles)) {
+        const choices = suggestedRoles(result, setup.tiers);
+        if (choices) setup.suggest(choices);
+      }
       setDraft((previous) => ({ ...previous, discord_application_id: result.application_id }));
     } catch {
       if (!controller.signal.aborted) {
@@ -248,15 +288,59 @@ export function DiscordConnectionFields({
       />
       <div className="field-row">
         {field('discord_admin_role_id', 'Authorized admin role', selected?.roles)}
-        {field('discord_member_role_id', 'Active membership role', selected?.roles)}
+        {(!setup?.mee6 || draft.discord_member_role_id) &&
+          field('discord_member_role_id', 'Active membership role', selected?.roles)}
       </div>
-      <details className="help-disclosure">
+      {setup?.active && (setup.mee6 || (first && selected)) && (
+        <OnboardingRolesPanel
+          api={api}
+          settings={{
+            ...settings,
+            discord_enabled: !!selected || settings.discord_enabled,
+            discord_admin_role_id: draft.discord_admin_role_id,
+            discord_guild_id: guild,
+          }}
+          choices={selected?.roles}
+          tiers={setup.tiers}
+          value={setup.roles}
+          onChange={setup.change}
+        />
+      )}
+      <details className="help-disclosure" hidden={setup?.mee6}>
         <summary>Trusted subscription announcements · optional</summary>
         <div className="field-row">
           {field('discord_subscription_channel_id', 'Subscription channel', selected?.channels)}
           {field('discord_subscription_bot_id', 'Subscription bot', selected?.bots)}
         </div>
       </details>
+      {first && selected && (
+        <>
+          <label className="check-label">
+            <input className="checkbox" type="checkbox" name="mee6_delivery" /> Create Jellyfin
+            accounts and DM login details
+          </label>
+          <label className="check-label">
+            <input
+              className="checkbox"
+              type="checkbox"
+              name="auto_disable"
+              defaultChecked={settings.auto_disable}
+            />{' '}
+            Automatically disable expired memberships
+          </label>
+          {!settings.jellyfin_public_url && (
+            <div className="field">
+              <label htmlFor="first-join-url">Member sign-in URL</label>
+              <input
+                name="jellyfin_public_url"
+                id="first-join-url"
+                type="url"
+                placeholder="https://jellyfin.example.com"
+              />
+            </div>
+          )}
+        </>
+      )}
       {first && (
         <button
           type="submit"
@@ -280,6 +364,8 @@ export function DiscordSetupPanel({
   onSaved: () => Promise<void>;
 }) {
   const [dirty, setDirty] = useState(false);
+  const [roles, setRoles] = useState<OnboardingRoles | undefined>(settings.onboarding_roles);
+  const [paid, setPaid] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [review, setReview] = useState<AuthorityCutover>();
@@ -300,7 +386,33 @@ export function DiscordSetupPanel({
     const data = new FormData(event.currentTarget);
     const previous = base.current;
     const original = initial(previous);
-    const changes: Record<string, string | boolean> = { discord_enabled: true };
+    const changes: Record<string, unknown> = { discord_enabled: true };
+    if (data.has('mee6_delivery') || data.has('auto_disable')) {
+      const address =
+        previous.jellyfin_public_url || String(data.get('jellyfin_public_url') ?? '').trim();
+      if (!address) {
+        setError('Enter the Jellyfin sign-in address members use.');
+        return;
+      }
+      if (
+        !roles?.verified_role_id ||
+        !roles.tos_role_id ||
+        !roles.tiers.length ||
+        roles.guild_id !== data.get('discord_guild_id')
+      ) {
+        setError('Select the two required roles and a paid tier.');
+        return;
+      }
+      const enabled = data.has('mee6_delivery');
+      Object.assign(changes, {
+        onboarding_roles: roles,
+        new_subscriber_source: 'mee6_roles',
+        auto_provision: enabled,
+        auto_create_new_subscribers: enabled,
+        auto_disable: data.has('auto_disable'),
+      });
+      if (!previous.jellyfin_public_url) changes.jellyfin_public_url = address;
+    }
     for (const field of Object.keys(original) as (keyof Draft)[]) {
       const value = String(data.get(field) ?? '').trim();
       if (value !== original[field]) changes[field] = value;
@@ -312,9 +424,7 @@ export function DiscordSetupPanel({
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
     try {
       const authority = Object.fromEntries(
-        Object.entries(changes).filter(([key]) =>
-          ['discord_guild_id', 'discord_member_role_id'].includes(key),
-        ),
+        Object.entries(changes).filter(([key]) => cutoverFields.some((field) => field === key)),
       );
       let token: string | undefined;
       if (Object.keys(authority).length) {
@@ -361,7 +471,25 @@ export function DiscordSetupPanel({
     <>
       <form onSubmit={connect} onChange={() => setDirty(true)} aria-label="Connect Discord">
         <fieldset disabled={busy} className="settings-fields form-stack">
-          <DiscordConnectionFields first settings={settings} api={api} dirty={dirty} />
+          <DiscordConnectionFields
+            first
+            settings={settings}
+            api={api}
+            dirty={dirty}
+            setup={{
+              active: true,
+              mee6: paid,
+              tiers: settings.membership_tiers ?? defaultMembershipTiers,
+              roles,
+              change: setRoles,
+              suggest: (r) => {
+                if (!settings.discord_bot_token_set && !settings.discord_enabled) {
+                  setPaid(true);
+                  setRoles(r);
+                }
+              },
+            }}
+          />
           {error && <p role="alert">{error}</p>}
         </fieldset>
       </form>

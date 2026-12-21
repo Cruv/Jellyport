@@ -56,7 +56,6 @@ test('reviewed migration adds unwatched and series favorites while preserving a 
 
   async function migrate() {
     await page.goto('/#/migrate');
-    await page.getByRole('checkbox', { name: 'Use saved Emby snapshot', exact: true }).uncheck();
     await page.getByRole('checkbox', { name: 'Select river', exact: true }).check();
     await page.getByRole('button', { name: 'Preview migration (1)', exact: true }).click();
     const review = page.getByRole('dialog', { name: 'Review your migration', exact: true });

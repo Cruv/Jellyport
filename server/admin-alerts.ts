@@ -226,7 +226,7 @@ export class AdminAlerts {
           value.user_id,
           renderConfiguredBotMessage('admin_digest', settings.bot_message_templates, {
             summary: summary(sources),
-            server_url: settings.jellyfin_public_url || settings.jellyfin_url,
+            server_url: settings.jellyfin_public_url,
           }),
           stillCurrent,
         );

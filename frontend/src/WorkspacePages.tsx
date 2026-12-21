@@ -35,6 +35,8 @@ import {
   type Page,
   type Recovery,
   type Settings,
+  subscriptionSource,
+  roleReviewAction,
   type SubscriptionEvent,
   type Users,
 } from './types';
@@ -297,6 +299,7 @@ export function MigratePage({
   onJellyfinConsumed,
   openJob,
   queued,
+  hasSnapshots = true,
   sourceReady = true,
   dialogOpen = false,
   users,
@@ -319,6 +322,7 @@ export function MigratePage({
   onJellyfinConsumed?: () => void;
   openJob?: (id: string) => void;
   queued?: () => void;
+  hasSnapshots?: boolean;
   sourceReady?: boolean;
   dialogOpen?: boolean;
   users: Users;
@@ -350,7 +354,7 @@ export function MigratePage({
     void refreshRoster?.();
     plan.reload();
   }
-  const [syncUsers, setSyncUsers] = useState<{users:MediaUser[];bulk:boolean}>();
+  const [syncUsers, setSyncUsers] = useState<{ users: MediaUser[]; bulk: boolean }>();
   const checked = users.emby.filter((user) => selected.has(user.Id));
   const plan = useMigrationPlan(
     api,
@@ -374,7 +378,7 @@ export function MigratePage({
   const filtered = users.emby.filter(
     (user) => plan.matches(user.Id) && user.Name.toLowerCase().includes(query),
   );
-  const pagination = usePagination(filtered, 25, plan.active + ':' + query);
+  const pagination = usePagination(filtered, 25, plan.active + ':' + query, 10);
   const targets = new Set(users.jellyfin.map((user) => user.Name.toLowerCase()));
   const all = useRef<HTMLInputElement>(null);
   const selectedVisible = pagination.items.filter((user) => selected.has(user.Id)).length;
@@ -399,7 +403,7 @@ export function MigratePage({
           api={api}
           users={syncUsers.users}
           currentUsers={users.emby}
-          applied={syncUsers.bulk?()=>select(new Set()):undefined}
+          applied={syncUsers.bulk ? () => select(new Set()) : undefined}
           close={() => setSyncUsers(undefined)}
           disabled={disabled}
           openJob={openJob}
@@ -491,32 +495,34 @@ export function MigratePage({
                 before starting a migration.
               </Callout>
             )}
-          <div className="migration-options">
-            <label className="check-label">
-              <input
-                type="checkbox"
-                className="checkbox"
-                checked={useSnapshots}
-                onChange={(event) => setUseSnapshots(event.target.checked)}
-                disabled={busy}
-                aria-describedby="migration-snapshot-help"
-              />
-              Use saved Emby snapshot
-            </label>
-            <span id="migration-snapshot-help" className="section-note">
-              Saved history must be current and cover every selected user. Missing data stops the
-              preview.{' '}
-              <button
-                type="button"
-                className="text-button"
-                onClick={() =>
-                  navigateWorkspace({ page: 'settings', tab: 'history', subtab: 'emby' })
-                }
-              >
-                Manage saved history
-              </button>
-            </span>
-          </div>
+          {hasSnapshots && (
+            <div className="migration-options">
+              <label className="check-label">
+                <input
+                  type="checkbox"
+                  className="checkbox"
+                  checked={useSnapshots}
+                  onChange={(event) => setUseSnapshots(event.target.checked)}
+                  disabled={busy}
+                  aria-describedby="migration-snapshot-help"
+                />
+                Use saved Emby snapshot
+              </label>
+              <span id="migration-snapshot-help" className="section-note">
+                Saved history must be current and cover every selected user. Missing data stops the
+                preview.{' '}
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() =>
+                    navigateWorkspace({ page: 'settings', tab: 'history', subtab: 'emby' })
+                  }
+                >
+                  Manage saved history
+                </button>
+              </span>
+            </div>
+          )}
           <div className="page-stack">
             <section className="panel">
               <div className="panel-header">
@@ -586,7 +592,7 @@ export function MigratePage({
                       type="button"
                       className="btn btn-quiet"
                       disabled={disabled || checked.length > 100}
-                      onClick={() => setSyncUsers({users:checked,bulk:true})}
+                      onClick={() => setSyncUsers({ users: checked, bulk: true })}
                     >
                       Sync &amp; cutover ({checked.length})
                     </button>
@@ -622,7 +628,8 @@ export function MigratePage({
                     <tbody>
                       {pagination.items.map((user) => {
                         const proposal = plan.rows?.get(user.Id);
-                        const undo=user.migration?.state==='cut_over' && !user.migration.cutover_pending;
+                        const undo =
+                          user.migration?.state === 'cut_over' && !user.migration.cutover_pending;
                         return (
                           <tr key={user.Id}>
                             <td className="check-col">
@@ -674,10 +681,10 @@ export function MigratePage({
                                   type="button"
                                   className="text-button"
                                   disabled={disabled}
-                                  aria-label={`${undo?'Undo':'Sync & cutover'} for ${user.Name}`}
-                                  onClick={() => setSyncUsers({users:[user],bulk:false})}
+                                  aria-label={`${undo ? 'Undo' : 'Sync & cutover'} for ${user.Name}`}
+                                  onClick={() => setSyncUsers({ users: [user], bulk: false })}
                                 >
-                                  {undo?'Undo':'Sync & cutover'}
+                                  {undo ? 'Undo' : 'Sync & cutover'}
                                 </button>
                               )}
                             </td>
@@ -814,9 +821,7 @@ export function AccountsPage({
   const accountFields = {
     username: effectiveUsername,
     discord_user_id: effectiveRecipient || undefined,
-    ...(accountMember && accountMember.username !== effectiveUsername
-      ? { expected_discord_username: accountMember.username }
-      : {}),
+    ...(accountMember ? { expected_discord_username: accountMember.username } : {}),
   };
   const creationKey = JSON.stringify([accountFields, accountMember?.username, settings]);
   useEffect(() => {
@@ -1561,6 +1566,7 @@ export function ActivityPage({
   );
 }
 export function SubscriptionsPage({
+  mee6 = false,
   events,
   refresh,
   openJob,
@@ -1571,12 +1577,19 @@ export function SubscriptionsPage({
   embedded = false,
 }: Common & {
   embedded?: boolean;
+  mee6?: boolean;
   events: SubscriptionEvent[];
   refresh: () => void;
   review: (event: SubscriptionEvent) => void;
   ignore: (event: SubscriptionEvent) => void;
   busy: boolean;
 }) {
+  const openAutomation = () =>
+    navigateWorkspace(
+      mee6
+        ? { page: 'settings', tab: 'discord', subtab: 'connection' }
+        : { page: 'settings', tab: 'automation', subtab: 'rules' },
+    );
   const [scope, setScope] = useRouteTab('memberships', 'events');
   const [query, setQuery] = useState('');
   const needsReview = (event: SubscriptionEvent) => ['pending', 'failed'].includes(event.status);
@@ -1608,12 +1621,7 @@ export function SubscriptionsPage({
                 <Icon name="refresh" />
                 Refresh
               </button>
-              <button
-                className="btn btn-quiet"
-                onClick={() =>
-                  navigateWorkspace({ page: 'settings', tab: 'automation', subtab: 'rules' })
-                }
-              >
+              <button className="btn btn-quiet" onClick={openAutomation}>
                 Automation settings
               </button>
             </>
@@ -1625,12 +1633,7 @@ export function SubscriptionsPage({
           <button className="btn btn-quiet" onClick={refresh}>
             <Icon name="refresh" /> Refresh events
           </button>
-          <button
-            className="btn btn-quiet"
-            onClick={() =>
-              navigateWorkspace({ page: 'settings', tab: 'automation', subtab: 'rules' })
-            }
-          >
+          <button className="btn btn-quiet" onClick={openAutomation}>
             Automation settings
           </button>
         </div>
@@ -1699,13 +1702,7 @@ export function SubscriptionsPage({
                           </td>
                           <td data-label="Event">
                             <span>{names[event.action] || event.action}</span>
-                            <small>
-                              {event.source === 'mee6_roles'
-                                ? 'Discord roles'
-                                : event.source === 'mee6_message'
-                                  ? 'MEE6 announcement'
-                                  : event.source || 'Discord'}
-                            </small>
+                            <small>{subscriptionSource(event.source)}</small>
                             {event.action === 'subscribe' &&
                               event.source === 'mee6_message' &&
                               event.detail && <small>Plan: {event.detail}</small>}
@@ -1729,13 +1726,14 @@ export function SubscriptionsPage({
                                 disabled={busy}
                                 onClick={() => review(event)}
                               >
-                                {event.job_id
-                                  ? 'View operation'
-                                  : event.error?.includes('Emby')
-                                    ? 'Review in Migrate'
-                                    : !event.discord_user_id || event.error?.includes('Refresh')
-                                      ? 'Refresh members'
-                                      : 'Review member'}
+                                {
+                                  {
+                                    operation: 'View operation',
+                                    migration: 'Review in Migrate',
+                                    refresh: 'Refresh members',
+                                    member: 'Review member',
+                                  }[roleReviewAction(event)]
+                                }
                               </button>
                             ) : ['pending', 'failed'].includes(event.status) ? (
                               <div className="row-actions">

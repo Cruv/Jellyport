@@ -258,7 +258,7 @@ describe('membership task workflow', () => {
     expect(timeline).not.toHaveBeenCalled();
     fireEvent.click(trigger);
     const dialog = screen.getByRole('dialog', { name: 'Household timeline for Jim' });
-    expect(await within(dialog).findByText(/Brigantine · Active · 2 slots/)).toBeTruthy();
+    expect(await within(dialog).findByText(/Brigantine · Active · 2 accounts/)).toBeTruthy();
     expect(within(dialog).getByText('Jim source')).toBeTruthy();
     expect(within(dialog).getByText('Disabled Emby account Jim source')).toBeTruthy();
     expect(within(dialog).getByText(/Current invoice-backed paid through/)).toBeTruthy();
@@ -275,7 +275,7 @@ describe('membership task workflow', () => {
     window.history.replaceState(null, '', '#/memberships/accounts/editor');
     const f = fixture();
     await waitFor(() =>
-      expect(screen.getByLabelText('Access policy')).toHaveProperty('disabled', false),
+      expect(screen.getByLabelText('Membership type')).toHaveProperty('disabled', false),
     );
     expect(screen.getByRole('searchbox', { name: 'Discord member' })).toHaveProperty('value', '');
     expect(checks(f.requests)).toEqual([]);
@@ -324,7 +324,7 @@ describe('membership task workflow', () => {
     });
     expect(screen.getByText('1–1 of 1')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Manage membership for Crew 55' }));
-    expect(screen.getByRole('heading', { name: '@Crew 55' })).toBeTruthy();
+    expect(screen.getByText('@Crew 55')).toBeTruthy();
     fireEvent.click(screen.getByRole('tab', { name: /Managed memberships/ }));
     expect(screen.getByRole('searchbox', { name: 'Find memberships' })).toHaveProperty(
       'value',
@@ -365,7 +365,7 @@ describe('membership task workflow', () => {
       },
     });
     await manage();
-    fireEvent.click(screen.getByLabelText('Enable Jellyfin account provisioning'));
+    fireEvent.click(screen.getByLabelText('Create missing Jellyfin accounts'));
     fireEvent.change(screen.getByLabelText('Membership tier'), { target: { value: 'brigantine' } });
     await screen.findByText('Choose an account role before creating accounts.');
     expect(screen.getByRole('button', { name: 'Review membership update' })).toHaveProperty(
@@ -374,7 +374,7 @@ describe('membership task workflow', () => {
     );
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.getByLabelText('Membership tier')).toHaveProperty('value', 'brigantine');
-    expect(screen.getByRole('button', { name: 'Save access policy' })).toHaveProperty(
+    expect(screen.getByRole('button', { name: 'Save membership only' })).toHaveProperty(
       'disabled',
       false,
     );
@@ -385,7 +385,7 @@ describe('membership task workflow', () => {
     const f = fixture({ identityBlocked: true });
     await manage();
     await ready();
-    expect(screen.getByRole('button', { name: 'Save access policy' })).toHaveProperty(
+    expect(screen.getByRole('button', { name: 'Save membership only' })).toHaveProperty(
       'disabled',
       false,
     );
@@ -406,13 +406,13 @@ describe('membership task workflow', () => {
       },
     });
     await manage();
-    fireEvent.change(screen.getByLabelText('Access policy'), {
+    fireEvent.change(screen.getByLabelText('Membership type'), {
       target: { value: 'complimentary' },
     });
     fireEvent.change(screen.getByLabelText('Complimentary account allowance'), {
       target: { value: '2' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Save access policy' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save membership only' }));
     await waitFor(() => expect(writes(f.requests)).toHaveLength(1));
     expect(writes(f.requests)[0]).toMatchObject({
       path: '/api/memberships/access',
@@ -438,13 +438,13 @@ describe('membership task workflow', () => {
       },
     });
     await manage();
-    fireEvent.change(screen.getByLabelText('Access policy'), {
+    fireEvent.change(screen.getByLabelText('Membership type'), {
       target: { value: 'complimentary' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Save access policy' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save membership only' }));
     await screen.findByText('Policy changed. Review before retrying.');
-    expect(screen.getByLabelText('Access policy')).toHaveProperty('value', 'complimentary');
-    fireEvent.click(screen.getByRole('button', { name: 'Save access policy' }));
+    expect(screen.getByLabelText('Membership type')).toHaveProperty('value', 'complimentary');
+    fireEvent.click(screen.getByRole('button', { name: 'Save membership only' }));
     await waitFor(() => expect(writes(f.requests)).toHaveLength(2));
     expect(writes(f.requests).every(({ path }) => path === '/api/memberships/access')).toBe(true);
     expect(f.created).not.toHaveBeenCalled();
@@ -453,15 +453,14 @@ describe('membership task workflow', () => {
   it('defaults a new member to Jellyfin opt-out and does not create an account on policy save', async () => {
     const f = fixture({ members: [] });
     await chooseNew();
-    expect(screen.getByLabelText('Enable Jellyfin account provisioning')).toHaveProperty(
+    expect(screen.getByLabelText('Create missing Jellyfin accounts')).toHaveProperty(
       'checked',
       false,
     );
     await ready();
-    expect(
-      screen.getByText('Policy-only update: no media account or identity mapping is required.'),
-    ).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Save access policy' }));
+    expect(screen.getByText('No account changes.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Check requirements again' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Save membership only' }));
     await waitFor(() => expect(writes(f.requests)).toHaveLength(1));
     expect(writes(f.requests)[0].path).toBe('/api/memberships/access');
     expect((writes(f.requests)[0].options!.body as any).provision_jellyfin).toBe(false);
@@ -484,7 +483,7 @@ describe('membership task workflow', () => {
       }),
     });
     await chooseNew();
-    fireEvent.click(screen.getByLabelText('Enable Jellyfin account provisioning'));
+    fireEvent.click(screen.getByLabelText('Create missing Jellyfin accounts'));
     fireEvent.change(screen.getByLabelText('Membership tier'), { target: { value: 'galleon' } });
     fireEvent.click(await ready());
     const dialog = screen.getByRole('dialog');
@@ -497,7 +496,7 @@ describe('membership task workflow', () => {
   it('requires explicit final confirmation for three slots and submits only the retained server token', async () => {
     const f = fixture({ members: [] });
     await chooseNew();
-    fireEvent.click(screen.getByLabelText('Enable Jellyfin account provisioning'));
+    fireEvent.click(screen.getByLabelText('Create missing Jellyfin accounts'));
     fireEvent.change(screen.getByLabelText('Membership tier'), { target: { value: 'galleon' } });
     fireEvent.click(await ready());
     const dialog = screen.getByRole('dialog');
@@ -580,7 +579,7 @@ describe('membership task workflow', () => {
       true,
     );
     expect(writes(f.requests)).toEqual([]);
-    fireEvent.change(screen.getByLabelText('Access policy'), {
+    fireEvent.change(screen.getByLabelText('Membership type'), {
       target: { value: 'complimentary' },
     });
     await ready();
@@ -764,20 +763,14 @@ describe('membership task workflow', () => {
     });
     await manage();
     fireEvent.click(await ready());
-    expect(
-      within(screen.getByRole('dialog')).getByText(
-        /without creating, migrating, enabling or disabling media accounts/,
-      ),
-    ).toBeTruthy();
+    expect(within(screen.getByRole('dialog')).getByText('Accounts stay unchanged.')).toBeTruthy();
     fireEvent.click(
       within(screen.getByRole('dialog')).getByRole('button', {
-        name: 'Save reviewed access policy',
+        name: 'Save reviewed membership',
       }),
     );
     await waitFor(() =>
-      expect(f.notify).toHaveBeenCalledWith(
-        'Access policy saved. Existing media accounts are unchanged.',
-      ),
+      expect(f.notify).toHaveBeenCalledWith('Membership saved. Accounts unchanged.'),
     );
     expect(f.created).not.toHaveBeenCalled();
     expect(writes(f.requests)).toHaveLength(1);
@@ -797,7 +790,7 @@ describe('membership task workflow', () => {
   it('saves complimentary policy and account changes in one accepted workflow rather than two partial writes', async () => {
     const f = fixture();
     await manage();
-    fireEvent.change(screen.getByLabelText('Access policy'), {
+    fireEvent.change(screen.getByLabelText('Membership type'), {
       target: { value: 'complimentary' },
     });
     fireEvent.change(screen.getByLabelText('Complimentary account allowance'), {

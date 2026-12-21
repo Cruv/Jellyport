@@ -87,14 +87,24 @@ async function confirmSelection(
   guard();
   const bot = service.bot;
   if (!bot) throw changed();
-  if (settings.new_subscriber_source === 'mee6_roles')
-    await requireOnboardingRoles(service, owner, settings, undefined, 1, guard);
+  if (settings.new_subscriber_source === 'mee6_roles') {
+    try {
+      await requireOnboardingRoles(service, owner, settings, undefined, 1, guard);
+    } catch (error) {
+      guard();
+      if (!(error instanceof ServiceError))
+        throw new ServiceError(
+          `Discord could not verify @${expected}. Check the bot’s member access.`,
+        );
+      throw new ServiceError(
+        `Verify @${expected}’s paid tier, Verified Crewmember and Blackbeard ToS in Discord.`,
+      );
+    }
+  }
   const identity = await bot
     .recipientIdentity(owner, service.recipientRequiresMembershipRole(owner))
     .catch(() => {
-      throw new ServiceError(
-        'The selected Discord member is unavailable or lacks the required role.',
-      );
+      throw new ServiceError(`Discord could not verify @${expected}. Select the member again.`);
     });
   guard();
   if (service.bot !== bot) throw changed();
@@ -138,10 +148,15 @@ export async function prepareCreation(
   checkTarget: (users: MediaUser[]) => MediaUser | null,
   checkTemplate: (client: MediaAPI, settings: Settings) => Promise<unknown>,
 ) {
-  const { username, discord_user_id: owner, expected_discord_username: expected } = input;
+  const { username, discord_user_id: owner } = input;
+  const settings = service.store.settings();
+  // Older clients only sent the selected member's ID for a same-name account.
+  // A missing display field cannot exempt that account from the role checks.
+  const expected =
+    input.expected_discord_username ??
+    (owner && settings.new_subscriber_source === 'mee6_roles' ? username : undefined);
   const selected = expected !== undefined;
   if (selected && !owner) throw changed();
-  const settings = service.store.settings();
   const auth = JSON.stringify(service.store.authState());
   const member = owner ? service.memberships.get(owner, settings) : null;
   const guard = () => {
@@ -229,6 +244,15 @@ export function guardSelectedCreation(
   settings: Settings,
 ) {
   const pin = request.selected_owner;
+  if (
+    !pin &&
+    kind === 'create' &&
+    request.discord_user_id &&
+    settings.new_subscriber_source === 'mee6_roles' &&
+    !request.role_onboarding &&
+    !request.new_subscriber_policy_revision
+  )
+    throw changed();
   if (!pin) return;
   const owner = request.discord_user_id,
     name = request.username;

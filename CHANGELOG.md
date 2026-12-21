@@ -1,5 +1,12 @@
 # Jellyport changelog
 
+## [0.45.0] - 2026-12-21
+
+- Connect Discord and choose MEE6 roles together. Give members the same Jellyfin sign-in address in welcome and cutover messages.
+- Use the same paid-role checks for both suggested and custom account names. Reserve exact usernames when they overlap with numbered household accounts.
+- Show which accounts a downgrade or cutover will affect. New verified migrations start daily sync automatically and keep existing pauses.
+- See more exceptions on phones, find members by name and open shorter account reports.
+
 ## [0.44.0] - 2026-12-21
 
 - See account issues first. Resend a refused private message without repeating the history merge.

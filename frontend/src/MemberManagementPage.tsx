@@ -86,6 +86,7 @@ export default function MemberManagementPage({
       </TabPanel>
       <TabPanel id="member-management" tabId="events" active={tab === 'events'}>
         <SubscriptionsPage
+          mee6={settings.new_subscriber_source === 'mee6_roles'}
           events={events}
           refresh={refresh}
           navigate={navigate}

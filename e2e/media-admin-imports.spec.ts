@@ -149,9 +149,9 @@ test('real backup imports, daily execution and restart preserve original freshne
     expect(bytes.includes(Buffer.from('synthetic-private-account-data'))).toBe(false);
   }
 
-  await page.goto('/#/settings/media/jellyfin');
+  await page.goto('/#/settings/discord');
   const unsaved = 'https://synthetic-unsaved.example.invalid';
-  await page.getByLabel(/Public sign-in URL/).fill(unsaved);
+  await page.getByLabel(/Member sign-in URL/).fill(unsaved);
   await page.getByRole('tab', { name: 'Saved history', exact: true }).click();
   await page.getByRole('tab', { name: 'Jellyfin catalog', exact: true }).click();
   let view = page.getByRole('region', { name: 'Saved Jellyfin matching catalog', exact: true });
@@ -192,9 +192,8 @@ test('real backup imports, daily execution and restart preserve original freshne
     expires_at: first.destination.expires_at,
   });
   await page.screenshot({ path: testInfo.outputPath('real-import-schedule.png'), fullPage: true });
-  await page.getByRole('tab', { name: 'Servers', exact: true }).click();
-  await page.getByRole('tab', { name: 'Jellyfin', exact: true }).click();
-  await expect(page.getByLabel(/Public sign-in URL/)).toHaveValue(unsaved);
+  await page.getByRole('tab', { name: 'Discord', exact: true }).click();
+  await expect(page.getByLabel(/Member sign-in URL/)).toHaveValue(unsaved);
   await expectContainedLayout(page);
 
   const attempt = (await imports.destinationStatus()).last_attempt_at;

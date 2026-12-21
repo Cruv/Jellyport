@@ -114,6 +114,15 @@ export async function operationsInbox(
       attention: true,
       repair: 'identity',
     });
+  const settings = store.settings();
+  if (settings.discord_enabled && !settings.jellyfin_public_url)
+    items.push({
+      id: 'member-address',
+      title: 'Add the Jellyfin sign-in address',
+      detail: 'Set the member sign-in URL in Discord settings to include it in private messages.',
+      attention: true,
+      repair: 'discord',
+    });
   if (authorityHolds)
     items.push({
       id: 'discord',

@@ -29,6 +29,7 @@ import {
   upgradeHouseholds,
   queueLifecycle,
   finishLifecycle,
+  type AccountLifecycle,
 } from './household-lifecycle.js';
 import { removeAcceptedMigrationDraft } from './migration-drafts.js';
 import { jobOutcome } from './job-outcome.js';
@@ -815,7 +816,7 @@ export class Store {
       return true;
     });
   }
-  saveJob(job: Job): void {
+  saveJob(job: Job, proveDailySync?: (record: AccountLifecycle) => string): void {
     // A savepoint composes with queue/claim transactions and makes metadata atomic
     // with the report even when this method is called without an outer transaction.
     this.db.exec('SAVEPOINT jellyport_save_job');
@@ -829,7 +830,7 @@ export class Store {
         .prepare('INSERT OR REPLACE INTO job_retention (job_id,age_ms) VALUES (?,?)')
         .run(job.id, jobRetentionTimestamp(job));
       this.saveJobSummary(job);
-      finishLifecycle(this, job);
+      finishLifecycle(this, job, proveDailySync);
       finishOnboarding(this, job);
       this.db.exec('RELEASE jellyport_save_job');
       this.jobRevision++;

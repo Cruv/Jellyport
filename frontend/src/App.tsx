@@ -68,6 +68,8 @@ import {
   type PreviewTask,
   type Session,
   type Settings,
+  subscriptionSource,
+  roleReviewAction,
   type SubscriptionEvent,
   type Users,
   type SourceSnapshotStatus,
@@ -114,7 +116,7 @@ type Dialog =
       preview: Preview;
       previewId: string;
       draft?: SavedMigration;
-      replaceDraftRevision?:string;
+      replaceDraftRevision?: string;
       followUpJob?: string;
     }
   | { kind: 'job'; job: Job; submissionReceipt?: string }
@@ -201,7 +203,7 @@ const nextPreviewPoll = (signal: AbortSignal) =>
   });
 
 function rosterChanged(previous: LiveOperations, next: LiveOperations) {
-  if(next.cutover && next.cutover.revision !== (previous.cutover?.revision??0)) return true;
+  if (next.cutover && next.cutover.revision !== (previous.cutover?.revision ?? 0)) return true;
   // A long job may have fallen outside the recent list. A missing active ID
   // proves it finished only when the active list itself is complete.
   const activeComplete = next.active_count === next.active.length;
@@ -302,6 +304,7 @@ export default function App() {
   const [events, setEvents] = useState<SubscriptionEvent[]>([]);
   const [selected, setSelected] = useState(new Set<string>());
   const [useSnapshots, setUseSnapshots] = useState(false);
+  const [hasSnapshots, setHasSnapshots] = useState(false);
   const [sourceDefaults, setSourceDefaults] = useState<'loading' | 'ready' | 'error'>('loading');
   const sourceChosen = useRef(false);
   const [search, setSearch] = useState('');
@@ -475,6 +478,7 @@ export default function App() {
     setEvents([]);
     setSelected(new Set());
     setUseSnapshots(false);
+    setHasSnapshots(false);
     sourceChosen.current = false;
     setSourceDefaults('loading');
     setSearch('');
@@ -633,7 +637,10 @@ export default function App() {
           )
         )
           throw new Error('Unsupported history source settings.');
-        setUseSnapshots(value.capture_method === 'plugin_backup');
+        const enabled =
+          value.configured !== false || value.snapshots > 0 || value.available === true;
+        setHasSnapshots(enabled);
+        setUseSnapshots(enabled && value.capture_method === 'plugin_backup');
         setSourceDefaults('ready');
       })
       .catch(() => {
@@ -642,6 +649,7 @@ export default function App() {
     return () => controller.abort();
   }, [api, page, session?.authenticated]);
   function chooseHistorySource(saved: boolean) {
+    if (sourceDefaults !== 'ready') setHasSnapshots(true);
     sourceChosen.current = true;
     setUseSnapshots(saved);
     setSourceDefaults('ready');
@@ -789,9 +797,10 @@ export default function App() {
       });
     return () => controller.abort();
   }, [api]);
+  const viewingEvents = page === 'memberships' && route.tab === 'events';
   useEffect(() => {
     if (session?.authenticated) void load(page);
-  }, [session?.authenticated, page, load]);
+  }, [session?.authenticated, page, viewingEvents, load]);
   function navigate(target: Page) {
     if (target !== 'migrate') cancelPreview();
     closeDialog();
@@ -993,7 +1002,10 @@ export default function App() {
         if (!controller.signal.aborted && !document.hidden) {
           const wait = wakePending
             ? 0
-            : operationPollDelay(!!previous?.active_count || !!previous?.cutover?.pending || !!displayedJob(), failures);
+            : operationPollDelay(
+                !!previous?.active_count || !!previous?.cutover?.pending || !!displayedJob(),
+                failures,
+              );
           wakePending = false;
           timer = setTimeout(() => void poll(), wait);
         }
@@ -1158,19 +1170,25 @@ export default function App() {
           throw new Error(
             'The saved snapshot preview is incomplete. Refresh saved snapshots in Settings or choose live Emby reads.',
           );
-        let replaceDraftRevision:string|undefined;
+        let replaceDraftRevision: string | undefined;
         if (!draft && task.preview.source_server_id) {
           const result = await api<{ draft: SavedMigration | null }>('/api/migrations/draft', {
             signal: controller.signal,
           });
           if (!active()) return;
-          const saved=result.draft;
-          if(saved){
-            const current=task.preview;
-            if(saved.source_server_id===current.source_server_id && saved.destination_server_id===current.destination_server_id &&
-              (saved.users.length!==current.users.length || saved.users.some((user,index)=>user.source_user_id!==current.users[index]?.source_user_id)))
-              replaceDraftRevision=saved.revision;
-            else draft=saved;
+          const saved = result.draft;
+          if (saved) {
+            const current = task.preview;
+            if (
+              saved.source_server_id === current.source_server_id &&
+              saved.destination_server_id === current.destination_server_id &&
+              (saved.users.length !== current.users.length ||
+                saved.users.some(
+                  (user, index) => user.source_user_id !== current.users[index]?.source_user_id,
+                ))
+            )
+              replaceDraftRevision = saved.revision;
+            else draft = saved;
           }
         }
         if (draft && !sameAccounts(draft, task.preview))
@@ -1367,6 +1385,7 @@ export default function App() {
       if (action === 'continue') created(next);
       else {
         await openJob(job.id);
+        if (pageRef.current === 'memberships') await load('memberships');
         setActivityRefresh((value) => value + 1);
       }
     });
@@ -1579,11 +1598,12 @@ export default function App() {
         void openJob(event.job_id);
         return;
       }
-      if (event.error?.includes('Emby')) {
+      const action = roleReviewAction(event);
+      if (action === 'migration') {
         navigate('migrate');
         return;
       }
-      if (event.discord_user_id && event.username && !event.error?.includes('Refresh')) {
+      if (event.discord_user_id && event.username && action === 'member') {
         setMemberHandoff({ id: event.discord_user_id, username: event.username, key: Date.now() });
         navigate('memberships');
         return;
@@ -1600,7 +1620,7 @@ export default function App() {
     if (event.stripe_price_review_required && event.discord_user_id) {
       setMemberHandoff({
         id: event.discord_user_id,
-        username: event.username || event.discord_user_id,
+        username: event.username || 'Discord member',
         tier_id: event.tier_id,
         stripe_price_review_event_id: event.id,
         key: Date.now(),
@@ -1682,6 +1702,7 @@ export default function App() {
           onJellyfinConsumed={() => setJellyfinHandoff(undefined)}
           openJob={openJob}
           dialogOpen={!!dialog}
+          hasSnapshots={hasSnapshots || useSnapshots || sourceDefaults !== 'ready'}
           sourceReady={sourceDefaults === 'ready' || sourceChosen.current}
           queued={() => wakeOperations.current()}
           users={users}
@@ -2372,7 +2393,6 @@ function DialogContent({
       >
         <div className="job-summary">
           <div>
-            <div className="job-id mono">{job.id}</div>
             <p className="subtle text-tiny mt-5">
               Started {date(job.started_at || job.created_at)}
             </p>
@@ -2696,96 +2716,23 @@ function DialogContent({
                 count={result.ambiguous}
                 ambiguous
               />
-              {(result.source_snapshot ||
-                result.destination_catalog ||
-                result.timing ||
-                result.source_catalog ||
-                result.data?.write_metrics) && (
-                <details className="disclosure">
-                  <summary>Technical details</summary>
-                  <div className="form-stack mt-8">
-                    {result.source_snapshot && (
-                      <SourceSnapshotNote snapshot={result.source_snapshot} />
-                    )}
-                    {result.destination_catalog && (
-                      <p className="subtle text-small">
-                        Jellyfin matching backup:{' '}
-                        {date(result.destination_catalog.backup_created_at)} ·{' '}
-                        {num(result.destination_catalog.items)} catalog items. Shared import:{' '}
-                        {(result.destination_catalog.import_elapsed_ms / 1000).toFixed(1)} seconds.
-                      </p>
-                    )}
-                    {result.timing && (
-                      <p className="subtle text-small">
-                        Account work: {(result.timing.elapsed_ms / 1000).toFixed(1)} seconds.{' '}
-                        {Object.entries(result.timing.phase_ms)
-                          .map(
-                            ([phase, ms]) =>
-                              `${phase.replaceAll('_', ' ')}: ${(ms / 1000).toFixed(1)}s`,
-                          )
-                          .join(' · ')}
-                      </p>
-                    )}
-                    {result.timing?.checkpoints && (
-                      <p className="subtle text-small">
-                        Progress checkpoints: {num(result.timing.checkpoints.count)} persisted ·{' '}
-                        {(result.timing.checkpoints.total_duration_ms / 1000).toFixed(1)} seconds
-                        total · {(result.timing.checkpoints.max_duration_ms / 1000).toFixed(1)}{' '}
-                        seconds slowest.
-                      </p>
-                    )}
-                    {result.source_catalog && (
-                      <p className="subtle text-small">
-                        Matching catalog collected {date(result.source_catalog.captured_at)} ·{' '}
-                        {num(result.source_catalog.items)} items
-                      </p>
-                    )}
-                    {result.data?.write_metrics && (
-                      <p className="subtle text-small">
-                        {job.migration_scope === 'played_favorites'
-                          ? 'Played-status and favorites'
-                          : 'Played-status'}{' '}
-                        write requests: {num(result.data.write_metrics.attempts)} attempted ·{' '}
-                        {num(result.data.write_metrics.succeeded)} succeeded ·{' '}
-                        {num(result.data.write_metrics.failed)} failed · peak{' '}
-                        {num(result.data.write_metrics.peak_in_flight)} in flight. Cumulative
-                        request time: {(result.data.write_metrics.cumulative_ms / 1000).toFixed(1)}{' '}
-                        seconds; slowest request:{' '}
-                        {(result.data.write_metrics.max_ms / 1000).toFixed(1)} seconds.
-                      </p>
-                    )}
-                  </div>
-                </details>
-              )}
+              {result.source_snapshot && <SourceSnapshotNote snapshot={result.source_snapshot} />}
             </section>
           ),
         )}
         {!job.results?.length && !activeJob(job) && !job.error && (
           <p className="muted text-small mt-18">This operation has no per-user results.</p>
         )}
-        {job.elapsed_ms !== undefined && (
-          <details className="disclosure">
-            <summary>Operation timing</summary>
-            <p className="subtle text-small">
-              {migrationJob && job.workflow_elapsed_ms !== undefined && job.preview_timing ? (
-                <>
-                  Combined migration elapsed: {(job.workflow_elapsed_ms / 1000).toFixed(1)} seconds
-                  · review build: {(job.preview_timing.elapsed_ms / 1000).toFixed(1)} seconds ·
-                  accepted migration: {(job.elapsed_ms / 1000).toFixed(1)} seconds
-                </>
-              ) : (
-                <>
-                  {migrationJob ? 'Accepted migration elapsed' : 'Operation elapsed'}:{' '}
-                  {(job.elapsed_ms / 1000).toFixed(1)} seconds
-                </>
-              )}
-              {job.queue_ms !== undefined && (
-                <> · preparation/queue: {(job.queue_ms / 1000).toFixed(1)} seconds</>
-              )}
-            </p>
-          </details>
-        )}
-        <BotMessageHistoryPanel key={job.id + job.updated_at} jobId={job.id} api={api} />
+        {results.some(
+          ({ result }) =>
+            result.delivery_error ||
+            (result.discord_delivery &&
+              !['not_requested', 'skipped_existing_account'].includes(
+                typeof result.discord_delivery === 'string'
+                  ? result.discord_delivery
+                  : (result.discord_delivery.status ?? 'not_requested'),
+              )),
+        ) && <BotMessageHistoryPanel key={job.id + job.updated_at} jobId={job.id} api={api} />}
       </Modal>
     );
   }
@@ -2908,7 +2855,7 @@ function DialogContent({
   return (
     <Modal
       title={titles[event.action] || 'Process event'}
-      description={`${event.username || 'Discord member'} · ${event.discord_user_id || 'No Discord ID'}`}
+      description={event.username || 'Discord member'}
       close={close}
       footer={
         <>
@@ -2982,8 +2929,7 @@ function DialogContent({
         </p>
       )}
       <p className="muted text-small">
-        This event was received {date(event.created_at)} from {event.source || 'Discord'}. Review
-        your membership settings before applying it.
+        {subscriptionSource(event.source)} · {date(event.created_at)}
       </p>
     </Modal>
   );

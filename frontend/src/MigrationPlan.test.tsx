@@ -58,7 +58,29 @@ function fixture(rows = [item, proposal]) {
 }
 const button = (name: string) => screen.getByRole('button', { name });
 const bulk = 'Approve & migrate 1 match';
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+it('shows ten exceptions per phone page with row actions for the remaining members', async () => {
+  vi.stubGlobal('innerWidth', 390);
+  const { props } = fixture(
+    Array.from({ length: 12 }, (_, index) => ({
+      ...proposal,
+      source_user_id: `e${index}`,
+      source_username: `source${index}`,
+      revision: `row${index}`,
+    })),
+  );
+  render(<MigratePage {...props} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Exceptions 12' }));
+  expect(screen.getAllByRole('button', { name: /^Edit migration for/ })).toHaveLength(10);
+  expect(screen.getByText('1–10 of 12')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: /next/i }));
+  expect(button('Edit migration for source11')).toBeTruthy();
+  expect(screen.getAllByRole('button', { name: /^Edit migration for/ })).toHaveLength(2);
+});
 
 it('loads proposals without submitting, keeps nicknames out of bulk and links only accepted jobs', async () => {
   const { props, api, initial } = fixture();

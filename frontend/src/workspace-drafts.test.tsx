@@ -210,7 +210,7 @@ describe('editor drafts across page unmount and refresh', () => {
     const p = dependencies();
     const view = workspace(<MembershipsPage settings={settings} {...p} />);
     fireEvent.click(await screen.findByRole('button', { name: 'Manage membership for Crew' }));
-    fireEvent.change(screen.getByLabelText('Access policy'), {
+    fireEvent.change(screen.getByLabelText('Membership type'), {
       target: { value: 'complimentary' },
     });
     fireEvent.change(screen.getByLabelText('Complimentary account allowance'), {
@@ -223,7 +223,7 @@ describe('editor drafts across page unmount and refresh', () => {
     act(() => view.hide());
     act(() => view.show());
     await screen.findByRole('button', { name: 'Clear Discord member @Crew' });
-    expect(screen.getByLabelText('Access policy')).toHaveProperty('value', 'complimentary');
+    expect(screen.getByLabelText('Membership type')).toHaveProperty('value', 'complimentary');
     expect(screen.getByLabelText('Complimentary account allowance')).toHaveProperty('value', '2');
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(

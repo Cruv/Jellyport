@@ -173,7 +173,7 @@ describe('Stripe integration settings', () => {
     save();
     let dialog = await screen.findByRole('dialog', { name: 'Review Stripe price changes' });
     expect(within(dialog).getByText('Synthetic household')).toBeTruthy();
-    expect(within(dialog).getByText(/Slot 3/)).toBeTruthy();
+    expect(within(dialog).getByText(/Account 3/)).toBeTruthy();
     expect(within(dialog).getByText('synthetic-third')).toBeTruthy();
     expect(dialog.textContent).not.toContain('exact-slot-3');
     expect(vi.mocked(api).mock.calls.some(([path]) => path === '/api/stripe/config')).toBe(false);

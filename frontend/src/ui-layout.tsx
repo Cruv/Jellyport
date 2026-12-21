@@ -93,10 +93,10 @@ export function TabPanel({
   );
 }
 
-export function usePagination<T>(values: T[], initialSize = 25, resetKey = '') {
+export function usePagination<T>(values: T[], initialSize = 25, resetKey = '', compactSize = 5) {
   const { compactRecords } = useClientLayout();
   const [chosenSize, setSize] = useState<number | null>(null);
-  const pageSize = chosenSize ?? (compactRecords ? 5 : initialSize);
+  const pageSize = chosenSize ?? (compactRecords ? compactSize : initialSize);
   const [cursor, setCursor] = useState({ page: 1, key: resetKey, size: pageSize });
   const total = values.length;
   const pages = Math.max(1, Math.ceil(total / pageSize));

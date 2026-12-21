@@ -20,7 +20,6 @@ export interface PasswordOptions {
 export interface CredentialMessageOptions {
   credential_message_template?: string;
   jellyfin_public_url?: string;
-  jellyfin_url?: string;
 }
 
 /** Escape only the transport representation; the encrypted/admin message stays plain text. */
@@ -49,15 +48,19 @@ export function accountCredentialMessage(
   password: string,
 ): string {
   try {
-    const message = renderCredentialMessage(
-      options.credential_message_template ?? DEFAULT_CREDENTIAL_MESSAGE_TEMPLATE,
-      {
-        username,
-        password,
-        server_url:
-          options.jellyfin_public_url || options.jellyfin_url || 'https://jellyfin.example.test',
-      },
-    );
+    const template = options.credential_message_template ?? DEFAULT_CREDENTIAL_MESSAGE_TEMPLATE;
+    // Older installations can omit the member address. Keep custom messages
+    // readable without disclosing the private API address or inventing a URL.
+    const fallback = 'your Jellyfin sign-in address';
+    const rendered = renderCredentialMessage(template, {
+      username,
+      password,
+      server_url: options.jellyfin_public_url || fallback,
+    });
+    const message =
+      !options.jellyfin_public_url && template === DEFAULT_CREDENTIAL_MESSAGE_TEMPLATE
+        ? rendered.replace(`Server: ${fallback}\n`, '')
+        : rendered;
     discordCredentialContent(message);
     return message;
   } catch (error) {

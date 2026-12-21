@@ -148,7 +148,7 @@ describe('MEE6 paid roles', () => {
   };
   const enable = () =>
     screen.getByRole('checkbox', { name: 'Create Jellyfin accounts and DM login details' });
-  const openRules = () => window.history.replaceState(null, '', '#/settings/automation/rules');
+  const openRules = () => window.history.replaceState(null, '', '#/settings/discord/connection');
   const choose = (label: string, role: string) => {
     const picker = screen.getByRole('combobox', { name: label });
     const option = within(picker).getByRole('option', { name: role }) as HTMLOptionElement;
@@ -168,6 +168,8 @@ describe('MEE6 paid roles', () => {
     fireEvent.click(enable());
     expect(p.requests.find(({ path }) => path === rolePath)?.options?.signal?.aborted).toBe(false);
     choose('Subscription authority', 'Stripe billing');
+    settingsTab('Automation');
+    fireEvent.click(screen.getByRole('tab', { name: 'Automation rules' }));
     expect(p.requests.find(({ path }) => path === rolePath)?.options?.signal?.aborted).toBe(true);
     expect(
       screen.getByRole('checkbox', { name: 'Automatically provision subscribed members' }),
@@ -215,7 +217,7 @@ describe('MEE6 paid roles', () => {
     await waitFor(() => expect(p.notify).toHaveBeenCalledWith('Save failed', true));
     expect(p.requests.filter(({ path }) => path === rolePath)).toHaveLength(1);
     settingsTab('Servers');
-    settingsTab('Automation');
+    settingsTab('Discord');
     expect(await screen.findByLabelText('Brigantine · 2 accounts')).toHaveProperty(
       'value',
       '400006',
@@ -293,8 +295,7 @@ describe('MEE6 paid roles', () => {
   it('requires an explicit pause to clear roles while delivery is enabled', async () => {
     const p = page(active, vi.fn(async (path) => (path === rolePath ? available : {})) as Api);
     expect(p.requests.some(({ path }) => path === rolePath)).toBe(false);
-    settingsTab('Automation');
-    fireEvent.click(screen.getByRole('tab', { name: 'Automation rules' }));
+    settingsTab('Discord');
     await screen.findByLabelText('Verified Crewmember');
     fireEvent.click(screen.getByRole('button', { name: 'Clear role choices' }));
     submit();
@@ -1464,4 +1465,10 @@ it('keeps setup section tabs and connection repairs inside the existing task rou
   fireEvent.click(screen.getByRole('button', { name: 'Check the saved connection' }));
   expect(screen.getByRole('tab', { name: 'Emby' }).getAttribute('aria-selected')).toBe('true');
   expect(window.location.hash).toBe('#/users');
+});
+it('opens tiers from an old rules bookmark when MEE6 setup is on the Discord tab', () => {
+  window.history.replaceState(null, '', '#/settings/automation/rules');
+  page({ ...oldSettings, new_subscriber_source: 'mee6_roles' });
+  expect(screen.queryByRole('tab', { name: 'Automation rules' })).toBeNull();
+  expect(screen.getByRole('tab', { name: 'Membership tiers', selected: true })).toBeTruthy();
 });

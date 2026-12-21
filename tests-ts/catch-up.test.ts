@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { catchUp, catchUpProof, scheduleCatchUp } from '../server/catch-up.js';
 import { DemoClient, DemoServers } from '../server/demo.js';
 import {
+  publicLifecycle,
   readLifecycle,
   saveLifecycle,
   type AccountLifecycle,
@@ -70,6 +71,35 @@ async function finish(id?: string) {
   await service.jobTasks.get(id!);
   return service.getJob(id!);
 }
+it('defaults a verified migration to daily sync with exact owner proof and preserves an explicit disable', async () => {
+  saveLifecycle(store, { source, state: 'discovered', last_synced_at: null, coverage: null });
+  const first = await finish((await service.migrateUsers([source.user_id])).id);
+  expect(first.status).toBe('completed');
+  const record = readLifecycle(store, source);
+  expect(record.catch_up).toBe(true);
+  expect(record.catch_up_owner).toBe(catchUpProof(service, record));
+  saveLifecycle(store, { ...record, catch_up: false, catch_up_owner: undefined });
+  await finish((await service.migrateUsers([source.user_id])).id);
+  expect(readLifecycle(store, source).catch_up).toBe(false);
+});
+
+it('keeps a verified one-time migration visible when daily ownership verification refuses it', async () => {
+  const save = store.saveJob.bind(store);
+  vi.spyOn(store, 'saveJob').mockImplementation((job, proof) => {
+    if (job.status === 'completed') store.saveLink('900001', source.username, target);
+    save(job, proof);
+  });
+  const first = await finish((await service.migrateUsers([source.user_id])).id);
+  expect(first.status).toBe('completed');
+  const record = readLifecycle(store, source);
+  expect(record.catch_up_owner).toBeUndefined();
+  expect(publicLifecycle(record, source.username)).toMatchObject({
+    state: 'migrated',
+    catch_up: false,
+    catch_up_error: expect.stringMatching(/review.*river.*Migrate/i),
+  });
+});
+
 function forbidProvisioning() {
   const spies = [
     vi.spyOn(DemoClient.prototype, 'createUser'),
@@ -336,6 +366,12 @@ it('runs only opted-in due accounts with current owner proof and no pending work
   saveLifecycle(store, { ...changed, scope: 'played_favorites' });
   await scheduleCatchUp(service);
   expect(store.jobCount()).toBe(0);
+  const blocked = readLifecycle(store, source);
+  expect(blocked.catch_up_owner).toBe(changed.catch_up_owner);
+  expect(publicLifecycle(blocked, source.username)).toMatchObject({
+    catch_up: false,
+    catch_up_error: expect.stringMatching(/review.*river.*Migrate/i),
+  });
   optIn();
   await Promise.all([scheduleCatchUp(service), scheduleCatchUp(service)]);
   expect(store.jobCount()).toBe(1);

@@ -339,7 +339,7 @@ export default function MembershipsPage({
       if (result.job) {
         created(result.job);
         notify('Membership update queued. Follow account changes in Activity.');
-      } else notify('Access policy saved. Existing media accounts are unchanged.');
+      } else notify('Membership saved. Accounts unchanged.');
       await reload();
     } catch (reason) {
       if (mounted.current && !controller.signal.aborted) {
@@ -377,7 +377,7 @@ export default function MembershipsPage({
         signal: controller.signal,
       });
       if (!mounted.current || controller.signal.aborted) return;
-      notify('Access policy saved. Media accounts have not been changed.');
+      notify('Membership saved. Accounts unchanged.');
       await reload();
     } catch (reason) {
       if (mounted.current && !controller.signal.aborted) {
@@ -500,7 +500,7 @@ export default function MembershipsPage({
                         <p className="section-note">
                           {item.access_mode === 'complimentary'
                             ? 'Complimentary · admin managed · billing exempt'
-                            : `${tiers.find((entry) => entry.id === item.tier_id)?.name || item.tier_id} · ${item.active === false ? 'Inactive membership' : `${item.account_limit} entitled ${item.account_limit === 1 ? 'account' : 'accounts'}`}`}
+                            : `${tiers.find((entry) => entry.id === item.tier_id)?.name || 'Subscription'} · ${item.active === false ? 'Inactive membership' : `${item.account_limit} entitled ${item.account_limit === 1 ? 'account' : 'accounts'}`}`}
                         </p>
                       </div>
                       <div className="button-row">
@@ -540,7 +540,7 @@ export default function MembershipsPage({
                           <li key={link.membership_slot}>
                             <strong>{link.username}</strong>
                             <span className="section-note">
-                              Slot {link.membership_slot} ·{' '}
+                              Account {link.membership_slot} ·{' '}
                               {link.pending_disabled !== null
                                 ? 'Access update pending'
                                 : link.disabled_by_jellyport
@@ -602,14 +602,6 @@ export default function MembershipsPage({
                     className="summary-card form-stack"
                     aria-label="Member workflow requirements"
                   >
-                    <div>
-                      <h3>@{member.username}</h3>
-                      <p className="section-note">
-                        {existing
-                          ? 'Saved membership and confirmed account relationships are reused.'
-                          : 'New membership. Jellyfin access remains optional.'}
-                      </p>
-                    </div>
                     {currentCheck.pending && (
                       <p role="status">Checking account requirements before review…</p>
                     )}
@@ -621,12 +613,8 @@ export default function MembershipsPage({
                     {currentCheck.error && provisionJellyfin && !createAction.ready && (
                       <WorkflowRequirements action="create_account" compact />
                     )}
-                    {currentCheck.value && (
-                      <p className="section-note">
-                        {currentCheck.value.policy_only
-                          ? 'Policy-only update: no media account or identity mapping is required.'
-                          : `${currentCheck.value.accounts.length} account ${currentCheck.value.accounts.length === 1 ? 'change' : 'changes'} checked. Existing accounts keep their confirmed owner and names.`}
-                      </p>
+                    {currentCheck.value?.policy_only && (
+                      <p className="section-note">No account changes.</p>
                     )}
                     {existing?.links.length ? (
                       <p className="section-note">
@@ -652,14 +640,16 @@ export default function MembershipsPage({
                       >
                         Edit accounts in Migrate
                       </button>
-                      <button
-                        type="button"
-                        className="btn btn-quiet"
-                        disabled={busy || currentCheck.pending}
-                        onClick={() => setCheckVersion((value) => value + 1)}
-                      >
-                        Check requirements again
-                      </button>
+                      {currentCheck.error && (
+                        <button
+                          type="button"
+                          className="btn btn-quiet"
+                          disabled={busy || currentCheck.pending}
+                          onClick={() => setCheckVersion((value) => value + 1)}
+                        >
+                          Check requirements again
+                        </button>
+                      )}
                     </div>
                   </section>
                 )}
@@ -679,7 +669,7 @@ export default function MembershipsPage({
                 )}
                 <div className="field-row">
                   <div className="field">
-                    <label htmlFor="membership-access-mode">Access policy</label>
+                    <label htmlFor="membership-access-mode">Membership type</label>
                     <select
                       id="membership-access-mode"
                       value={accessMode}
@@ -724,10 +714,6 @@ export default function MembershipsPage({
                           </option>
                         ))}
                       </select>
-                      <small>
-                        Tier names, trusted subscription plan names, and account limits can be
-                        changed in Settings.
-                      </small>
                     </div>
                   ) : (
                     <div className="field">
@@ -746,10 +732,7 @@ export default function MembershipsPage({
                           </option>
                         ))}
                       </select>
-                      <small>
-                        Billing events do not disable these accounts. Save this policy to protect
-                        existing accounts without creating or changing any accounts.
-                      </small>
+                      <small>These accounts keep access when a subscription ends.</small>
                     </div>
                   )}
                 </div>
@@ -757,16 +740,15 @@ export default function MembershipsPage({
                   <input
                     className="checkbox"
                     type="checkbox"
-                    aria-label="Enable Jellyfin account provisioning"
+                    aria-label="Create missing Jellyfin accounts"
                     checked={provisionJellyfin}
                     disabled={busy || loading}
                     onChange={(event) => setProvisionJellyfin(event.target.checked)}
                   />
                   <span>
-                    <strong>Enable Jellyfin account provisioning</strong>
+                    <strong>Create missing Jellyfin accounts</strong>
                     <small>
-                      Optional. Leave off for Emby-only and non-media members. Saving access never
-                      creates accounts or migrates history.
+                      New accounts get private login messages. Leave off for Emby-only members.
                     </small>
                   </span>
                 </label>
@@ -787,7 +769,7 @@ export default function MembershipsPage({
                       disabled={!member || !tier || !loaded || loading || busy}
                       onClick={() => void saveAccess()}
                     >
-                      Save access policy
+                      Save membership only
                     </button>
                   )}
                   <button
@@ -809,21 +791,6 @@ export default function MembershipsPage({
                   </button>
                 </div>
               </form>
-              <details className="help-details">
-                <summary>Access rules and available actions</summary>
-                <p>
-                  Save access policy changes how membership events are handled without changing
-                  media accounts. Review membership update checks account slots before queuing
-                  access changes to existing linked accounts. Creating missing accounts or migrating
-                  history requires Jellyfin provisioning to be enabled.
-                </p>
-                <p>
-                  New accounts receive the default role and separate passwords delivered privately
-                  to the Discord owner. Downgrades disable extras while preserving data. Upgrades
-                  can restore accounts disabled by Jellyport. Complimentary accounts are exempt from
-                  subscription cancellation and renewal automation.
-                </p>
-              </details>
             </div>
           </section>
         </TabPanel>
@@ -862,29 +829,19 @@ export default function MembershipsPage({
                 {busy
                   ? 'Saving…'
                   : review.plan.policy_only
-                    ? 'Save reviewed access policy'
+                    ? 'Save reviewed membership'
                     : 'Queue membership update'}
               </button>
             </>
           }
         >
-          <Callout
-            title={
-              review.plan.policy_only
-                ? 'Save the reviewed access policy'
-                : 'Account requirements checked'
-            }
-          >
-            {review.plan.policy_only
-              ? 'This saves the membership policy without creating, migrating, enabling or disabling media accounts.'
-              : 'Only the account changes listed below will be queued. Existing owner relationships, credentials and personal media data are preserved.'}
-          </Callout>
+          {review.plan.policy_only && <p>Accounts stay unchanged.</p>}
           {review.plan.accounts.length > 0 && (
             <div className="record-list">
               {review.plan.accounts.map((account) => (
                 <article className="summary-card" key={`${account.slot}:${account.username}`}>
                   <h3>{account.username}</h3>
-                  <p className="section-note">Jellyfin · Account slot {account.slot}</p>
+                  <p className="section-note">Jellyfin · Account {account.slot}</p>
                   <p>
                     {
                       {

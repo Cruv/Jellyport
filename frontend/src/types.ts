@@ -32,6 +32,7 @@ export type MigrationLifecycle = Pick<
   revision?: string;
   cutover_pending?: 'disabling' | 'enabling';
   cutover_error?: string;
+  catch_up_error?: string;
   pending_cutover_sync?: boolean;
   last_job_id?: string;
 };
@@ -460,6 +461,7 @@ export interface DestinationCatalogStatus extends ImportWorkflowStatus {
   backup_cleanup?: JellyfinBackupCleanupStatus;
 }
 export interface SourceSnapshotStatus extends ImportWorkflowStatus {
+  configured?: boolean;
   available?: boolean;
   history_source_known?: boolean;
   capture_method?: 'sqlite_online_backup' | 'file_copy' | 'plugin_backup';
@@ -518,7 +520,7 @@ export interface ActivityResults {
   active: number;
 }
 export interface LiveOperations {
-  cutover?: {pending:boolean;revision:number};
+  cutover?: { pending: boolean; revision: number };
   active: Job[];
   active_count: number;
   recent: Job[];
@@ -608,8 +610,23 @@ export interface PreviewTask {
   preview?: Preview;
   error?: string;
 }
+export function subscriptionSource(source?: string): string {
+  switch (source) {
+    case 'mee6_roles':
+    case 'discord_role':
+    case 'role_reconciliation':
+      return 'Discord roles';
+    case 'mee6_message':
+      return 'MEE6 announcement';
+    case 'stripe':
+      return 'Stripe';
+    default:
+      return 'Discord';
+  }
+}
 export interface SubscriptionEvent {
   id: string;
+  role_review_action?: 'member' | 'refresh';
   stripe_price_review_required?: true;
   stripe_price_review_accepted?: true;
   username?: string;
@@ -625,6 +642,14 @@ export interface SubscriptionEvent {
   result?: string;
   job_id?: string;
   report_cleared?: boolean;
+}
+export function roleReviewAction(event: SubscriptionEvent) {
+  if (event.job_id) return 'operation';
+  if (event.role_review_action) return event.role_review_action;
+  // Earlier role events carry no structured repair action.
+  if (event.error?.includes('Emby')) return 'migration';
+  if (event.discord_user_id && event.username && !event.error?.includes('Refresh')) return 'member';
+  return 'refresh';
 }
 export interface HistoryCleanupResult {
   removed_ids: string[];

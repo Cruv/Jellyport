@@ -33,7 +33,8 @@ for (const name of pages) {
       await expect(
         page.getByText('Played status and favorites are merged from Emby.', { exact: false }),
       ).toBeVisible();
-      await expect(page.getByRole('checkbox', { name: 'Use saved Emby snapshot' })).toBeVisible();
+      await expect(page.getByRole('checkbox', { name: 'Use saved Emby snapshot' })).toHaveCount(0);
+      await expect(page.getByText('Ready to continue', { exact: true })).toHaveCount(0);
     }
     if (name === 'Settings') {
       await expect(page.getByRole('tablist', { name: 'Settings sections' })).toBeVisible();
@@ -301,10 +302,10 @@ test('120-user directory keeps rendering bounded and filters reset paging withou
   await page.getByRole('combobox', { name: 'Server presence' }).selectOption('both');
   await expect(pagination).toContainText('of 60');
   await page.getByRole('button', { name: 'More filters' }).click();
-  await page.getByRole('combobox', { name: 'Access policy' }).selectOption('standalone');
+  await page.getByRole('combobox', { name: 'Membership type' }).selectOption('standalone');
   await expect(pagination).toContainText('of 40');
   await page.getByRole('button', { name: 'Fewer filters' }).click();
-  await expect(page.getByRole('combobox', { name: 'Access policy' })).toBeHidden();
+  await expect(page.getByRole('combobox', { name: 'Membership type' })).toBeHidden();
   await page.getByRole('button', { name: 'Clear filters', exact: true }).click();
   const manage = table.getByRole('button', { name: 'Manage Member 001', exact: true });
   await manage.click();
@@ -359,7 +360,7 @@ test('120 migration candidates paginate with cross-page selections retained unti
   });
   await page.goto('/');
   await navigate(page, 'Migrate users');
-  const size = (await isCompactLayout(page)) ? 5 : 25;
+  const size = (await isCompactLayout(page)) ? 10 : 25;
   const table = page.getByRole('table');
   await expect(table.getByRole('row')).toHaveCount(size + 1);
   await page.screenshot({ path: info.outputPath('migration-120.png'), fullPage: true });
@@ -460,7 +461,6 @@ test('migration review defers history and closing it never accepts the migration
 }) => {
   await page.goto('/');
   await navigate(page, 'Migrate users');
-  await page.getByRole('checkbox', { name: 'Use saved Emby snapshot' }).uncheck();
   await page.getByRole('checkbox', { name: 'Select river', exact: true }).check();
   await page.getByRole('button', { name: 'Preview migration (1)', exact: true }).click();
   const review = page.getByRole('dialog', { name: 'Review your migration' });

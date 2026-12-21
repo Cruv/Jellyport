@@ -104,7 +104,6 @@ function page(custom?: Api, values = settings) {
           source_username: body.expected_source_username,
           accounts: body.accounts,
           warnings: [],
-          expires_at: '2026-10-20T16:00:00Z',
         };
       }
       if (path === '/api/accounts/clone')
@@ -389,7 +388,7 @@ describe('User directory and Discord organization', () => {
     const { requests } = page();
     await screen.findByText('Child');
     expect(screen.queryByRole('heading', { name: 'Discord organization roles' })).toBeNull();
-    expect(screen.queryByRole('combobox', { name: 'Access policy' })).toBeNull();
+    expect(screen.queryByRole('combobox', { name: 'Membership type' })).toBeNull();
     fireEvent.change(screen.getByLabelText('Search users'), { target: { value: 'Child' } });
     organization();
     await screen.findByLabelText('Emby-only role');
@@ -558,7 +557,7 @@ describe('User directory and Discord organization', () => {
     expect(screen.queryByText('Child')).toBeNull();
     fireEvent.change(screen.getByLabelText('Server presence'), { target: { value: 'all' } });
     fireEvent.click(screen.getByRole('button', { name: 'More filters' }));
-    fireEvent.change(screen.getByLabelText('Access policy'), {
+    fireEvent.change(screen.getByLabelText('Membership type'), {
       target: { value: 'complimentary' },
     });
     expect(screen.getByText('@family_owner')).toBeTruthy();
@@ -620,7 +619,6 @@ describe('User directory and Discord organization', () => {
           source_username: 'Child',
           accounts: [{ username: 'ReviewedChild', family: false }],
           warnings: ['Some client-specific preferences cannot be copied.'],
-          expires_at: '2026-10-20T16:00:00Z',
         };
       throw new Error(`Unexpected request ${path}`);
     }) as Api;
@@ -651,7 +649,6 @@ describe('User directory and Discord organization', () => {
           source_username: 'Child',
           accounts: [{ username: 'NewChild', family: false }],
           warnings: [],
-          expires_at: '2026-10-20T16:00:00Z',
         };
       if (path === '/api/accounts/clone')
         return await new Promise((_, reject) => {
@@ -1320,6 +1317,76 @@ describe('User directory and Discord organization', () => {
     ]);
   });
 
+  it('names every account before accepting a household disable and discards cancelled reviews', async () => {
+    const accepts: unknown[] = [];
+    let reviews = 0;
+    const accounts = (['jellyfin', 'emby'] as const).flatMap((kind) =>
+      [1, 2, 3].map((slot) => ({
+        kind,
+        user_id: kind + slot,
+        username: 'Crew' + slot,
+        slot,
+        disabled: false,
+        eligible: true,
+      })),
+    );
+    const household = {
+      ...users[0]!,
+      discord_username: 'crew_owner',
+      account_limit: 3,
+      family: false,
+      access_mode: 'subscription',
+      ...Object.fromEntries(
+        ['jellyfin', 'emby'].map((kind) => [
+          kind,
+          accounts
+            .filter((account) => account.kind === kind)
+            .map((account) => ({
+              id: account.user_id,
+              name: account.username,
+              disabled: false,
+              protected: false,
+            })),
+        ]),
+      ),
+    };
+    const api = vi.fn(async (path: string, options?: ApiOptions) => {
+      if (path === '/api/user-directory') return { users: [household] };
+      if (path === '/api/accounts/access/review')
+        return {
+          accounts,
+          disabled: true,
+          account_limit: 3,
+          review_token: `household-${++reviews}`,
+        };
+      if (path === '/api/accounts/access/accept') {
+        accepts.push(options?.body);
+        return { disabled: true, changed: 6 };
+      }
+      throw new Error(`Unexpected request ${path}`);
+    }) as Api;
+    page(api);
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage Crew1' }));
+    const workspace = screen.getByRole('dialog', { name: 'Manage @crew_owner' });
+    expect(workspace.textContent).not.toContain(discordId);
+    async function preview() {
+      fireEvent.click(within(workspace).getByRole('button', { name: 'Disable household' }));
+      return screen.findByRole('dialog', { name: 'Disable household access?' });
+    }
+    const warning = await preview();
+    const list = within(warning).getByRole('list', { name: 'Accounts to disable' });
+    expect(within(list).getAllByRole('listitem')).toHaveLength(6);
+    for (const account of accounts)
+      expect(list.textContent).toContain(
+        `${account.kind === 'emby' ? 'Emby' : 'Jellyfin'}: ${account.username}`,
+      );
+    fireEvent.click(within(warning).getByRole('button', { name: 'Cancel' }));
+    const reviewedAgain = await preview();
+    expect(accepts).toEqual([]);
+    fireEvent.click(within(reviewedAgain).getByRole('button', { name: 'Confirm disable' }));
+    await waitFor(() => expect(accepts).toEqual([{ review_token: 'household-2' }]));
+  });
+
   it('binds a reduced household enable to a warning and its exact accepted review', async () => {
     const requests: { path: string; options?: ApiOptions }[] = [];
     const household: DirectoryUser = {
@@ -1386,7 +1453,7 @@ describe('User directory and Discord organization', () => {
     expect(within(excluded).getAllByRole('listitem')).toHaveLength(1);
     for (const { username, eligible: included } of reviewed.accounts)
       expect(within(included ? eligible : excluded).getByText(new RegExp(username))).toBeTruthy();
-    expect(excluded.textContent).toContain('Slot 2 · Over the account limit');
+    expect(excluded.textContent).toContain('Account 2 · Over the account limit');
     expect(requests.filter((request) => request.options?.method)).toEqual([
       {
         path: '/api/accounts/access/review',

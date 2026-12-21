@@ -4,7 +4,7 @@ Open **Migrate users**. Choose **Sync & cutover** on a migrated account or selec
 
 - **Enable daily sync** keeps copying new plays and, if included in the original migration, favorites. **Pause daily sync** stops future scheduled runs. **Sync now** makes one pass. A repeat sync uses the saved history preference of the original migration.
 - **Cut over to Jellyfin** queues a final live read of Emby, even if normal sync uses a saved backup. Jellyport checks the selected Jellyfin account and reads its history back before turning off access to that Emby account. Check the roster for the cutover result. Open Activity to inspect the sync. A covered migration can have skipped titles. Resolve any remaining gaps you care about before cutover.
-- **Re-enable Emby** reverses a confirmed cutover while access is still allowed. It does not erase Jellyfin activity. A separate administrator access change takes precedence.
+- On the completed row, **Undo** then **Re-enable Emby** reverses a confirmed cutover while access is still allowed. It does not erase Jellyfin activity. A separate administrator access change takes precedence.
 
 After a successful change, Jellyport sends the confirmed owner a private Discord notice with the Jellyfin sign-in address. An unlinked account has no recipient. The roster shows when you need to contact a linked member yourself. No password is sent.
 
@@ -16,4 +16,4 @@ The final read and the Emby change run on separate servers. Activity after the l
 
 Only previously verified account pairs qualify. Unlinked pairs can sync. For linked accounts both sides must still belong to the same confirmed owner and slot. Replacing a server or account, losing authority or a pending account recovery stops automatic work. Cutover excludes Family accounts, administrators and the Jellyfin template. A sync never provisions an account, changes its owner or issues credentials.
 
-Daily sync is opt-in per account. Every five minutes, an idle worker scans a rotating page of up to 128 encrypted records and admits up to three due accounts. The next attempt waits at least a day. A busy server, playback pacing and a large queue can delay a pass. Scheduled work pauses during cutover. Each sync uses the same [source limits](performance-safety.md) and [addition-only history rules](migration-capabilities.md) as a manual migration.
+Daily sync starts automatically for new verified account pairs. Existing choices, including paused accounts, stay as saved. Every five minutes, an idle worker scans a rotating page of up to 128 encrypted records and admits up to three due accounts. The next attempt waits at least a day. A busy server, playback pacing and a large queue can delay a pass. Scheduled work pauses during cutover. Each sync uses the same [source limits](performance-safety.md) and [addition-only history rules](migration-capabilities.md) as a manual migration.

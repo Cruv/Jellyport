@@ -92,10 +92,10 @@ export default function BotMessageHistoryPanel({ jobId, api }: { jobId: string; 
             aria-label={`Message for ${message.account_username}`}
           >
             <strong>
-              {message.account_username} · Slot {message.membership_slot}
+              {message.account_username} · Account {message.membership_slot}
             </strong>
             <p className="section-note">
-              {message.recipient_username ? `@${message.recipient_username}` : message.recipient_id}
+              {message.recipient_username ? `@${message.recipient_username}` : 'Discord member'}
               {label && ` · ${label}`} · {date(message.sent_at || message.created_at)}
             </p>
           </article>

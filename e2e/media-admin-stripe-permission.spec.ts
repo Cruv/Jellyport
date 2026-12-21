@@ -187,7 +187,6 @@ test('a cached Stripe connection cannot grant new access after losing invoice pe
     if (touch) await control.tap();
     else await control.click();
   };
-  await page.getByRole('checkbox', { name: 'Use saved Emby snapshot', exact: true }).uncheck();
   for (const name of ['media_crew', 'media_crew_2'])
     await page.getByRole('checkbox', { name: `Select ${name}`, exact: true }).check();
   await activate(page.getByRole('button', { name: 'Preview migration (2)', exact: true }));

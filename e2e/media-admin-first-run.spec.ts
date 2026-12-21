@@ -52,6 +52,11 @@ test('first run pairs Jellyfin, connects Emby, approves a library path and migra
   await expect(report).not.toContainText('Needs review');
   const jobs = fresh.app.jellyport.store.jobs();
   expect(jobs).toHaveLength(1);
+  await expect(report).not.toContainText(jobs[0]!.id);
+  await expect(report).not.toContainText(
+    /Technical details|Operation timing|Discord delivery|View bot messages/,
+  );
+  await expect(page.getByRole('checkbox', { name: 'Use saved Emby snapshot' })).toHaveCount(0);
   expect(jobs[0]!.results[0]!.migration_outcome?.execution).toBe('verified');
   const alex = fresh.servers.users.jellyfin.find((user) => user.Name === 'alex');
   expect(alex?.Id).toBeTruthy();

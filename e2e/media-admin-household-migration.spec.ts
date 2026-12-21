@@ -65,7 +65,6 @@ for (const subscriptionSource of ['stripe', 'trusted_messages'] as const)
       if (path === '/api/migrations') accepted.push(request.postDataJSON());
     });
     await page.goto('/#/migrate');
-    await page.getByRole('checkbox', { name: 'Use saved Emby snapshot', exact: true }).uncheck();
     for (const name of ['alex', 'river', 'sam'])
       await page.getByRole('checkbox', { name: `Select ${name}`, exact: true }).check();
     await page.getByRole('button', { name: 'Preview migration (3)', exact: true }).click();
@@ -198,7 +197,6 @@ test('differently named migration accounts can be explicitly grouped under one D
       accepted.push(request.postDataJSON());
   });
   await page.goto('/#/migrate');
-  await page.getByRole('checkbox', { name: 'Use saved Emby snapshot', exact: true }).uncheck();
   await page.getByRole('checkbox', { name: 'Select alex', exact: true }).check();
   await page.getByRole('checkbox', { name: 'Select river', exact: true }).check();
   await page.getByRole('button', { name: 'Preview migration (2)', exact: true }).click();
@@ -275,9 +273,18 @@ test('differently named migration accounts can be explicitly grouped under one D
     const lookup = page.waitForRequest(
       (request) => new URL(request.url()).pathname === `/api/jobs/receipts/${receipt}`,
     );
+    const opened = page.waitForResponse(
+      (response) =>
+        response.request().method() === 'GET' &&
+        new URL(response.url()).pathname === '/api/jobs/' + id,
+    );
     await page.getByRole('button', { name: 'Find operation', exact: true }).click();
     await lookup;
-    await expect(page.getByRole('dialog').getByText(id, { exact: true })).toBeVisible();
+    const details = await (await opened).json();
+    expect(details.id).toBe(id);
+    const report = page.getByRole('dialog', { name: 'Migration details' });
+    await expect(report).toBeVisible();
+    await expect(report).not.toContainText(id);
   } finally {
     releaseHistory();
   }
@@ -397,7 +404,6 @@ test('a differently named Jellyfin destination survives draft reload without ado
       accepted.push(request.postDataJSON());
   });
   await page.goto('/#/migrate');
-  await page.getByRole('checkbox', { name: 'Use saved Emby snapshot', exact: true }).uncheck();
   for (const name of ['alex', 'river', 'sam'])
     await page.getByRole('checkbox', { name: `Select ${name}`, exact: true }).check();
   await page.getByRole('button', { name: 'Preview migration (3)', exact: true }).click();
@@ -521,7 +527,6 @@ test('cancellation and resume preserve a preapproved complimentary household', a
     store.settings(),
   );
   await page.goto('/#/migrate');
-  await page.getByRole('checkbox', { name: 'Use saved Emby snapshot', exact: true }).uncheck();
   for (const name of ['alex', 'river', 'sam'])
     await page.getByRole('checkbox', { name: `Select ${name}`, exact: true }).check();
   await page.getByRole('button', { name: 'Preview migration (3)' }).click();

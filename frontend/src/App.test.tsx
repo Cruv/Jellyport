@@ -1036,7 +1036,7 @@ describe('React account safeguards', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Memberships' }));
     await screen.findByRole('heading', { name: 'Memberships', level: 1 });
     fireEvent.click(screen.getByRole('tab', { name: /^Events/ }));
-    fireEvent.click(screen.getByRole('button', { name: 'Review' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Review' }));
     const dialog = await screen.findByRole('dialog');
     fireEvent.click(within(dialog).getByRole('button', { name: /Apply/ }));
     await screen.findByText(
@@ -1277,6 +1277,10 @@ describe('React account safeguards', () => {
   });
   it('restores nested Settings tabs and preserves unsaved fields through Back and Forward', async () => {
     window.history.replaceState(null, '', '#/settings/media/jellyfin');
+    responses['/api/settings'] = {
+      ...(responses['/api/settings'] as object),
+      jellyfin_public_url: 'https://watch.example.test',
+    };
     const view = render(<App />);
     await screen.findByRole('heading', { name: 'Settings', level: 1 });
     expect(screen.getByRole('tab', { name: 'Jellyfin' }).getAttribute('aria-selected')).toBe(
@@ -1327,7 +1331,7 @@ describe('React account safeguards', () => {
       screen.getByRole('tab', { name: 'Passwords & messages' }).getAttribute('aria-selected'),
     ).toBe('true');
     expect((document.querySelector('#setting-jellyfin_public_url') as HTMLInputElement).value).toBe(
-      '',
+      'https://watch.example.test',
     );
     expect(
       requests.filter((request) => request.options?.method && request.options.method !== 'GET'),
@@ -1364,6 +1368,18 @@ describe('React account safeguards', () => {
     ).toEqual(['/api/login']);
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
+  });
+  it('hides the snapshot choice and readiness banner when no source exists', async () => {
+    responses['/api/source-snapshots'] = {
+      ...(responses['/api/source-snapshots'] as SourceSnapshotStatus),
+      configured: false,
+      available: false,
+    };
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Migrate users' }));
+    await screen.findByText('Emby users');
+    await waitFor(() => expect(screen.queryByLabelText('Use saved Emby snapshot')).toBeNull());
+    expect(screen.queryByText('Ready to continue')).toBeNull();
   });
   it('defaults plugin migrations to saved history even before any backup has been imported', async () => {
     prepareRunningPreview();
@@ -1866,6 +1882,7 @@ describe('React account safeguards', () => {
       ),
     ).toEqual({
       username: 'alex.actual',
+      expected_discord_username: 'alex.actual',
       discord_user_id: '123456789012345678',
     });
   });
@@ -1901,12 +1918,37 @@ describe('React account safeguards', () => {
     };
     return { member, username, form, submit, select, reviewed, create };
   }
+  it('keeps the selected unpaid member visible and blocks creation with either username', async () => {
+    const message =
+      'Verify @river.actual’s paid tier, Verified Crewmember and Blackbeard ToS in Discord.';
+    responses['/api/accounts/review'] = { detail: message };
+    statuses['/api/accounts/review'] = 400;
+    const { member, username, form, submit, select } = await openDiscordCreation();
+    await select();
+    for (const value of [member.username, 'RiverGuest']) {
+      if (username.value !== value) fireEvent.change(username, { target: { value } });
+      await within(form).findByText(message);
+      const review = requests.filter(({ path }) => path === '/api/accounts/review').at(-1);
+      expect(JSON.parse(String(review?.options?.body))).toEqual({
+        username: value,
+        expected_discord_username: member.username,
+        discord_user_id: member.id,
+      });
+      expect(submit.disabled).toBe(true);
+      fireEvent.submit(form);
+      expect(requests.some(({ path }) => path === '/api/accounts')).toBe(false);
+    }
+  });
   it('requires a fresh review for a custom Jellyfin name and keeps the selected Discord identity', async () => {
     const { member, username, form, submit, select, reviewed, create } =
       await openDiscordCreation();
     await select();
     expect(username.readOnly).toBe(false);
-    expect(await reviewed()).toEqual({ username: member.username, discord_user_id: member.id });
+    expect(await reviewed()).toEqual({
+      username: member.username,
+      discord_user_id: member.id,
+      expected_discord_username: member.username,
+    });
     fireEvent.change(username, { target: { value: 'RiverGuest' } });
     expect(submit.disabled).toBe(true);
     fireEvent.submit(form);
@@ -2118,6 +2160,9 @@ describe('React account safeguards', () => {
     render(<App />);
     fireEvent.click(await screen.findByRole('button', { name: /^Review$/ }));
     const dialog = await screen.findByRole('dialog', { name: 'Process subscription' });
+    expect(dialog.textContent).toContain(event.username);
+    expect(dialog.textContent).not.toContain(event.discord_user_id);
+    expect(dialog.textContent).not.toContain(event.source);
     expect(within(dialog).getByText('Apply this member’s subscription allowance.')).toBeTruthy();
     expect(
       within(dialog).getByText(/Emby-only and Discord-only members do not need a Jellyfin account/),
@@ -2203,7 +2248,7 @@ describe('React account safeguards', () => {
     const tier = await screen.findByRole('combobox', { name: 'Membership tier' });
     expect(tier).toHaveProperty('value', 'sloop');
     expect(tier).toHaveProperty('disabled', true);
-    expect(screen.getByRole('combobox', { name: 'Access policy' })).toHaveProperty(
+    expect(screen.getByRole('combobox', { name: 'Membership type' })).toHaveProperty(
       'disabled',
       true,
     );
@@ -2254,7 +2299,7 @@ describe('React account safeguards', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Memberships' }));
     await screen.findByRole('heading', { name: 'Memberships', level: 1 });
     fireEvent.click(screen.getByRole('tab', { name: /^Events/ }));
-    fireEvent.click(screen.getByRole('button', { name: 'Review' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Review' }));
     const dialog = await screen.findByRole('dialog');
     expect(
       within(dialog).getByText(
@@ -3046,7 +3091,7 @@ describe('React account safeguards', () => {
       })),
     );
   });
-  it('shows combined, review, accepted, and preparation timing for the job', async () => {
+  it('keeps timing measurements off the account report', async () => {
     responses['/api/jobs/job-1'] = {
       ...job,
       kind: 'migrate',
@@ -3062,16 +3107,12 @@ describe('React account safeguards', () => {
       },
     };
     const dialog = await openJob();
-    expect(
-      within(dialog).getByText(
-        'Combined migration elapsed: 101.5 seconds · review build: 11.5 seconds · accepted migration: 90.0 seconds · preparation/queue: 2.0 seconds',
-      ),
-    ).toBeTruthy();
+    expect(within(dialog).queryByText(/Combined migration elapsed|Operation timing/)).toBeNull();
   });
-  it('shows accepted timing when there is no recorded review or queue timing', async () => {
+  it('omits diagnostics for legacy reports without review timing', async () => {
     responses['/api/jobs/job-1'] = { ...job, kind: 'migrate', elapsed_ms: 90000 };
     const dialog = await openJob();
-    expect(within(dialog).getByText('Accepted migration elapsed: 90.0 seconds')).toBeTruthy();
+    expect(within(dialog).queryByText(/Accepted migration elapsed/)).toBeNull();
     expect(within(dialog).queryByText(/Combined migration elapsed/)).toBeNull();
     expect(within(dialog).queryByText(/preparation\/queue/i)).toBeNull();
   });
@@ -3644,9 +3685,7 @@ describe('React account safeguards', () => {
     expect(within(dialog).getByText('2 item updates')).toBeTruthy();
     expect(within(dialog).getByText('3 source favorites')).toBeTruthy();
     expect(within(dialog).getByText('2 favorites added')).toBeTruthy();
-    expect(
-      within(dialog).getByText(/Played-status and favorites write requests: 2 attempted/),
-    ).toBeTruthy();
+    expect(within(dialog).queryByText(/Played-status and favorites write requests/)).toBeNull();
     expect(
       within(dialog).getByText(/Independent played-status and favorites verification: 3 verified/),
     ).toBeTruthy();
@@ -3672,7 +3711,7 @@ describe('React account safeguards', () => {
     expect(within(coverage).getByText('99.6% matched')).toBeTruthy();
     expect(coverage.textContent).toContain('2,978 of 2,991 identifiable source items');
     expect(coverage.textContent).toContain('545 saved history entries without a media match.');
-    expect(within(dialog).getByText(/37 attempted · 37 succeeded · 0 failed/)).toBeTruthy();
+    expect(within(dialog).queryByText(/37 attempted · 37 succeeded · 0 failed/)).toBeNull();
     expect(
       within(dialog).getByText(/Independent played-status verification: 2,976 verified/),
     ).toBeTruthy();
@@ -3806,7 +3845,7 @@ describe('React account safeguards', () => {
     expect(ui.queryByText('Check Jellyfin connection')).toBeNull();
   });
 
-  it('puts skipped history first and keeps backup and timing details collapsed', async () => {
+  it('puts skipped history first with no operation ID, empty Discord section or diagnostic panels', async () => {
     const blocked = verifiedHistoryMigration();
     blocked.migration_scope = 'played_favorites';
     blocked.elapsed_ms = 5_000;
@@ -3858,9 +3897,12 @@ describe('React account safeguards', () => {
     expect(ui.queryByText(/882 mismatched|882 failed|openapi\.json|200 items/i)).toBeNull();
     expect(ui.getAllByText('19 saved history entries without a media match.')).toHaveLength(1);
     expect(ui.getByText('99.9% matched')).toBeTruthy();
-    expect(ui.getByText('Technical details').closest('details')?.open).toBe(false);
-    expect(ui.getByText('Operation timing').closest('details')?.open).toBe(false);
-    expect(ui.getByText(/Account work:/).closest('details')?.open).toBe(false);
+    expect(ui.queryByText('Technical details')).toBeNull();
+    expect(ui.queryByText('Operation timing')).toBeNull();
+    expect(ui.queryByText(/Account work:/)).toBeNull();
+    expect(ui.queryByText(blocked.id)).toBeNull();
+    expect(ui.queryByText('Discord delivery')).toBeNull();
+    expect(requests.some((r) => r.path.endsWith('/messages'))).toBe(false);
     expect(blocked).toEqual(before);
   });
 
@@ -3963,18 +4005,8 @@ describe('React account safeguards', () => {
     expect(within(dialog).queryByText('Review user mappings')).toBeNull();
     expect(within(dialog).getByText('12 failed updates')).toBeTruthy();
     expect(
-      within(dialog).getByText(
-        /Progress checkpoints: 4 persisted · 0.1 seconds total · 0.1 seconds slowest/,
-      ),
-    ).toBeTruthy();
-    expect(
-      within(dialog).getByText(/100 attempted · 88 succeeded · 12 failed · peak 4 in flight/),
-    ).toBeTruthy();
-    expect(
-      within(dialog).getByText(
-        /Cumulative request time: 2.0 seconds; slowest request: 0.9 seconds/,
-      ),
-    ).toBeTruthy();
+      within(dialog).queryByText(/Progress checkpoints|Cumulative request time|peak 4 in flight/),
+    ).toBeNull();
     const failures = within(dialog).getByText('Failed played updates (12)').closest('details')!;
     fireEvent.click(within(failures).getByText('Failed played updates (12)'));
     expect(within(failures).getByText('target-404')).toBeTruthy();

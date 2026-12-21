@@ -151,6 +151,15 @@ test('household access changes both servers and warns before restoring a lower t
   const disable = workspace.getByRole('button', { name: 'Disable household', exact: true });
   await expect(disable).toBeInViewport({ ratio: 1 });
   await disable.click();
+  const impact = page.getByRole('dialog', { name: 'Disable household access?', exact: true });
+  const affected = impact.getByRole('list', { name: 'Accounts to disable', exact: true });
+  await expect(affected.getByRole('listitem')).toHaveCount(4);
+  for (const { kind, username } of accountDetails)
+    await expect(affected).toContainText((kind === 'emby' ? 'Emby' : 'Jellyfin') + ': ' + username);
+  await expectContainedLayout(page);
+  expect(mutations).toEqual([accept]);
+  expect(admin.writes).toHaveLength(4);
+  await impact.getByRole('button', { name: 'Confirm disable', exact: true }).click();
   await expect(workspace).toHaveCount(0);
   expect(mutations).toEqual([accept, accept]);
   expect(admin.writes.slice(4)).toHaveLength(4);
@@ -179,7 +188,7 @@ test('household access changes both servers and warns before restoring a lower t
       (slot === 1 ? allowed : excluded)
         .getByRole('listitem')
         .filter({ has: page.getByText(accountLabel, { exact: true }) }),
-    ).toContainText(slot === 1 ? 'Slot 1' : 'Slot 2 · Over the account limit');
+    ).toContainText(slot === 1 ? 'Account 1' : 'Account 2 · Over the account limit');
   }
   expect(mutations).toEqual([accept, accept]);
   expect(admin.writes).toHaveLength(8);
@@ -418,6 +427,12 @@ test('a Jellyfin owner linked on the migration plan is reused in Manage without 
   await page.screenshot({ path: info.outputPath('confirmed-owner-reused-viewport.png') });
   await page.screenshot({ path: info.outputPath('confirmed-owner-reused.png'), fullPage: true });
   await workspace.getByRole('button', { name: 'Disable household', exact: true }).click();
+  const impact = page.getByRole('dialog', { name: 'Disable household access?', exact: true });
+  await expect(
+    impact.getByRole('list', { name: 'Accounts to disable', exact: true }),
+  ).toContainText('Jellyfin: other_member');
+  expect(admin.writes).toEqual([]);
+  await impact.getByRole('button', { name: 'Confirm disable', exact: true }).click();
   await expect(workspace).toHaveCount(0);
   expect(mutations.filter((value) => value === 'POST /api/identity-review/apply')).toHaveLength(1);
   expect(mutations.filter((value) => value === 'POST /api/accounts/access/accept')).toHaveLength(1);

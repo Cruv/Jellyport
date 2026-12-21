@@ -128,6 +128,8 @@ it('skips optional links without removing confirmed assignments or touching prot
   fireEvent.click(screen.getByRole('button', { name: 'Skip optional links' }));
   expect(values().get('source')).toBe('');
   expect(values().get('fixed')).toBe('222222222222222222');
+  expect(document.body.textContent).not.toContain('222222222222222222');
+  expect(document.body.textContent).toContain('Linked Discord member');
   expect(values().has('protected')).toBe(false);
   expect(start.disabled).toBe(false);
 });

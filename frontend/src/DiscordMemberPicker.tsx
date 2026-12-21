@@ -149,7 +149,6 @@ export default function DiscordMemberPicker({
               onFocus={() => setSearchEnabled(true)}
               placeholder="Search username or server nickname"
               autoComplete="off"
-              aria-describedby={`${fieldId}-help`}
             />
             <button
               type="button"
@@ -163,10 +162,6 @@ export default function DiscordMemberPicker({
               Search
             </button>
           </div>
-          <small id={`${fieldId}-help`}>
-            Search your Discord server, then select the member. Their actual @username identifies
-            the account; their Discord ID is filled in automatically.
-          </small>
           {loading && <small role="status">Searching Discord members…</small>}
           {error && (
             <div className="error-block" role="alert">

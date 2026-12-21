@@ -4,7 +4,7 @@ This optional mode is off by default. Members cannot request, retrieve, regenera
 
 ## Trigger and delivery
 
-In **Settings → Automation**, select MEE6 paid roles as the subscription authority. Pick the two required roles and one separate role for each supported paid tier. Turn on **Create Jellyfin accounts and DM login details** and save. Use a default Jellyfin account role or template.
+Open **Discord** during first setup or **Settings → Discord → Connection**. Choose your server and confirm the two required roles and each paid tier. Jellyport suggests unique matches by role name. In Settings, select **MEE6 paid roles** if necessary. Supply the Jellyfin address members use when prompted. Turn on **Create Jellyfin accounts and DM login details** and save once. Set a default Jellyfin account role or template before provisioning.
 
 The configured paid role is the payment evidence. MEE6 verifies payment upstream. Discord reports the roles held by a member and does not prove who assigned each role. Restrict assignment of the paid roles to MEE6 and trusted administrators. Anyone able to grant those roles can assert payment. There is no second Stripe lookup or dependency on a message in a channel.
 
@@ -16,7 +16,7 @@ Jellyport looks up the member in the configured server and requires every role b
 
 The roles can arrive in any order. Jellyport reads the current member list at connection, on reconnect, when you enable automation, after member changes and every five minutes. The first complete list puts people who already qualify together under **Memberships**. Use **Approve and welcome** once. New purchases then need no administrator action. A conflicting tier or a name already in use appears in **Memberships → Events**.
 
-**Automatically disable expired memberships** applies to the household when the member leaves or loses a required role. A conflicting tier requires review. A failed or incomplete list changes no accounts. A pass affecting two or more households and at least a quarter of active paid households waits for one approval. Changes to that list invalidate the approval. Family and complimentary access are exempt. Returning paid roles allow the administrator to restore covered access without automatically undoing individual disables.
+**Automatically disable expired memberships** applies to the household when the member leaves or loses a required role. On a downgrade, only accounts beyond the remaining allowance lose access. A conflicting tier requires review. A failed or incomplete list changes no accounts. A pass affecting two or more households and at least a quarter of active paid households waits for one approval. Changes to that list invalidate the approval. Family and complimentary access are exempt. Returning paid roles allow the administrator to restore covered access without automatically undoing individual disables.
 
 Recheck payment and the three roles before provisioning and again before sending the onboarding DM. Use the approved allowance and existing account naming settings. Existing accounts retain passwords. Send the generated password only for a new account, along with its username, Jellyfin address and existing configured instructions for changing it.
 

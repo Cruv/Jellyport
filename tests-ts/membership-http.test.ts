@@ -146,6 +146,62 @@ afterEach(async () => {
 });
 
 describe('administrator membership HTTP endpoints', () => {
+  it.each(['unchanged', 'permissions lost', 'member changed', 'signed out'])(
+    'revalidates a paused organization review at approval (%s)',
+    async (scenario) => {
+      const { app, headers } = await fixture();
+      const { store, service } = app.jellyport;
+      const role = '313131';
+      store.saveSettings({ ...store.settings(), discord_jellyfin_role_id: role });
+      store.saveLink(owner, 'river', 'j-river');
+      let allowed = true;
+      let username = 'river';
+      const write = vi.fn();
+      service.bot!.listTagRoles = async () => ({
+        can_manage_roles: allowed,
+        roles: [{ id: role, name: 'Jellyfin', manageable: allowed }],
+      });
+      service.bot!.memberTagState = async (id) => ({ id, username, roles: [] });
+      service.bot!.updateTagRoles = async (id, add, remove, guard) => {
+        if (scenario === 'signed out')
+          await app.inject({ method: 'POST', url: '/api/logout', headers });
+        guard?.();
+        write(id, add, remove);
+      };
+      const review = await app.inject({
+        method: 'POST',
+        url: '/api/discord/tags/preview',
+        headers,
+        payload: {},
+      });
+      expect(review.statusCode).toBe(200);
+      expect(review.json().changes).toEqual([
+        { discord_user_id: owner, username, add: [role], remove: [] },
+      ]);
+      if (scenario === 'permissions lost') allowed = false;
+      if (scenario === 'member changed') username = 'renamed';
+      const now = Date.now();
+      vi.spyOn(Date, 'now').mockReturnValue(now + 11 * 60_000);
+      const apply = () =>
+        app.inject({
+          method: 'POST',
+          url: '/api/discord/tags/apply',
+          headers,
+          payload: { token: review.json().token },
+        });
+      const result = await apply();
+      if (scenario === 'signed out') {
+        expect(result.statusCode).toBe(401);
+      } else {
+        expect(result.statusCode).toBe(scenario === 'unchanged' ? 200 : 400);
+        expect((await apply()).statusCode).toBe(400);
+      }
+      if (scenario === 'unchanged')
+        expect(write).toHaveBeenCalledExactlyOnceWith(owner, [role], []);
+      else expect(write).not.toHaveBeenCalled();
+    },
+  );
+
   it('recovers the original membership job after the review has been consumed', async () => {
     const { app, headers, servers } = await fixture();
     const reviewed = await app.inject({

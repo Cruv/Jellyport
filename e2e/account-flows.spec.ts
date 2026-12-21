@@ -119,7 +119,6 @@ test('explicit approval runs a played-status and favorites migration through the
 }) => {
   await page.goto('/');
   await navigate(page, 'Migrate users');
-  await page.getByRole('checkbox', { name: 'Use saved Emby snapshot' }).uncheck();
   await page.getByRole('checkbox', { name: 'Select river', exact: true }).check();
   await page.getByRole('button', { name: 'Preview migration (1)', exact: true }).click();
   const review = page.getByRole('dialog', { name: 'Review your migration' });

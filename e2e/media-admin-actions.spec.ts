@@ -1,3 +1,4 @@
+import { discordAuthority } from '../server/discord-authority';
 import { test as base, type Page } from '@playwright/test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -83,6 +84,8 @@ async function prepare(admin: AdminFixture) {
   });
   for (const source of admin.servers.users.emby)
     source.Policy = { IsAdministrator: false, IsDisabled: false };
+  const authority = discordAuthority(store.settings());
+  service.bot!.authority = () => authority;
   const bot = service.bot!;
   const members = [
     { id: paidOwner, username: 'crew_owner' },
@@ -183,7 +186,7 @@ const demo = base.extend<{ isolated: { app: JellyportApp; url: string } }>({
 
 async function migrate(page: Page) {
   await navigate(page, 'Migrate users');
-  await expect(page.getByRole('checkbox', { name: 'Use saved Emby snapshot' })).not.toBeChecked();
+  await expect(page.getByRole('checkbox', { name: 'Use saved Emby snapshot' })).toHaveCount(0);
   for (const username of ['alex', 'sam'])
     await page.getByRole('checkbox', { name: 'Select ' + username, exact: true }).check();
   await page.getByRole('button', { name: 'Preview migration (2)' }).click();

@@ -2,7 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import type { Api, Notify } from './types';
 
 type Action = 'welcome' | 'disable';
-type Reviews = Record<Action, { revision: string; members: Array<{ username: string }> }>;
+type Reviews = Record<
+  Action,
+  { revision: string; members: Array<{ username: string; excluded?: string[] }> }
+>;
 
 export function RoleApprovals({
   api,
@@ -61,6 +64,7 @@ export function RoleApprovals({
       {(['welcome', 'disable'] as const).map((action) => {
         const members = rows?.[action]?.members;
         if (!members?.length) return null;
+        const reduction = action === 'disable' && members.some((member) => member.excluded?.length);
         return (
           <div className="form-stack" key={action}>
             <strong>
@@ -69,9 +73,20 @@ export function RoleApprovals({
                 ? members.length === 1
                   ? 'already qualifies'
                   : 'already qualify'
-                : 'would lose access'}
+                : reduction
+                  ? 'would lose access to some accounts'
+                  : 'would lose access'}
             </strong>
-            <p>{members.map((member) => '@' + member.username).join(', ')}</p>
+            <p>
+              {members
+                .map(
+                  (member) =>
+                    '@' +
+                    member.username +
+                    (member.excluded?.length ? ' (' + member.excluded.join(', ') + ')' : ''),
+                )
+                .join(', ')}
+            </p>
             <div>
               <button
                 type="button"
@@ -79,7 +94,11 @@ export function RoleApprovals({
                 className="btn btn-primary"
                 onClick={() => void approve(action)}
               >
-                {action === 'welcome' ? 'Approve and welcome' : 'Approve household disables'}
+                {action === 'welcome'
+                  ? 'Approve and welcome'
+                  : reduction
+                    ? 'Approve access changes'
+                    : 'Approve household disables'}
               </button>
             </div>
           </div>

@@ -117,7 +117,6 @@ describe('private reviewed account cloning HTTP API', () => {
       source_username: 'river',
       accounts: input().accounts,
       warnings: expect.any(Array),
-      expires_at: expect.any(String),
     });
     expect(JSON.stringify(response)).not.toMatch(
       /password|token|parameters|synthetic-service-key|userData|server_id/,
@@ -170,17 +169,26 @@ describe('private reviewed account cloning HTTP API', () => {
     expect((await post('/api/accounts/clone', { review_id: reviewed.id })).statusCode).toBe(400);
     expect(servers.users.jellyfin).toHaveLength(2);
   });
-  it('expires a review after ten minutes without keeping a background job', async () => {
-    const reviewed = await review();
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(reviewed.expires_at) + 1);
-    try {
-      expect((await post('/api/accounts/clone', { review_id: reviewed.id })).statusCode).toBe(400);
-      expect((await app.inject({ url: '/api/jobs', headers })).json().jobs).toEqual([]);
-      expect(servers.users.jellyfin).toHaveLength(2);
-    } finally {
-      clock.mockRestore();
-    }
-  });
+  it.each(['unchanged', 'protected'])(
+    'revalidates a paused clone review at approval (%s)',
+    async (scenario) => {
+      const reviewed = await review();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 11 * 60_000);
+      try {
+        if (scenario === 'protected')
+          servers.users.jellyfin.find((user) => user.Id === 'j-river')!.Policy!.IsAdministrator =
+            true;
+        const accept = () => post('/api/accounts/clone', { review_id: reviewed.id });
+        const result = await accept();
+        expect(result.statusCode).toBe(scenario === 'unchanged' ? 202 : 400);
+        if (scenario === 'unchanged') await app.jellyport.service.jobTasks.get(result.json().id);
+        expect((await accept()).statusCode).toBe(400);
+        expect(servers.users.jellyfin).toHaveLength(scenario === 'unchanged' ? 4 : 2);
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
   it('replaces the previous review for the same administrator session', async () => {
     const old = await review();
     const latest = await review();

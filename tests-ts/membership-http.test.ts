@@ -580,7 +580,7 @@ describe('administrator membership HTTP endpoints', () => {
     expect(store.jobs()).toEqual([]);
   });
 
-  it('keeps unlinked accounts enabled for review and saves manual per-account family notes without Discord', async () => {
+  it('keeps independent accounts enabled without an alert and saves optional Family notes', async () => {
     const { app, headers, servers } = await fixture();
     app.jellyport.service.bot = null;
     const before = structuredClone(servers.users.jellyfin);
@@ -590,7 +590,7 @@ describe('administrator membership HTTP endpoints', () => {
       .users.find((value: { jellyfin: Array<{ id: string }> }) =>
         value.jellyfin.some((user) => user.id === 'j-river'),
       );
-    expect(row).toMatchObject({ discord_user_id: null, family: false, requires_review: true });
+    expect(row).toMatchObject({ discord_user_id: null, family: false, requires_review: false });
     expect(servers.users.jellyfin).toEqual(before);
     const saved = await app.inject({
       method: 'POST',

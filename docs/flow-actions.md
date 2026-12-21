@@ -23,8 +23,21 @@ npm run test:e2e -- e2e/media-admin-actions.spec.ts
 
 The [action scenarios](../e2e/media-admin-actions.spec.ts) print counts, attach input categories and enforce profile limits. The same gestures run against the baseline synthetic providers and the extended demo. Each test starts a fresh server with temporary storage on loopback.
 
-To reproduce the original numbers, copy this Phase 0 spec into an isolated checkout of `bdc7d6b`, build that checkout and run only the baseline providers there.
+To reproduce the original numbers, copy the spec from the v0.34.0 tag into an isolated checkout of `bdc7d6b`, build that checkout and run only the baseline providers there.
 
 ```sh
 npm run test:e2e -- e2e/media-admin-actions.spec.ts --grep baseline
 ```
+
+## Single-page review
+
+The original baseline included two actions to identify and confirm an unlinked Stripe customer. To compare the same inputs with billing handled separately, the following run starts with the Crew customer already linked in both revisions. Neither account has a Discord owner or a destination yet.
+
+| Scenario | bdc7d6b desktop | bdc7d6b mobile | Phase 1 desktop | Phase 1 mobile |
+| --- | ---: | ---: | ---: | ---: |
+| Two Emby accounts, verified billing | 10 | 11 | 7 | 8 |
+| New subscriber | 4 | 5 | 4 | 5 |
+
+The seven desktop actions open Migrate, select two accounts, open the preview, fill the owner search, choose the member and start. The browser verifies the two exact links, delivery records and independent history results. The subscriber flow is unchanged. Mobile includes the navigation drawer.
+
+Run the current spec with the commands above. To reproduce the prelinked baseline on Node 24.22.3, take the v0.34.0 action spec in the isolated baseline checkout and add the current `stripe.linkCustomer` call at the end of `prepare`. Remove only the two customer checkboxes from the original `migrate` gestures. Run the baseline command above. All four profiles were measured on December 20, 2026. This comparison excludes establishing a billing link. A new unverified subscription cannot authorize an additional account.

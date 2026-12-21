@@ -128,6 +128,11 @@ async function prepare(admin: AdminFixture) {
     automation_enabled: false,
     price_tiers: [{ price_id: 'price_Crew', tier_id: 'brigantine' }],
   });
+  await stripe.linkCustomer({
+    customer_id: 'cus_Crew0',
+    discord_user_id: paidOwner,
+    expected_revision: stripe.status().revision,
+  });
   return delivered;
 }
 
@@ -185,13 +190,7 @@ async function migrate(page: Page) {
   const review = page.getByRole('dialog', { name: 'Review your migration' });
   await review.getByRole('searchbox', { name: 'Discord owner', exact: true }).fill('crew_owner');
   await review.getByRole('button', { name: 'Select @crew_owner' }).click();
-  await review.getByRole('button', { name: 'Next: Billing' }).click();
-  await review.getByRole('checkbox', { name: 'Stripe customer Synthetic crew owner' }).check();
-  await review
-    .getByRole('checkbox', { name: 'I confirm these Stripe customers belong to @crew_owner' })
-    .check();
-  await review.getByRole('button', { name: 'Next: Accounts' }).click();
-  await review.getByRole('button', { name: 'Next: Review' }).click();
+  await expect(review.getByRole('button', { name: /^Next:/ })).toHaveCount(0);
   await review.getByRole('button', { name: 'Start migration' }).click();
 }
 
@@ -208,7 +207,7 @@ for (const { name, owner, usernames, run, limit } of [
     owner: paidOwner,
     usernames: ['alex', 'sam'],
     run: migrate,
-    limit: 12,
+    limit: 7,
   },
   { name: 'New subscriber', owner: guestOwner, usernames: ['new_member'], run: create, limit: 4 },
 ]) {
@@ -240,7 +239,7 @@ for (const { name, owner, usernames, run, limit } of [
     await report(name, limit);
   }
 
-  test(`baseline administrator actions · ${name}`, async ({ page, admin }) => {
+  test(`prelinked administrator actions · ${name}`, async ({ page, admin }) => {
     const delivered = await prepare(admin);
     await measure(page, admin);
     expect(delivered.sort()).toEqual(usernames.map((username) => `${owner}:${username}`));

@@ -141,7 +141,27 @@ describe('reviewed household source accounts', () => {
     return service.getJob(job.id);
   }
   type Preview = Awaited<ReturnType<Service['preview']>>;
+  // Exercise the retained acceptance path for older numbered-account reviews.
   function accept(preview: Preview) {
+    const reviewed = Object.fromEntries(
+      preview.users.flatMap((user) => {
+        const proposed = user.suggested_owner;
+        return proposed
+          ? [
+              [
+                user.source_user_id,
+                {
+                  server_id: preview.source_server_id,
+                  source_username: user.source_username,
+                  discord_user_id: proposed.id,
+                  discord_username: proposed.username,
+                  slot: proposed.slot,
+                },
+              ],
+            ]
+          : [];
+      }),
+    );
     return service.migrateUsers(
       preview.users.map((user) => user.source_user_id),
       Object.fromEntries(
@@ -156,7 +176,7 @@ describe('reviewed household source accounts', () => {
       preview.source_snapshot_ids,
       undefined,
       preview.history_only_targets,
-      preview.household_targets,
+      reviewed,
     );
   }
   function acceptManual(
@@ -196,25 +216,15 @@ describe('reviewed household source accounts', () => {
       ]),
     ).toEqual([
       ['Jim', owner, 1, 'approved'],
-      ['Jim_2', owner, 2, 'numbered_suggestion'],
-      ['Jim_3', owner, 3, 'numbered_suggestion'],
+      ['Jim_2', null, undefined, undefined],
+      ['Jim_3', null, undefined, undefined],
     ]);
-    expect(preview.household_targets).toEqual({
-      'e-second': {
-        source_username: 'Jim_2',
-        discord_user_id: owner,
-        discord_username: 'Jim',
-        slot: 2,
-        server_id: 'demo-emby',
-      },
-      'e-third': {
-        source_username: 'Jim_3',
-        discord_user_id: owner,
-        discord_username: 'Jim',
-        slot: 3,
-        server_id: 'demo-emby',
-      },
-    });
+    expect(preview.household_targets).toBeUndefined();
+    expect(preview.users.map((user) => user.suggested_owner)).toEqual([
+      undefined,
+      { id: owner, username: 'Jim', slot: 2 },
+      { id: owner, username: 'Jim', slot: 3 },
+    ]);
     expect(service.mediaOwnerships.list(store.settings())).toHaveLength(1);
     expect(store.jobs()).toEqual([]);
     expect(create).not.toHaveBeenCalled();
@@ -226,17 +236,16 @@ describe('reviewed household source accounts', () => {
     bot.roster.members.push({ id: other, username: 'Jim_2', roles: [] });
     const preview = await service.preview(['e-second', 'e-third']);
     expect(preview.users[0]?.discord_user_id).toBeNull();
-    expect(preview.household_targets?.['e-second']).toBeUndefined();
-    expect(preview.household_targets?.['e-third']).toMatchObject({
-      discord_user_id: owner,
-      slot: 3,
-    });
+    expect(preview.users[0]?.suggested_owner).toEqual({ id: other, username: 'Jim_2', slot: 1 });
+    expect(preview.users[1]?.suggested_owner).toEqual({ id: owner, username: 'Jim', slot: 3 });
   });
 
   it('does not suggest household ownership from an incomplete roster', async () => {
     bot.roster.complete = false;
     const preview = await service.preview(['e-second', 'e-third']);
-    expect(preview.users.every((user) => user.discord_user_id === null)).toBe(true);
+    expect(
+      preview.users.every((user) => user.discord_user_id === null && !user.suggested_owner),
+    ).toBe(true);
     expect(preview.household_targets).toBeUndefined();
     expect(preview.owner_assignment_sources?.['e-second']).toEqual({
       source_username: 'Jim_2',
@@ -250,7 +259,9 @@ describe('reviewed household source accounts', () => {
     servers.users.emby[1]!.Name = 'Cartoon-Profile';
     bot.roster.complete = false;
     const preview = await service.preview(['e-base', 'e-second']);
-    expect(preview.users.every((user) => user.discord_user_id === null)).toBe(true);
+    expect(
+      preview.users.every((user) => user.discord_user_id === null && !user.suggested_owner),
+    ).toBe(true);
     expect(service.mediaOwnerships.list(store.settings())).toHaveLength(0);
     const job = await finish(await acceptManual(preview, { 'e-base': 1, 'e-second': 2 }));
     expect(job.status).toBe('completed');
@@ -505,11 +516,7 @@ describe('reviewed household source accounts', () => {
       account_name_aliases: ['{username}_{slot}'],
     });
     const preview = await service.preview(['e-second']);
-    expect(preview.household_targets?.['e-second']).toMatchObject({
-      source_username: 'Jim_2',
-      discord_user_id: owner,
-      slot: 2,
-    });
+    expect(preview.users[0]?.suggested_owner).toEqual({ id: owner, username: 'Jim', slot: 2 });
     const job = await finish(await accept(preview));
     expect(job.status).toBe('completed');
     expect(store.link(owner, 2)?.username).toBe('Jim_2');
@@ -640,5 +647,244 @@ describe('reviewed household source accounts', () => {
     await expect(accept(preview)).rejects.toThrow('suggested household owner changed');
     expect(create).not.toHaveBeenCalled();
     expect(bot.sendCredentials).not.toHaveBeenCalled();
+  });
+
+  function ownershipOnly(preview: Preview, choices: Record<string, [string, number]> = {}) {
+    const args: Parameters<Service['migrateUsers']> = [
+      preview.users.map((user) => user.source_user_id),
+      Object.fromEntries(Object.entries(choices).map(([source, [id]]) => [source, id])),
+      Object.fromEntries(preview.users.map((user) => [user.source_user_id, user.mapping_revision])),
+      preview.migration_scope,
+    ];
+    args[6] = preview.history_only_targets;
+    args[8] = Object.fromEntries(
+      Object.entries(choices)
+        .filter(
+          ([source]) =>
+            !preview.users.find((user) => user.source_user_id === source)?.discord_user_id,
+        )
+        .map(([source, [id, slot]]) => [
+          source,
+          { ...preview.owner_assignment_sources![source]!, discord_user_id: id, slot },
+        ]),
+    );
+    args[12] = Object.fromEntries(
+      preview.users.map((user) => [
+        user.source_user_id,
+        {
+          server_id: preview.destination_server_id,
+          target_user_id: user.target_user_id,
+          username: user.username,
+          source_username: user.source_username,
+        },
+      ]),
+    );
+    args[14] = preview.source_server_id;
+    args[16] = true;
+    args[17] = Object.fromEntries(
+      preview.users.flatMap((user) =>
+        user.suggested_owner ? [[user.source_user_id, user.suggested_owner]] : [],
+      ),
+    );
+    return service.migrateUsers(...args);
+  }
+
+  it('preselects a unique full username and only the numbered accounts covered by the current tier', async () => {
+    store.db.exec('DELETE FROM media_ownership');
+    const previous = service.memberships.get(owner, store.settings())!;
+    const member = service.memberships.save(
+      { ...previous, account_limit: 2, tier_id: 'brigantine' },
+      store.settings(),
+      previous.revision,
+    );
+    const preview = await service.preview(sources);
+    expect(preview.users.map((user) => user.suggested_owner)).toEqual([
+      { id: owner, username: 'Jim', slot: 1 },
+      { id: owner, username: 'Jim', slot: 2 },
+      undefined,
+    ]);
+    expect(preview.users.every((user) => !user.owner_basis && !user.discord_user_id)).toBe(true);
+    const job = await finish(
+      await ownershipOnly(preview, { 'e-base': [owner, 1], 'e-second': [owner, 2] }),
+    );
+    expect(job.results.map((result) => result.discord_delivery)).toEqual([
+      'sent',
+      'sent',
+      'not_requested',
+    ]);
+    expect(store.linksForMember(owner).map((link) => link.membership_slot)).toEqual([1, 2]);
+    expect(service.memberships.get(owner, store.settings())).toEqual(member);
+    expect(store.takeCredentials(job.id).map((item) => item.username)).toEqual(['Jim_3']);
+  });
+
+  it.each(['nickname', 'variant', 'collision', 'partial'] as const)(
+    'does not preselect from a %s match',
+    async (kind) => {
+      store.db.exec('DELETE FROM media_ownership');
+      if (kind === 'nickname')
+        Object.assign(bot.roster.members[0]!, {
+          username: 'formal',
+          nickname: 'Jim',
+          display_name: 'Jim',
+        });
+      if (kind === 'variant') bot.roster.members[0]!.username = 'jim';
+      if (kind === 'collision') bot.roster.members.push({ id: other, username: 'jim', roles: [] });
+      if (kind === 'partial') bot.roster.complete = false;
+      const preview = await service.preview(sources);
+      expect(
+        preview.users.every(
+          (user) => !user.suggested_owner && user.owner_search === user.source_username,
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it('revalidates an accepted suggestion and ignores a declined one without a Discord delivery', async () => {
+    store.db.exec('DELETE FROM media_ownership');
+    const preview = await service.preview(['e-base']);
+    expect(preview.users[0]!.suggested_owner?.id).toBe(owner);
+    bot.roster.members[0]!.username = 'OtherName';
+    await expect(ownershipOnly(preview, { 'e-base': [owner, 1] })).rejects.toThrow(
+      /suggested Discord owner changed/,
+    );
+    expect(store.jobs()).toHaveLength(0);
+    const job = await finish(await ownershipOnly(preview));
+    expect(job.status).toBe('completed');
+    expect(bot.sendCredentials).not.toHaveBeenCalled();
+    expect(service.mediaOwnerships.list(store.settings())).toEqual([]);
+    expect(store.takeCredentials(job.id)).toHaveLength(1);
+  });
+
+  it('allows replacing the proposal with another exact human member and does not create paid access', async () => {
+    store.db.exec('DELETE FROM media_ownership');
+    bot.roster.members.push({ id: other, username: 'Manual', roles: [] });
+    const preview = await service.preview(['e-base']);
+    const job = await finish(await ownershipOnly(preview, { 'e-base': [other, 1] }));
+    expect(job.status).toBe('completed');
+    expect(store.link(other)?.username).toBe('Jim');
+    expect(service.memberships.get(other, store.settings())).toBeNull();
+    expect(bot.sendCredentials).not.toHaveBeenCalled();
+    expect(store.takeCredentials(job.id)).toHaveLength(1);
+  });
+
+  it('uses a current role to deliver a primary password only, without granting another slot', async () => {
+    store.db.exec('DELETE FROM media_ownership; DELETE FROM memberships');
+    store.saveSettings({ ...store.settings(), discord_member_role_id: '923456789012345678' });
+    const preview = await service.preview(['e-base', 'e-second']);
+    const job = await finish(
+      await ownershipOnly(preview, { 'e-base': [owner, 1], 'e-second': [owner, 2] }),
+    );
+    expect(job.results[0]).toMatchObject({ status: 'completed', discord_delivery: 'sent' });
+    expect(job.results[1]?.error).toContain('account 2');
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(bot.sendCredentials).toHaveBeenCalledTimes(1);
+    expect(store.membershipRecords()).toEqual([]);
+    expect(store.link(owner, 2)).toBeNull();
+  });
+
+  it.each(['inactive', 'held', 'authority'] as const)(
+    'permits only existing history during an %s policy, without a new grant',
+    async (reason) => {
+      const active = service.memberships.get(owner, store.settings())!;
+      if (reason === 'authority')
+        store.saveSettings({ ...store.settings(), discord_guild_id: '923456789012345678' });
+      else
+        service.memberships.save(
+          {
+            ...active,
+            ...(reason === 'inactive' ? { active: false } : { new_subscriber_pending: true }),
+          },
+          store.settings(),
+          active.revision,
+        );
+      const saved = service.memberships.get(owner, store.settings());
+      servers.users.jellyfin.push({
+        Id: 'j-existing',
+        Name: 'Jim',
+        Policy: { IsDisabled: false, IsAdministrator: false },
+      });
+      const preview = await service.preview(['e-base', 'e-second']);
+      const job = await finish(
+        await ownershipOnly(preview, { 'e-base': [owner, 1], 'e-second': [owner, 2] }),
+      );
+      expect(job.results[0]?.status).toBe('completed');
+      expect([...servers.played['j-existing']!]).toEqual(['1']);
+      expect(job.results[1]?.status).toBe('failed');
+      expect(service.memberships.get(owner, store.settings())).toEqual(saved);
+      expect(create).not.toHaveBeenCalled();
+      expect(reset).not.toHaveBeenCalled();
+      expect(bot.sendCredentials).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps automatic delivery withheld if the verified role disappears before delivery', async () => {
+    store.db.exec('DELETE FROM media_ownership; DELETE FROM memberships');
+    store.saveSettings({ ...store.settings(), discord_member_role_id: '923456789012345678' });
+    vi.spyOn(bot, 'membershipActive').mockResolvedValueOnce(true).mockResolvedValue(false);
+    const job = await finish(
+      await ownershipOnly(await service.preview(['e-base']), { 'e-base': [owner, 1] }),
+    );
+    expect(job.results[0]?.discord_delivery).toBe('failed');
+    expect(bot.sendCredentials).not.toHaveBeenCalled();
+    expect(store.takeCredentials(job.id)).toHaveLength(1);
+  });
+
+  it('carries only the Family flag on an independent migration, preserving existing destination notes', async () => {
+    store.db.exec('DELETE FROM media_ownership');
+    servers.users.jellyfin.push({
+      Id: 'j-existing',
+      Name: 'Jim',
+      Policy: { IsDisabled: false, IsAdministrator: false },
+    });
+    for (const id of sources)
+      service.profiles.save(
+        {
+          kind: 'emby',
+          user_id: id,
+          family: true,
+          notes: 'source only',
+          owner_name: 'source label',
+        },
+        store.settings(),
+      );
+    service.profiles.save(
+      {
+        kind: 'jellyfin',
+        user_id: 'j-existing',
+        family: false,
+        notes: 'keep',
+        owner_name: 'target label',
+      },
+      store.settings(),
+    );
+    const preview = await service.preview(sources);
+    service.profiles.save(
+      { kind: 'emby', user_id: 'e-third', family: false, notes: '', owner_name: '' },
+      store.settings(),
+    );
+    const job = await finish(await ownershipOnly(preview));
+    expect(job.status).toBe('completed');
+    const profiles = job.results.map((row) =>
+      service.profiles.get('jellyfin', row.target_user_id!, store.settings()),
+    );
+    expect(profiles).toMatchObject([
+      { family: true, notes: 'keep', owner_name: 'target label' },
+      { family: true, notes: '', owner_name: '' },
+      null,
+    ]);
+    expect(bot.sendCredentials).not.toHaveBeenCalled();
+  });
+
+  it('does not carry Family into an administrator or template history-only merge', async () => {
+    servers.users.emby[1]!.Name = 'Member template';
+    service.profiles.save(
+      { kind: 'emby', user_id: 'e-second', family: true, notes: '', owner_name: '' },
+      store.settings(),
+    );
+    const preview = await service.preview(['e-second']);
+    expect(preview.users[0]?.history_only).toBe(true);
+    const job = await finish(await ownershipOnly(preview));
+    expect(job.status).toBe('completed');
+    expect(service.profiles.get('jellyfin', 'template', store.settings())).toBeNull();
   });
 });

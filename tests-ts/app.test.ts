@@ -11,6 +11,7 @@ import {
   type JellyfinAuthentication,
 } from '../server/jellyfin-auth.js';
 import { DemoServers } from '../server/demo.js';
+import { migrationDetails } from '../server/migration.js';
 import { Store } from '../server/store.js';
 import { DEFAULT_SETTINGS } from '../server/types.js';
 
@@ -437,7 +438,7 @@ it('validates account and migration request shapes without coercion', async () =
     ).statusCode,
   ).toBe(422);
 });
-it.each(['complete', 'watched_only'] as const)(
+it.each(['watched_only'] as const)(
   'normalizes %s preview to watched-only while isolating asynchronous polling and cancellation by session',
   async (migrationScope) => {
     const app = await setup();
@@ -495,7 +496,6 @@ it.each(['complete', 'watched_only'] as const)(
 it.each([
   [undefined, 'played_favorites'],
   ['played_favorites', 'played_favorites'],
-  ['complete', 'watched_only'],
   ['watched_only', 'watched_only'],
 ] as const)(
   'normalizes incoming scope %s for asynchronous preview and queued migration',
@@ -550,7 +550,7 @@ it('rejects unknown or coerced migration scopes before preview or queue work sta
   const headers = await login(app);
   const preview = vi.spyOn(app.jellyport.service, 'preview');
   const migrate = vi.spyOn(app.jellyport.service, 'migrateUsers');
-  for (const migrationScope of ['played', 'Watched_only', '', null, true, 1]) {
+  for (const migrationScope of ['complete', 'played', 'Watched_only', '', null, true, 1]) {
     for (const url of ['/api/migrations/preview', '/api/migrations']) {
       const response = await app.inject({
         method: 'POST',
@@ -1388,13 +1388,13 @@ it('uses recorded source identities for a fresh follow-up and excludes successfu
     status: 'queued',
     created_at: timestamp,
     updated_at: timestamp,
-    progress: { processed: 0, total: 3 },
+    progress: { processed: 0, total: 4 },
     migration_scope: 'played_favorites' as const,
     results: [],
   };
   store.saveQueuedJob(
     job,
-    ['finished-source', 'partial-source', 'unstarted-source'].map((id) => ({
+    ['finished-source', 'partial-source', 'unstarted-source', 'delivery-source'].map((id) => ({
       username: id,
       source_user_id: id,
       migration_source: { server_id: 'original-emby', user_id: id, username: id },
@@ -1411,9 +1411,45 @@ it('uses recorded source identities for a fresh follow-up and excludes successfu
     results: [
       { username: 'Same display name', source_user_id: 'finished-source', status: 'completed' },
       { username: 'Same display name', source_user_id: 'partial-source', status: 'partial' },
+      {
+        username: 'Private delivery',
+        source_user_id: 'delivery-source',
+        status: 'partial',
+        discord_delivery: 'failed',
+        migration_outcome: { version: 1, execution: 'needs_review', unresolved_source_history: 0 },
+        matched: 1,
+        unmatched: 0,
+        ambiguous: 0,
+        applied: 0,
+        data: {
+          ...migrationDetails(),
+          write_metrics: {
+            attempts: 0,
+            succeeded: 0,
+            failed: 0,
+            cumulative_ms: 0,
+            max_ms: 0,
+            peak_in_flight: 0,
+          },
+          verification: {
+            checked: 1,
+            verified: 1,
+            preserved_newer: 0,
+            missing: 0,
+            mismatched: 0,
+            unsupported_fields: 0,
+          },
+        },
+      },
     ],
   });
   expect(store.latestMigrationSubmission('synthetic-owner-key')).toBe(job.id);
+  const details = await app.inject({ url: `/api/jobs/${job.id}`, headers });
+  expect(details.json().migration_actions).toEqual({
+    reviewable: true,
+    reselect: false,
+    recover: [],
+  });
   const response = await app.inject({ url: `/api/jobs/${job.id}/follow-up`, headers });
   expect(response.statusCode).toBe(200);
   const selection = response.json<{
@@ -1447,6 +1483,41 @@ it('uses recorded source identities for a fresh follow-up and excludes successfu
   expect(changedSource.statusCode).toBe(400);
   expect(changedSource.json().detail).toContain('original Emby server changed');
   expect(store.jobCount()).toBe(1);
+});
+
+it('directs an uncertain migration creation to the current recovery journal without exposing its contents', async () => {
+  const app = await setup();
+  const headers = await login(app);
+  const { store } = app.jellyport;
+  const now = new Date().toISOString();
+  const id = 'synthetic-uncertain-create';
+  const url = '/api/jobs/' + id;
+  store.saveJob({
+    id,
+    kind: 'migrate',
+    status: 'failed',
+    created_at: now,
+    updated_at: now,
+    progress: { processed: 1, total: 1 },
+    results: [{ status: 'failed', username: 'alex', target_user_id: 'j-alex' }],
+  });
+  store.saveAccount('alex', 'j-alex', 'uncertain', 'SYNTHETIC-PRIVATE-PASSWORD');
+  const response = await app.inject({ url, headers });
+  expect(response.json().migration_actions).toEqual({
+    reviewable: false,
+    reselect: false,
+    recover: ['alex'],
+  });
+  expect(response.body).not.toContain('SYNTHETIC-PRIVATE-PASSWORD');
+  expect(store.job(id)).not.toHaveProperty('migration_actions');
+  expect((await app.inject(url)).statusCode).toBe(401);
+  // An unrelated creation with the same name cannot become this report's recovery.
+  store.saveAccount('alex', 'replacement', 'uncertain', 'SYNTHETIC-PRIVATE-PASSWORD');
+  expect((await app.inject({ url, headers })).json().migration_actions).toEqual({
+    reviewable: false,
+    reselect: true,
+    recover: [],
+  });
 });
 
 it('preserves the original source binding and watched-only scope through follow-up approval and execution', async () => {

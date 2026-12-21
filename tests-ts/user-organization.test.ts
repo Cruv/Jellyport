@@ -195,6 +195,31 @@ describe('user directory and informational Discord organization', () => {
     ).toBe(true);
   }
 
+  it('keeps migrated standalone users out of review even with automatic disable enabled', async () => {
+    updateSettings({
+      discord_enabled: true,
+      discord_guild_id: '123456789012345678',
+      auto_disable: true,
+      new_subscriber_source: 'stripe',
+    });
+    bindServer();
+    service.clientFactory = servers.factory;
+    const job = await service.migrateUsers(['e-alex', 'e-sam']);
+    await service.jobTasks.get(job.id);
+    const rows = (await organization.directory()).users;
+    for (const name of ['alex', 'sam']) {
+      const row = rows.find((user) => user.emby.some((account) => account.name === name));
+      expect(row).toMatchObject({
+        access_mode: 'standalone',
+        discord_user_id: null,
+        family: false,
+        requires_review: false,
+        jellyfin: [{ name, disabled: false, protected: false }],
+      });
+    }
+    expect(store.links()).toEqual([]);
+  });
+
   it('includes standalone kids and groups unique exact names only as a display aid', async () => {
     servers.users.jellyfin.push({
       Id: 'j-kid',
@@ -398,7 +423,7 @@ describe('user directory and informational Discord organization', () => {
         row[otherKind].some((account) => account.id === otherId),
       );
       expect(unowned).toHaveLength(1);
-      expect(unowned[0]).toMatchObject({ discord_user_id: null, requires_review: true });
+      expect(unowned[0]).toMatchObject({ discord_user_id: null, requires_review: false });
       expect(unowned[0]![kind]).toEqual([]);
       expect(
         rows.filter((row) => row[kind].some((account) => account.id === ownedId)),

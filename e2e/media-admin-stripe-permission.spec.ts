@@ -2,7 +2,7 @@ import type { Locator } from '@playwright/test';
 import { test, expect, paidOwner, expectContainedLayout } from './media-admin-fixtures';
 import { STRIPE_API_VERSION, STRIPE_INVOICE_PERMISSION_MESSAGE } from '../server/stripe-client';
 
-test('a cached Stripe connection reports missing invoice permission and recovers the same migration with real HTTP parsing', async ({
+test('a cached Stripe connection cannot grant new access after losing invoice permission, and a reviewed retry skips the existing account', async ({
   page,
   admin,
 }, info) => {
@@ -166,12 +166,16 @@ test('a cached Stripe connection reports missing invoice permission and recovers
     automation_enabled: false,
     price_tiers: [{ price_id: 'price_Permission', tier_id: 'brigantine' }],
   });
+  await stripe.linkCustomer({
+    customer_id: 'cus_Permission',
+    discord_user_id: paidOwner,
+    expected_revision: stripe.status().revision,
+  });
   // Existing installations can retain a complete customer cache from before
   // the invoice permission became required. Remove only that synthetic scope.
   invoicesAllowed = false;
   reads.length = 0;
-  const originalMedia = structuredClone(admin.servers.users);
-  const originalOwnership = service.mediaOwnerships.list(store.settings());
+  const originalAccounts = structuredClone(admin.servers.users.jellyfin);
   const accepted: unknown[] = [];
   page.on('request', (request) => {
     if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/migrations')
@@ -190,48 +194,54 @@ test('a cached Stripe connection reports missing invoice permission and recovers
   const review = page.getByRole('dialog', { name: 'Review your migration', exact: true });
   await review.getByRole('searchbox', { name: 'Discord owner', exact: true }).fill('crew_owner');
   await activate(review.getByRole('button', { name: 'Select @crew_owner', exact: true }));
-  await activate(review.getByRole('button', { name: 'Next: Billing', exact: true }));
-  await review
-    .getByRole('checkbox', { name: 'Stripe customer Synthetic subscriber', exact: true })
-    .check();
-  await review
-    .getByRole('checkbox', {
-      name: 'I confirm these Stripe customers belong to @crew_owner',
-      exact: true,
-    })
-    .check();
-  const changes = store.db.prepare('SELECT total_changes() AS count').get()!.count;
-  await activate(
-    review.getByRole('button', { name: 'Confirm billing & check membership', exact: true }),
-  );
-  const result = review.getByRole('status', { name: 'Billing confirmation result' });
-  await expect(result).toHaveText(`Membership unavailable: ${STRIPE_INVOICE_PERMISSION_MESSAGE}`);
-  await expect(result).toBeFocused();
-  await expect(result).toBeInViewport({ ratio: 1 });
-  await expect(
-    review.getByRole('heading', { name: 'Confirm membership & billing', exact: true }),
-  ).toBeAttached();
-  expect(reads).toEqual([
-    { path: '/v1/subscriptions', status: 200, subscription: null },
-    { path: '/v1/invoices', status: 403, subscription: 'sub_Permission' },
+  const start = review.getByRole('button', { name: 'Start migration' });
+  await expect(start).toBeEnabled();
+  expect(reads).toEqual([]);
+  const submit = async () => {
+    const accepted = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === '/api/migrations' &&
+        response.request().method() === 'POST',
+    );
+    await activate(start);
+    const response = await accepted;
+    expect(response.status()).toBe(202);
+    const { id } = await response.json();
+    await expect.poll(() => store.job(id)?.finished_at, { timeout: 15000 }).toBeTruthy();
+    return store.job(id)!;
+  };
+  const failed = await submit();
+  expect(failed.status).toBe('partial');
+  expect(failed.results).toMatchObject([
+    { source_user_id: 'e-alex', status: 'failed' },
+    { source_user_id: 'e-river', status: 'completed', created: false },
   ]);
-  const denied = await stripe.reviewMembership(paidOwner, undefined, {
-    customer_ids: ['cus_Permission'],
-    price_tiers: [],
+  expect(reads).toContainEqual({
+    path: '/v1/invoices',
+    status: 403,
+    subscription: 'sub_Permission',
   });
+  const denied = await stripe.reviewMembership(paidOwner);
   expect(denied.proof).toBeUndefined();
-  expect(store.db.prepare('SELECT total_changes() AS count').get()!.count).toBe(changes);
-  expect(stripe.status().linked_customer_count).toBe(0);
+  expect(stripe.status().linked_customer_count).toBe(1);
   expect(store.membershipRecords()).toEqual([]);
-  expect(store.jobs()).toEqual([]);
-  expect(accepted).toEqual([]);
+  expect(store.jobs()).toHaveLength(1);
+  expect(accepted).toHaveLength(1);
+  expect(admin.servers.users.jellyfin).toEqual(originalAccounts);
+  expect(admin.createdCredentials).toEqual([]);
+  expect(admin.writes).toEqual([]);
+  expect(admin.servers.played['j-river']).toEqual(new Set(['1', '2']));
+  const existingWrites = admin.stateWrites.filter(({ user }) => user === 'j-river');
+  const details = page.getByRole('dialog', { name: 'Migration details' });
+  const retry = details.getByRole('button', { name: 'Review remaining accounts' });
+  await expect(retry).toBeVisible();
   await expectContainedLayout(page);
   await page.screenshot({
     path: info.outputPath('invoice-permission-migration-result.png'),
     fullPage: true,
   });
 
-  // A separate local settings tab leaves this private migration draft intact.
+  // Repair the connection in another tab without losing the accepted operation.
   const settings = await page.context().newPage();
   try {
     await settings.goto(`${admin.url}/#/settings/stripe`);
@@ -256,28 +266,35 @@ test('a cached Stripe connection reports missing invoice permission and recovers
   }
   await page.bringToFront();
   const beforeRecovery = reads.length;
-  await activate(
-    review.getByRole('button', { name: 'Confirm billing & check membership', exact: true }),
-  );
-  await expect(
-    review.getByRole('heading', { name: 'Confirm accounts & slots', exact: true }),
-  ).toBeVisible();
-  await expect(review.getByText('Brigantine · 2 accounts', { exact: true })).toBeVisible();
-  expect(reads.slice(beforeRecovery)).toEqual([
-    { path: '/v1/subscriptions', status: 200, subscription: null },
-    { path: '/v1/invoices', status: 200, subscription: 'sub_Permission' },
-  ]);
-  expect(stripe.status().linked_customer_count).toBe(0);
-  expect(service.mediaOwnerships.list(store.settings())).toEqual(originalOwnership);
-  expect(store.membershipRecords()).toEqual([]);
-  expect(store.jobs()).toEqual([]);
-  expect(admin.writes).toEqual([]);
-  expect(admin.stateWrites).toEqual([]);
-  expect(admin.servers.users).toEqual(originalMedia);
-  expect(accepted).toEqual([]);
+  await activate(retry);
+  await expect(review.locator('.preview-user')).toHaveCount(1);
+  await expect(review.locator('.preview-user-header strong')).toHaveText('media_crew');
+  await expect(start).toBeEnabled();
   await expectContainedLayout(page);
   await page.screenshot({
-    path: info.outputPath('invoice-permission-recovered-accounts.png'),
+    path: info.outputPath('invoice-permission-recovered-account.png'),
     fullPage: true,
   });
+  const retried = await submit();
+  expect(retried.follow_up_job_id).toBe(failed.id);
+  expect(retried.results).toMatchObject([
+    { source_user_id: 'e-alex', created: true, discord_delivery: 'sent' },
+  ]);
+  expect(reads.slice(beforeRecovery)).toContainEqual({
+    path: '/v1/invoices',
+    status: 200,
+    subscription: 'sub_Permission',
+  });
+  expect(admin.createdCredentials.map(({ username }) => username)).toEqual(['media_crew']);
+  expect(admin.stateWrites.filter(({ user }) => user === 'j-river')).toEqual(existingWrites);
+  expect(store.linksForMember(paidOwner).map(({ membership_slot }) => membership_slot)).toEqual([
+    1, 2,
+  ]);
+  expect(stripe.status().linked_customer_count).toBe(1);
+  expect(service.memberships.get(paidOwner, store.settings())).toBeNull();
+  expect(store.jobs()).toHaveLength(2);
+  expect(accepted).toHaveLength(2);
+  expect(await page.locator('body').textContent()).not.toContain(
+    'synthetic private upstream details',
+  );
 });

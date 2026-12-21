@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import {
   jobOutcome,
+  migrationGuidance,
   matchingCoverage,
   MigrationCoverage,
   resultOutcome,
@@ -313,6 +314,22 @@ describe('migration execution display', () => {
     expect(resultOutcome(source, 'watched_only')).toEqual({ value: 'partial', needsReview: true });
   });
 
+  it('labels zero matching titles only with proof that no history was written or expected', () => {
+    const source = { ...result(), matched: 0, applied: 0 };
+    source.data!.items_updated = 0;
+    Object.assign(source.data!.write_metrics!, { attempts: 0, succeeded: 0 });
+    Object.assign(source.data!.verification!, { checked: 0, verified: 0 });
+    const noMatches = { value: 'partial', label: 'No matching titles', needsReview: false };
+    expect(resultOutcome(source)).toEqual(noMatches);
+    expect(jobOutcome(job([source]))).toEqual(noMatches);
+    expect(jobOutcome(job([source, result()])).label).toBe('Some accounts had no matches');
+    expect(migrationGuidance(job([source]), false)).toBeUndefined();
+    expect(jobOutcome(job([source, { status: 'failed' }])).needsReview).toBe(true);
+    expect(resultOutcome({ ...source, applied: 1 }).needsReview).toBe(true);
+    expect(resultOutcome({ ...source, discord_delivery: 'uncertain' }).needsReview).toBe(true);
+    expect(resultOutcome({ ...source, migration_outcome: undefined }).needsReview).toBe(true);
+  });
+
   it('does not classify legacy warnings by their text', () => {
     const source = result();
     delete source.migration_outcome;
@@ -382,6 +399,26 @@ describe('migration job outcome', () => {
     { results: [{ status: 'completed' }] },
   ])('keeps an operationally uncertain or unclassified job in Needs review (%j)', (changes) => {
     expect(jobOutcome({ ...job(), ...changes })).toEqual({ value: 'partial', needsReview: true });
+  });
+});
+
+describe('migration follow-up guidance', () => {
+  it('does not send verified transfers to connection or mapping repair', () => {
+    expect(migrationGuidance(job([{ ...result(), unmatched: 100_000 }]), false)).toBeUndefined();
+  });
+
+  it('suggests examining a real readback mismatch instead of an unrelated repair', () => {
+    const source = result();
+    source.data!.verification!.mismatched = 1;
+    expect(migrationGuidance(job([source]), false)?.title).toBe(
+      'History verification is incomplete',
+    );
+  });
+
+  it('keeps expired or claimed credentials out of the delivery action', () => {
+    const source = { ...result(), discord_delivery: 'failed' };
+    expect(migrationGuidance(job([source]), false)?.text).toMatch(/bot messages/);
+    expect(migrationGuidance(job([source]), true)?.text).toMatch(/Reveal/);
   });
 });
 

@@ -1,3 +1,11 @@
+import {
+  migrationAccess,
+  carryMigrationFamily,
+  confirmMigrationSuggestions,
+  migrationOwnerSuggestions,
+  migrationOccupiedSlots,
+  type MigrationOwnerSuggestion,
+} from './migration-owners.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -152,6 +160,7 @@ export interface JobRequest {
   username?: string;
   source_user_id?: string;
   migration_source?: MigrationSourceBinding;
+  link_owners_only?: true;
   migration_destination?: MigrationDestination;
   source_ownership?: { server_id?: string; identity_hash: string | null };
   discord_user_id?: string | null;
@@ -490,7 +499,8 @@ interface MigrationPreviewOptions {
 }
 interface PreviewUser {
   membership_slot?: number;
-  owner_basis?: 'mapping' | 'approved' | 'numbered_suggestion';
+  owner_basis?: 'mapping' | 'approved';
+  suggested_owner?: MigrationOwnerSuggestion;
   owner_search?: string;
   history_only?: true;
   source_snapshot?: SnapshotMetadata;
@@ -1419,67 +1429,6 @@ export class Service {
   async preview(sourceUserIds: string[], options: MigrationPreviewOptions = {}) {
     return this.previewRead(sourceUserIds, options);
   }
-  private async householdSuggestions(
-    users: Pick<
-      PreviewUser,
-      'source_user_id' | 'source_username' | 'history_only' | 'discord_user_id'
-    >[],
-    settings: Settings,
-  ): Promise<Record<string, Omit<ReviewedHouseholdAccount, 'server_id'>>> {
-    const numbered = users.filter(
-      (user) =>
-        !user.history_only &&
-        !user.discord_user_id &&
-        (parseAccountUsername(user.source_username, settings)?.slot ?? 1) > 1,
-    );
-    if (!numbered.length || !settings.discord_enabled || !this.bot?.listIdentityMembers) return {};
-    let roster: IdentityRoster;
-    try {
-      roster = await this.bot.listIdentityMembers();
-    } catch {
-      return {};
-    }
-    if (!roster.complete) return {};
-    const result: Record<string, Omit<ReviewedHouseholdAccount, 'server_id'>> = {};
-    const members = new Map(roster.members.map((member) => [member.id, member]));
-    const fullNames = new Set(roster.members.map((member) => caseFold(member.username)));
-    const byBase = new Map<string, Map<string, IdentityRoster['members'][number]>>();
-    const addBase = (base: string, id: string) => {
-      const member = members.get(id);
-      if (!member) return;
-      const key = caseFold(base),
-        group = byBase.get(key) ?? new Map();
-      group.set(id, member);
-      byBase.set(key, group);
-    };
-    for (const member of roster.members) addBase(member.username, member.id);
-    for (const member of this.memberships.list(settings))
-      addBase(member.base_username, member.discord_user_id);
-    for (const mapping of this.mappings.list(settings))
-      if (mapping.discord_user_id && (mapping.membership_slot ?? 1) === 1) {
-        const parsed = parseAccountUsername(mapping.source_username, settings);
-        addBase(
-          parsed?.slot === 1 ? parsed.base : mapping.source_username,
-          mapping.discord_user_id,
-        );
-      }
-    for (const user of numbered) {
-      // A real Discord username containing a numeric suffix belongs to that
-      // identity. Never silently strip it and assign their account to a namesake.
-      if (fullNames.has(caseFold(user.source_username))) continue;
-      const parsed = parseAccountUsername(user.source_username, settings)!;
-      const candidates = [...(byBase.get(caseFold(parsed.base))?.values() ?? [])];
-      if (candidates.length !== 1) continue;
-      const owner = candidates[0]!;
-      result[user.source_user_id] = {
-        source_username: user.source_username,
-        discord_user_id: owner.id,
-        discord_username: owner.username,
-        slot: parsed.slot,
-      };
-    }
-    return result;
-  }
   private async previewRead(
     sourceUserIds: string[],
     options: MigrationPreviewOptions = {},
@@ -1586,7 +1535,9 @@ export class Service {
             );
             const registeredIdentity =
               !mapping?.discord_user_id && !historyOnly && registeredOwner
-                ? await this.requireBot().recipientIdentity(registeredOwner.discord_user_id, false)
+                ? await this.bot
+                    ?.recipientIdentity(registeredOwner.discord_user_id, false)
+                    .catch(() => null)
                 : null;
             if (
               registeredIdentity?.id &&
@@ -1639,15 +1590,14 @@ export class Service {
               mapping_revision: mapping?.revision ?? null,
               discord_user_id: historyOnly
                 ? null
-                : (mapping?.discord_user_id ??
-                  (registeredIdentity ? registeredOwner!.discord_user_id : null)),
+                : (mapping?.discord_user_id ?? registeredOwner?.discord_user_id ?? null),
               discord_username: historyOnly
                 ? null
                 : (mapping?.discord_username ?? registeredIdentity?.username ?? null),
               ...(mapping?.discord_user_id
                 ? { membership_slot: mapping.membership_slot ?? 1, owner_basis: 'mapping' as const }
-                : registeredIdentity
-                  ? { membership_slot: registeredOwner!.slot, owner_basis: 'approved' as const }
+                : !historyOnly && registeredOwner
+                  ? { membership_slot: registeredOwner.slot, owner_basis: 'approved' as const }
                   : {}),
               owner_search: sourceUser.Name,
               warnings: [
@@ -1670,31 +1620,25 @@ export class Service {
             options.progress?.(users.length, sourceUserIds.length);
             checkCanceled();
           }
-          const suggestions = await this.householdSuggestions(users, settings);
+          const suggestions = await migrationOwnerSuggestions(
+            this,
+            users,
+            settings,
+            options.signal,
+          );
           checkCanceled();
-          const householdTargets: Record<string, ReviewedHouseholdAccount> = {};
           const ownerAssignmentSources: Record<
             string,
             Pick<ReviewedHouseholdAccount, 'source_username' | 'server_id'>
-          > = {};
-          if (Object.keys(suggestions).length || users.some((user) => !user.history_only)) {
-            for (const user of users) {
-              if (!user.history_only)
-                ownerAssignmentSources[user.source_user_id] = {
-                  source_username: user.source_username,
-                  server_id: sourceServerId,
-                };
-              const suggested = suggestions[user.source_user_id];
-              if (!suggested) continue;
-              householdTargets[user.source_user_id] = { ...suggested, server_id: sourceServerId };
-              user.discord_user_id = suggested.discord_user_id;
-              user.discord_username = suggested.discord_username;
-              user.membership_slot = suggested.slot;
-              user.owner_basis = 'numbered_suggestion';
-              user.warnings.push(
-                'Starting this migration confirms the suggested household owner and account slot. All new account credentials go privately to that owner. Existing passwords are preserved.',
-              );
-            }
+          > = Object.create(null);
+          for (const user of users) {
+            if (user.history_only) continue;
+            ownerAssignmentSources[user.source_user_id] = {
+              source_username: user.source_username,
+              server_id: sourceServerId,
+            };
+            const suggestion = suggestions[user.source_user_id];
+            if (suggestion) user.suggested_owner = suggestion;
           }
           return {
             users,
@@ -1703,9 +1647,6 @@ export class Service {
             source_server_id: sourceServerId,
             destination_server_id: destinationServerId,
             ...(options.follow_up ? { follow_up_job_id: options.follow_up.job_id } : {}),
-            ...(Object.keys(householdTargets).length
-              ? { household_targets: householdTargets }
-              : {}),
             ...(Object.keys(ownerAssignmentSources).length
               ? { owner_assignment_sources: ownerAssignmentSources }
               : {}),
@@ -4427,33 +4368,6 @@ export class Service {
       signal,
     );
   }
-  private migrationOccupiedSlots(
-    discordId: string,
-    settings: Settings,
-  ): MigrationOwnerMembership['occupied_slots'] {
-    const slots = new Map<number, MigrationOwnerMembership['occupied_slots'][number]>();
-    const occupy = (slot: number, kind: 'emby' | 'jellyfin', id: string) => {
-      const row = slots.get(slot) ?? { slot };
-      const key = kind === 'emby' ? 'emby_user_id' : 'jellyfin_user_id';
-      if (row[key] && row[key] !== id)
-        throw new ServiceError(
-          'This owner has conflicting approved accounts in one slot. Review their identities before migrating.',
-        );
-      row[key] = id;
-      slots.set(slot, row);
-    };
-    for (const account of this.mediaOwnerships.list(settings))
-      if (account.discord_user_id === discordId)
-        occupy(account.slot, account.kind, account.account_id);
-    for (const link of this.store.linksForMember(discordId))
-      occupy(link.membership_slot, 'jellyfin', link.remote_id);
-    for (const mapping of this.mappings.getAllForDiscord(discordId, settings)) {
-      occupy(mapping.membership_slot ?? 1, 'emby', mapping.source_user_id);
-      if (mapping.target_user_id)
-        occupy(mapping.membership_slot ?? 1, 'jellyfin', mapping.target_user_id);
-    }
-    return [...slots.values()].sort((a, b) => a.slot - b.slot);
-  }
   async reviewMigrationMembership(
     discordId: string,
     signal?: AbortSignal,
@@ -4475,7 +4389,7 @@ export class Service {
       tier_name: null,
       account_limit: null,
       allowed_slots: [1],
-      occupied_slots: this.migrationOccupiedSlots(discordId, settings),
+      occupied_slots: migrationOccupiedSlots(this, discordId, settings),
       existing_member: member
         ? {
             access_mode: member.access_mode,
@@ -4684,8 +4598,12 @@ export class Service {
     submission?: MigrationSubmission,
     reviewedSourceServerId?: string,
     followUpJob?: string,
+    linkOwnersOnly = false,
+    ownerSuggestions: Record<string, MigrationOwnerSuggestion> = {},
   ): Promise<Job> {
     admissionGuard?.();
+    if (linkOwnersOnly && (reviewedMemberships || householdTargets))
+      throw new ServiceError('Ownership-only migration cannot change billing or membership.');
     const requestedAt = now();
     const scope = migrationScope(requestedScope);
     if (
@@ -4847,14 +4765,14 @@ export class Service {
         }
         return result;
       });
-      const current = await this.householdSuggestions(sourceUsers, settings);
+      const current = await migrationOwnerSuggestions(this, sourceUsers, settings);
       admissionGuard?.();
       for (const [id, proof] of Object.entries(reviewedHouseholds)) {
         const actual = current[id];
         if (
           !actual ||
-          actual.discord_user_id !== proof.discord_user_id ||
-          actual.discord_username !== proof.discord_username ||
+          actual.id !== proof.discord_user_id ||
+          actual.username !== proof.discord_username ||
           actual.slot !== proof.slot
         )
           throw new ServiceError(
@@ -4956,7 +4874,9 @@ export class Service {
           throw new ServiceError(
             `This Discord owner’s reviewed membership does not cover account ${slot}. ${resolved.summary.message}`,
           );
-        if (slot > 1 && !resolved?.proposed) {
+        if (linkOwnersOnly && !explicitOwners[id] && !registeredOwner && !mapping?.discord_user_id)
+          throw new ServiceError('Select an owner and account slot for this Emby source.');
+        if (!linkOwnersOnly && slot > 1 && !resolved?.proposed) {
           if (!member?.active || slot > member.account_limit)
             throw new ServiceError(
               'Assign an active membership tier covering this account slot before migrating.',
@@ -4978,7 +4898,11 @@ export class Service {
         },
         discord_user_id: recipient,
         membership_slot: slot,
-        ...(member && !resolved?.proposed ? { membership_revision: member.revision } : {}),
+        ...(linkOwnersOnly
+          ? { link_owners_only: true }
+          : member && !resolved?.proposed
+            ? { membership_revision: member.revision }
+            : {}),
         ...(mapping
           ? {
               username: mapping.target_username,
@@ -5033,37 +4957,46 @@ export class Service {
       admissionGuard?.();
     }
     const mappingOwnerTargets = { ...explicitOwners, ...registeredMappingApprovals };
-    for (const recipient of new Set(
-      requests.flatMap((request) => (request.discord_user_id ? [request.discord_user_id] : [])),
-    )) {
-      const reviewed = resolvedMemberships.get(recipient);
-      if (reviewed?.complimentary_draft && reviewed.proposed?.access_mode === 'complimentary') {
-        const identity = await this.requireBot().recipientIdentity(recipient, false);
-        admissionGuard?.();
-        if (identity.id !== recipient)
-          throw new ServiceError(
-            'The complimentary account owner is not a current verified Discord member.',
-          );
-      } else await this.validateRecipients([recipient]);
-    }
+    const explicitOwnerNames = linkOwnersOnly
+      ? await confirmMigrationSuggestions(
+          this,
+          ownerSuggestions,
+          discordRecipients,
+          explicitOwners,
+          settings,
+          admissionGuard,
+        )
+      : new Map<string, string>();
+    if (!linkOwnersOnly)
+      for (const recipient of new Set(
+        requests.flatMap((request) => (request.discord_user_id ? [request.discord_user_id] : [])),
+      )) {
+        const reviewed = resolvedMemberships.get(recipient);
+        if (reviewed?.complimentary_draft && reviewed.proposed?.access_mode === 'complimentary') {
+          const identity = await this.requireBot().recipientIdentity(recipient, false);
+          admissionGuard?.();
+          if (identity.id !== recipient)
+            throw new ServiceError('The account owner is not a current verified Discord member.');
+        } else await this.validateRecipients([recipient]);
+      }
     admissionGuard?.();
     // Manually selected account names need exact source ownership approval;
     // never derive their Discord identity by stripping a suffix or matching a name.
-    const explicitOwnerNames = new Map<string, string>();
-    for (const discordId of new Set([
-      ...Object.values(mappingOwnerTargets).map((proof) => proof.discord_user_id),
-      ...requests.flatMap((request) =>
-        targetReviews[request.source_user_id!] && request.discord_user_id
-          ? [request.discord_user_id]
-          : [],
-      ),
-    ])) {
-      const identity = await this.requireBot().recipientIdentity(discordId, false);
-      admissionGuard?.();
-      if (identity.id !== discordId)
-        throw new ServiceError('Discord returned a different reviewed account owner.');
-      explicitOwnerNames.set(discordId, identity.username);
-    }
+    if (!linkOwnersOnly)
+      for (const discordId of new Set([
+        ...Object.values(mappingOwnerTargets).map((proof) => proof.discord_user_id),
+        ...requests.flatMap((request) =>
+          targetReviews[request.source_user_id!] && request.discord_user_id
+            ? [request.discord_user_id]
+            : [],
+        ),
+      ])) {
+        const identity = await this.requireBot().recipientIdentity(discordId, false);
+        admissionGuard?.();
+        if (identity.id !== discordId)
+          throw new ServiceError('Discord returned a different reviewed account owner.');
+        explicitOwnerNames.set(discordId, identity.username);
+      }
     const targetMappingDraft = (id: string): UserMapping | null => {
       const target = targetReviews[id];
       if (!target) return null;
@@ -6985,9 +6918,14 @@ export class Service {
         mapping?.discord_user_id;
       const expectedSlot =
         request.membership_slot ?? mapping?.membership_slot ?? registeredSource.value?.slot ?? 1;
+      const link =
+        destinationId && request.link_owners_only ? this.store.linkForRemote(destinationId) : null;
       if (
-        owner &&
-        (!expectedOwner || owner.discord_user_id !== expectedOwner || owner.slot !== expectedSlot)
+        (owner &&
+          (!expectedOwner ||
+            owner.discord_user_id !== expectedOwner ||
+            owner.slot !== expectedSlot)) ||
+        (link && (link.discord_user_id !== expectedOwner || link.membership_slot !== expectedSlot))
       )
         throw new ServiceError(
           'This Jellyfin account belongs to a different approved Discord owner or account slot. Review the account mapping.',
@@ -7068,7 +7006,9 @@ export class Service {
     if (historyOnly) await validateLiveDestination(historyOnly.target_user_id);
     if (recipient) {
       const slot = request.membership_slot ?? mapping?.membership_slot ?? 1;
-      const identity = await this.recipientIdentity(recipient),
+      const identity = request.link_owners_only
+          ? await this.requireBot().recipientIdentity(recipient, false)
+          : await this.recipientIdentity(recipient),
         link = this.store.link(recipient, slot);
       if (identity.id && identity.id !== recipient)
         throw new ServiceError(
@@ -7087,7 +7027,7 @@ export class Service {
       const member = request.membership_revision
         ? this.assertMembershipRequest(request, settings)
         : this.memberships.get(recipient, settings);
-      if (slot > 1 && (!member?.active || slot > member.account_limit))
+      if (!request.link_owners_only && slot > 1 && (!member?.active || slot > member.account_limit))
         throw new ServiceError('The membership no longer permits this account slot.');
       const approvedHouseholdName = Boolean(
         request.membership_revision &&
@@ -7135,6 +7075,20 @@ export class Service {
           settings,
         );
     }
+    const owner = recipient ?? registeredSource.value?.discord_user_id ?? mapping?.discord_user_id;
+    const slot = request.membership_slot ?? mapping?.membership_slot ?? 1;
+    const needsProvision =
+      !currentTarget || this.store.account(username)?.status === 'provisioning';
+    const access =
+      request.link_owners_only && !historyOnly && owner && needsProvision
+        ? await migrationAccess(this, owner, settings, this.jobControllers.get(job.id)?.signal)
+        : undefined;
+    if (access && slot > access.limit && !(slot === 1 && access.manual))
+      throw new ServiceError(
+        'This owner does not have access for account ' +
+          slot +
+          '. Review the household or choose an existing Jellyfin account for history.',
+      );
     const result: JobResult = {
       timing,
       username,
@@ -7230,7 +7184,10 @@ export class Service {
               Boolean(request.source_user_id),
               request.recover_target_id,
               mapping,
-              guard,
+              () => {
+                guard();
+                access?.assertCurrent();
+              },
               pinCreatedTarget,
               false,
               Boolean(request.new_subscriber_policy_revision),
@@ -7399,13 +7356,17 @@ export class Service {
               );
               const currentLink = this.store.link(recipient, slot);
               this.mediaOwnerships.save(additions, settings);
-              this.store.saveLink(
-                recipient,
-                username,
-                target.Id,
-                Boolean(currentLink?.disabled_by_jellyport),
-                slot,
-              );
+              if (
+                !request.link_owners_only ||
+                (!currentLink && this.discordAuthorityState(recipient) === 'current')
+              )
+                this.store.saveLink(
+                  recipient,
+                  username,
+                  target.Id,
+                  Boolean(currentLink?.disabled_by_jellyport),
+                  slot,
+                );
               const savedSource = this.mediaOwnerships.get(
                 'emby',
                 sourceOwnershipServerId,
@@ -7447,6 +7408,10 @@ export class Service {
               Boolean(previous?.disabled_by_jellyport),
               slot,
             );
+        }
+        if (source && !historyOnly && request.migration_source && request.migration_destination) {
+          guard();
+          carryMigrationFamily(this, settings, source.user.Id, target.Id);
         }
         return { target, password, publicUrl, message };
       });
@@ -7693,12 +7658,23 @@ export class Service {
       let archiveSent = false;
       let deliveryAcknowledged = false;
       let deliveryIssue: DiscordDeliveryIssue | undefined;
-      if (recipient && password)
+      if (recipient && password && !access?.manual)
         try {
           phase('delivering_credentials');
           const slot = request.membership_slot ?? mapping?.membership_slot ?? 1;
           let identity: Awaited<ReturnType<BotAdapter['recipientIdentity']>>;
+          let deliveryAccess: typeof access;
           try {
+            if (request.link_owners_only) {
+              deliveryAccess = await migrationAccess(
+                this,
+                recipient,
+                settings,
+                this.jobControllers.get(job.id)?.signal,
+              );
+              if (slot > deliveryAccess.limit)
+                throw new ServiceError('The owner no longer has access to this slot.');
+            }
             await this.validateRecipients([recipient]);
             identity = await this.recipientIdentity(recipient);
           } catch (error) {
@@ -7714,6 +7690,7 @@ export class Service {
           }
           guard();
           const bot = this.requireBot();
+          deliveryAccess?.assertCurrent();
           const requiresMembership = this.recipientRequiresMembershipRole(recipient);
           const pending: BotMessageHistory = {
             id: randomUUID(),
@@ -7776,7 +7753,7 @@ export class Service {
             : (discordDeliveryIssueLabel(deliveryIssue) ??
               'Jellyport could not prepare the Discord DM');
         }
-      else if (recipient) result.discord_delivery = 'skipped_existing_account';
+      else if (recipient && !password) result.discord_delivery = 'skipped_existing_account';
       if (source && result.data) {
         const verification = result.data.verification;
         const writes = result.data.write_metrics;

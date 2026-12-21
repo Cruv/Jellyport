@@ -1,4 +1,5 @@
 import type { Job, JobResult } from './service.js';
+import type { Store } from './store.js';
 import type { MigrationScope } from './migration.js';
 
 type OutcomeResult = Pick<
@@ -26,6 +27,7 @@ type OutcomeJob = Pick<Job, 'kind' | 'status' | 'error'> & {
   migration_scope?: MigrationScope | 'other';
   results?: OutcomeResult[];
   outcome_status?: string;
+  outcome_label?: string;
 };
 
 export interface MatchingCoverage {
@@ -88,6 +90,10 @@ function verifiedExecution(result: OutcomeResult): boolean {
     !['not_requested', 'sent', 'skipped_existing_account'].includes(delivery)
   )
     return false;
+  return verifiedHistory(result);
+}
+
+function verifiedHistory(result: OutcomeResult): boolean {
   const data = result.data;
   const writes = data?.write_metrics;
   const verification = data?.verification;
@@ -104,7 +110,7 @@ function verifiedExecution(result: OutcomeResult): boolean {
     result.applied !== writes.succeeded ||
     data.items_updated !== writes.succeeded ||
     !count(verification.checked) ||
-    verification.checked === 0 ||
+    (verification.checked === 0 && result.matched !== 0) ||
     verification.checked < writes.succeeded ||
     !count(result.matched) ||
     verification.checked > result.matched ||
@@ -119,6 +125,9 @@ function verifiedExecution(result: OutcomeResult): boolean {
   return true;
 }
 
+const unmatchedLabel = 'No matching titles';
+const mixedLabel = 'Some accounts had no matches';
+
 /** Never reinterpret persisted recovery state or infer warning categories from message text. */
 export function resultOutcome(
   result: OutcomeResult,
@@ -129,25 +138,124 @@ export function resultOutcome(
     scope !== 'complete' &&
     matchingCoverage(result) &&
     verifiedExecution(result)
-  )
+  ) {
+    if (result.matched === 0) {
+      // Keep zero-target runs eligible for a later merge when media becomes available.
+      if (result.unmatched || result.ambiguous)
+        return { value: 'partial', label: unmatchedLabel, needsReview: false };
+      return originalOutcome(result.status);
+    }
     return originalOutcome('completed');
+  }
   return originalOutcome(result.status);
 }
 
 /** Only migration results can refine a partial job's display; operational job errors prevail. */
 export function jobOutcome(job: OutcomeJob): OutcomeDisplay {
-  if (job.outcome_status) return originalOutcome(job.outcome_status);
+  const migration = ['migrate', 'migration'].includes(job.kind);
+  if (job.outcome_status) {
+    if (
+      migration &&
+      job.outcome_status === 'partial' &&
+      !job.error &&
+      (job.outcome_label === unmatchedLabel || job.outcome_label === mixedLabel)
+    )
+      return { value: 'partial', label: job.outcome_label, needsReview: false };
+    return originalOutcome(job.outcome_status);
+  }
   if (
-    ['migrate', 'migration'].includes(job.kind) &&
+    migration &&
     job.status === 'partial' &&
     !job.error &&
     job.migration_scope !== 'complete' &&
-    job.results?.length &&
-    job.results.every(
-      (result) => resultOutcome(result, job.migration_scope).value === 'completed',
-    ) &&
-    job.results.some((result) => result.status === 'partial')
-  )
-    return originalOutcome('completed');
+    job.results?.some((result) => result.status === 'partial')
+  ) {
+    const outcomes = job.results.map((result) => resultOutcome(result, job.migration_scope));
+    if (outcomes.every((result) => result.value === 'completed'))
+      return originalOutcome('completed');
+    if (outcomes.every((result) => result.value === 'completed' || result.label === unmatchedLabel))
+      return {
+        value: 'partial',
+        label: outcomes.some((result) => result.value === 'completed')
+          ? mixedLabel
+          : unmatchedLabel,
+        needsReview: false,
+      };
+  }
   return originalOutcome(job.status);
+}
+
+export interface MigrationActions {
+  reviewable: boolean;
+  reselect: boolean;
+  recover: string[];
+}
+
+// A retry transfers history only. Neither an existing password nor new-account
+// role defaults can be delivered by repeating a verified transfer.
+function needsHistoryWork(result: JobResult, scope: Job['migration_scope']) {
+  if (resultOutcome(result, scope).value === 'completed') return false;
+  if (
+    scope !== 'complete' &&
+    result.status === 'partial' &&
+    result.migration_outcome?.version === 1 &&
+    !result.error &&
+    (result.delivery_error ||
+      ['failed', 'uncertain'].includes(result.discord_delivery ?? '') ||
+      (result.role_id && result.warnings?.length)) &&
+    matchingCoverage(result)?.matched &&
+    verifiedHistory(result)
+  )
+    return false;
+  return true;
+}
+
+export function remainingMigrationIds(job: Job, sourceIds: string[]): string[] {
+  const finished = new Set(
+    (job.results ?? [])
+      .filter((result) => !needsHistoryWork(result, job.migration_scope))
+      .map(({ source_user_id }) => source_user_id),
+  );
+  return sourceIds.filter((id) => !finished.has(id));
+}
+
+/** Only for authenticated detail reads. Never copy journal contents into reports. */
+export function migrationActions(
+  job: Job,
+  store: Pick<Store, 'migrationSources' | 'account'>,
+): MigrationActions | undefined {
+  if (
+    !['migrate', 'migration'].includes(job.kind) ||
+    !['partial', 'failed', 'interrupted', 'canceled', 'cancelled'].includes(job.status) ||
+    jobOutcome(job).value === 'completed'
+  )
+    return;
+  const original = store.migrationSources(job.id);
+  const recover: string[] = [];
+  const results = job.results ?? [];
+  for (const result of results) {
+    if (
+      !result.username ||
+      result.history_only ||
+      !['failed', 'interrupted', 'canceled', 'cancelled'].includes(result.status)
+    )
+      continue;
+    const account = store.account(result.username);
+    if (
+      account?.username === result.username &&
+      ['uncertain', 'provisioning'].includes(account.status) &&
+      (!result.target_user_id || account.remote_id === result.target_user_id)
+    )
+      recover.push(result.username);
+  }
+  const unstarted = (job.progress?.total ?? 0) > results.length;
+  return {
+    reviewable:
+      !recover.length && !!original && remainingMigrationIds(job, original.ids).length > 0,
+    reselect:
+      !recover.length &&
+      !original &&
+      (unstarted || results.some((result) => needsHistoryWork(result, job.migration_scope))),
+    recover,
+  };
 }

@@ -218,7 +218,7 @@ describe('manual per-account family exemptions and account access', () => {
     expect(account(1).Policy?.IsDisabled).toBe(true);
   });
 
-  it('does not copy an Emby family flag to a migrated Jellyfin destination or grant a whole-owner exemption', async () => {
+  it('carries only the Emby Family exemption to the exact migrated slot and keeps its sibling paid', async () => {
     await profile('e-sam', true, 'emby');
     service.mappings.save(
       {
@@ -232,12 +232,18 @@ describe('manual per-account family exemptions and account access', () => {
       },
       store.settings(),
     );
-    await provision('sloop');
-    expect(service.profiles.get('jellyfin', account(1).Id, store.settings())).toBeNull();
+    await provision('brigantine');
+    expect(service.profiles.get('jellyfin', account(1).Id, store.settings())).toMatchObject({
+      family: true,
+      owner_name: '',
+      notes: '',
+    });
+    expect(service.profiles.get('jellyfin', account(2).Id, store.settings())).toBeNull();
     expect(service.memberships.get(owner, store.settings())?.access_mode).toBe('subscription');
     expect(servers.played[account(1).Id]).toEqual(new Set(['3']));
     await cancel();
-    expect(account(1).Policy?.IsDisabled).toBe(true);
+    expect(account(1).Policy?.IsDisabled).toBe(false);
+    expect(account(2).Policy?.IsDisabled).toBe(true);
     expect(servers.users.emby.find((user) => user.Id === 'e-sam')?.Policy?.IsDisabled).toBe(false);
   });
 

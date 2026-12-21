@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ServiceError } from './errors.js';
 import { nameKey } from './identity.js';
+import { discordUsernameIndex } from './migration-owners.js';
 import type { Service } from './service.js';
 import type { StripeIntegration, StripeSubscriptionReview } from './stripe-integration.js';
 import type { UserOrganization } from './user-organization.js';
@@ -265,12 +266,7 @@ export class IdentityReview {
       .sort((a, b) => key(a.kind, a.id).localeCompare(key(b.kind, b.id)));
     const customers = this.customers(this.stripe.subscriptions());
     const members = new Map(roster.members.map((member) => [member.id, member]));
-    const nameMembers = new Map<string, IdentityDiscordMember[]>();
-    for (const member of roster.members)
-      nameMembers.set(nameKey(member.username), [
-        ...(nameMembers.get(nameKey(member.username)) ?? []),
-        member,
-      ]);
+    const nameMembers = discordUsernameIndex(roster.members);
     const exceptions = this.service.mediaOwnerships.exceptions(settings);
     const rows = new Map<string, IdentityReviewRow>();
     const getRow = (id: string, member: IdentityDiscordMember | null = null): IdentityReviewRow => {

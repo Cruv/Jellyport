@@ -267,7 +267,7 @@ it('keeps demonstration snapshot status readable and refuses every real mutation
 
 it.each(
   [undefined, false, true].flatMap((useSnapshots) =>
-    [undefined, 'complete', 'watched_only', 'played_favorites'].map((migrationScope) => ({
+    [undefined, 'watched_only', 'played_favorites'].map((migrationScope) => ({
       useSnapshots,
       migrationScope,
     })),
@@ -309,7 +309,7 @@ it.each(
   },
 );
 
-it.each([undefined, 'complete', 'watched_only', 'played_favorites'] as const)(
+it.each([undefined, 'watched_only', 'played_favorites'] as const)(
   'forwards approved snapshot generations with scope %s',
   async (migrationScope) => {
     const expected =
@@ -781,5 +781,24 @@ it.each(['watched_only', 'played_favorites'] as const)(
     });
     expect(accepted.statusCode).toBe(202);
     expect(migrate.mock.calls[0]?.[3]).toBe(scope);
+  },
+);
+
+it.each([undefined, false, true])(
+  'rejects new complete previews with snapshot selection %s',
+  async (useSnapshots) => {
+    const { app, headers } = await setup();
+    const result = await app.inject({
+      method: 'POST',
+      url: '/api/migrations/preview',
+      headers,
+      payload: {
+        source_user_ids: ['e-alex'],
+        migration_scope: 'complete',
+        use_snapshots: useSnapshots,
+      },
+    });
+    expect(result.statusCode).toBe(422);
+    expect(app.jellyport.store.jobs()).toHaveLength(0);
   },
 );

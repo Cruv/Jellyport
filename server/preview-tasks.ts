@@ -227,6 +227,9 @@ export class PreviewTasks<T> {
 
   private retain(entry: Entry<T>): void {
     clearTimeout(entry.timer);
+    // Ready reviews already have session, configuration and capacity bounds.
+    // Keep operator choices independent of the preparation deadline.
+    if (entry.value.status === 'ready' && this.options.retentionMs === undefined) return;
     entry.timer = setTimeout(() => this.remove(entry), this.options.retentionMs ?? 10 * 60_000);
     entry.timer.unref();
   }

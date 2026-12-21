@@ -8,6 +8,7 @@ import { DEFAULT_SETTINGS } from '../server/types.js';
 import { validateActivityRetentionDays } from '../server/settings.js';
 import { jobRetentionTimestamp } from '../server/job-retention.js';
 import { migrationDetails } from '../server/migration.js';
+import { jobOutcome, remainingMigrationIds } from '../server/job-outcome.js';
 import { DemoServers } from '../server/demo.js';
 
 const now = Date.parse('2026-10-17T12:00:00.000Z');
@@ -85,6 +86,40 @@ describe('automatic local activity retention', () => {
       BEGIN SELECT RAISE(ABORT,'already migrated'); END`);
     await reopen();
     expect(store.jobSummary('verified')?.outcome_status).toBe('completed');
+  });
+
+  it('retains neutral no-match labels across restart and lets the operator try again later', async () => {
+    const saved = report('unmatched', 'partial');
+    Object.assign(saved.results[0]!, {
+      source_user_id: 'source',
+      matched: 0,
+      unmatched: 2,
+      ambiguous: 0,
+      applied: 0,
+      migration_outcome: { version: 1, execution: 'verified', unresolved_source_history: 0 },
+      data: {
+        ...migrationDetails(),
+        write_metrics: { attempts: 0, succeeded: 0, failed: 0 },
+        verification: {
+          checked: 0,
+          verified: 0,
+          preserved_newer: 0,
+          missing: 0,
+          mismatched: 0,
+          unsupported_fields: 0,
+        },
+      },
+    });
+    store.saveJob(saved);
+    await reopen();
+    const summary = store.jobSummary(saved.id)!;
+    expect(jobOutcome(summary)).toEqual({
+      value: 'partial',
+      label: 'No matching titles',
+      needsReview: false,
+    });
+    expect(remainingMigrationIds(saved, ['source'])).toEqual(['source']);
+    expect(store.job(saved.id)).toEqual(saved);
   });
 
   it('defaults to disabled for existing installations and enabling saves independently without inline cleanup', async () => {

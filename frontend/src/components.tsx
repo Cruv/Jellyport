@@ -875,7 +875,9 @@ export function Modal({
         last = elements[elements.length - 1];
       if (
         event.shiftKey &&
-        (document.activeElement === first || !dialog.current?.contains(document.activeElement))
+        (document.activeElement === first ||
+          document.activeElement === current ||
+          !dialog.current?.contains(document.activeElement))
       ) {
         event.preventDefault();
         last.focus();
@@ -916,12 +918,17 @@ export function Modal({
     };
   }, []);
   useEffect(() => {
-    dialog.current?.querySelector<HTMLElement>('button, input, select, [tabindex]')?.focus();
+    const current = dialog.current;
+    if (!current) return;
+    // Focusing the container while a draft saves keeps focus inside the
+    // dialog and avoids opening the mobile keyboard.
+    (current.querySelector<HTMLElement>('.modal-header button:enabled') ?? current).focus();
   }, [title]);
   return (
     <div className="modal-backdrop">
       <section
         ref={dialog}
+        tabIndex={-1}
         className={`modal${wide ? ' modal-wide' : ''}`}
         role="dialog"
         aria-modal="true"

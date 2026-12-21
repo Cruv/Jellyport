@@ -23,6 +23,7 @@ import type { Job, SubscriptionInput } from './service.js';
 import type { MediaUser } from './media.js';
 import type { UserMapping } from './user-mappings.js';
 import { DEFAULT_MEMBERSHIP_TIERS } from './memberships.js';
+import { readRoleRoster, parseRoleMember } from './role-roster.js';
 import { onboardingRoleIds } from './onboarding-role-settings.js';
 import type { OnboardingDelivery } from './role-onboarding.js';
 import type { DiscordMemberSearchResult, DiscordMemberSummary } from './discord-members.js';
@@ -62,12 +63,7 @@ export interface BotService {
   recipientRequiresMembershipRole?(discordId: string): boolean;
   getJob(id: string): Job | null | undefined;
   recordSubscription(event: SubscriptionInput & { guild_id?: string }): Promise<unknown>;
-  onboardingRoleChange?(
-    owner: string,
-    before: string[],
-    after: string[],
-    guild: string,
-  ): Promise<void>;
+  reconcileRoles?(changed?: Map<string, string>): Promise<unknown>;
   reconcileMemberships?(): Promise<unknown>;
   adminAlerts?: AdminAlerts;
 }
@@ -87,6 +83,9 @@ const botConnectionFields = [
   'membership_tiers',
 ] as const satisfies readonly (keyof AppSettings)[];
 const botRuntimeFields = [
+  'auto_provision',
+  'auto_create_new_subscribers',
+  'auto_disable',
   'onboarding_roles',
   'discord_emby_role_id',
   'discord_jellyfin_role_id',
@@ -439,6 +438,27 @@ async function bounded<T>(
 
 export class BotManager {
   readonly service: BotService;
+  private roleTimer?: ReturnType<typeof setTimeout>;
+  private changedMembers = new Map<string, string>();
+  private requestRoleScan(client: Client, changed?: { id: string; username: string }) {
+    if (
+      this.client !== client ||
+      this.settings.new_subscriber_source !== 'mee6_roles' ||
+      !this.service.reconcileRoles
+    )
+      return;
+    if (changed) this.changedMembers.set(changed.id, changed.username);
+    if (this.roleTimer) return;
+    this.roleTimer = setTimeout(() => {
+      this.roleTimer = undefined;
+      const changed = this.changedMembers;
+      this.changedMembers = new Map();
+      void this.dispatchEvent(client, async () => {
+        await this.service.reconcileRoles?.(changed);
+      });
+    }, 150);
+  }
+
   onIdentityHint?: (hint: {
     id: string;
     username: string;
@@ -496,7 +516,10 @@ export class BotManager {
       this.settings = { ...settings };
       if (this.adminAlertTimer) clearInterval(this.adminAlertTimer);
       this.adminAlertTimer = null;
-      if (this.client?.isReady()) this.startAdminAlerts(this.client);
+      if (this.client?.isReady()) {
+        this.startAdminAlerts(this.client);
+        this.requestRoleScan(this.client);
+      }
     });
     this.changing = operation.catch(() => {});
     return operation;
@@ -559,6 +582,9 @@ export class BotManager {
   }
 
   private async stopUnlocked(): Promise<void> {
+    clearTimeout(this.roleTimer);
+    this.roleTimer = undefined;
+    this.changedMembers.clear();
     if (this.adminAlertTimer) clearInterval(this.adminAlertTimer);
     this.adminAlertTimer = null;
     const client = this.client;
@@ -603,10 +629,30 @@ export class BotManager {
       void this.dispatchEvent(client, callback);
     };
     client.on(Events.ClientReady, () => dispatch(() => this.handleReady(client)));
+    client.on(Events.ShardReady, () => this.requestRoleScan(client));
     client.on(Events.ShardResume, () => dispatch(() => this.handleReady(client)));
     client.on(Events.MessageCreate, (message) =>
       dispatch(() => this.handleSubscriptionMessage(message)),
     );
+    // Discord.js suppresses GuildMemberUpdate when its previous member is
+    // uncached. A raw notification only wakes the reader, never grants access.
+    client.on(Events.Raw, (packet) => {
+      if (packet.t === 'GUILD_CREATE' && packet.d?.id === this.settings.discord_guild_id) {
+        this.requestRoleScan(client);
+        return;
+      }
+      if (
+        !['GUILD_MEMBER_ADD', 'GUILD_MEMBER_UPDATE', 'GUILD_MEMBER_REMOVE'].includes(packet.t) ||
+        packet.d?.guild_id !== this.settings.discord_guild_id
+      )
+        return;
+      const user = packet.d.user;
+      if (user?.bot || !snowflake(user?.id)) return;
+      this.requestRoleScan(client, {
+        id: user.id,
+        username: typeof user.username === 'string' ? user.username : 'Discord member',
+      });
+    });
     client.on(Events.GuildMemberUpdate, (before, after) =>
       dispatch(() => this.handleMemberUpdate(before, after)),
     );
@@ -684,6 +730,7 @@ export class BotManager {
     if (this.client !== client) return;
     this.error = null;
     this.startAdminAlerts(client);
+    this.requestRoleScan(client);
     try {
       if (!this.registered) {
         await this.wait(this.guild().commands.set([botCommand(this.settings).toJSON()]), 20_000);
@@ -849,6 +896,50 @@ export class BotManager {
       if (error instanceof Stopped) throw error;
       throw new BotError('Discord roles could not be verified. Check bot access and try again.');
     }
+  }
+
+  async roleRoster() {
+    const client = this.client,
+      settings = this.settings,
+      guild = this.guild();
+    if (!client) throw new Stopped();
+    const roles = await this.onboardingRoles();
+    if (
+      roles.guild_id !== guild.id ||
+      onboardingRoleIds(settings).some((id) => !roles.roles.some((r) => r.id === id))
+    )
+      throw new BotError('Review the configured Discord roles.');
+    const deadline = AbortSignal.timeout(60000);
+    const members = await readRoleRoster(
+      () => guild.memberCount,
+      (after, limit) =>
+        this.wait(
+          client.rest.get(`/guilds/${guild.id}/members`, {
+            query: new URLSearchParams({ after, limit: String(limit) }),
+          }),
+          20000,
+          deadline,
+        ),
+    );
+    if (settings !== this.settings || client !== this.client || this.guild() !== guild)
+      throw new Stopped();
+    return members;
+  }
+  async verifyRoleLoss(id: string) {
+    const client = this.client,
+      guild = this.guild();
+    if (!client || snowflake(id) !== id) throw new Stopped();
+    let member;
+    try {
+      member = parseRoleMember(
+        await this.wait(client.rest.get(`/guilds/${guild.id}/members/${id}`), 20000),
+      );
+      if (member.bot || member.id !== id) throw new Stopped();
+    } catch (error) {
+      if (!isMissingMember(error)) throw error;
+    }
+    if (client !== this.client || this.guild() !== guild) throw new Stopped();
+    return member ?? null;
   }
 
   private async fetchOnboardingMember(userId: string): Promise<GuildMember> {
@@ -1956,34 +2047,13 @@ export class BotManager {
       after.guild.id !== settings.discord_guild_id
     )
       return;
-    const paidRoles = settings.new_subscriber_source === 'mee6_roles';
-    // Snapshot both sides before awaiting a handler. Discord.js can mutate the
-    // live member in place when the next gateway update arrives.
+    if (settings.new_subscriber_source === 'mee6_roles' || !settings.discord_role_events || !role)
+      return;
     const prior = before.roles.cache;
     const current = after.roles.cache;
-    if (
-      paidRoles &&
-      settings.onboarding_roles?.guild_id === after.guild.id &&
-      this.service.onboardingRoleChange &&
-      onboardingRoleIds(settings).some((id) => prior.has(id) !== current.has(id))
-    ) {
-      this.checkActive();
-      try {
-        await this.service.onboardingRoleChange(
-          after.id,
-          [...prior.keys()],
-          [...current.keys()],
-          after.guild.id,
-        );
-      } catch {
-        this.error =
-          'The onboarding role change could not be recorded. Review membership activity.';
-      }
-    }
-    if (!settings.discord_role_events || !role || this.settings !== settings) return;
     const hadRole = prior.has(role),
       hasRole = current.has(role);
-    if (hadRole === hasRole || (paidRoles && hasRole)) return;
+    if (hadRole === hasRole) return;
     this.checkActive();
     try {
       await this.service.recordSubscription({
@@ -2047,6 +2117,7 @@ export class BotManager {
 
   async handleMemberRemove(member: GuildMember | PartialGuildMember): Promise<void> {
     if (
+      this.settings.new_subscriber_source === 'mee6_roles' ||
       !this.settings.discord_role_events ||
       member.user.bot ||
       snowflake(member.guild.id) !== snowflake(this.settings.discord_guild_id)

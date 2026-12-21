@@ -73,7 +73,7 @@ async function fixture(overrides: Partial<Settings> = {}) {
     ...overrides,
   };
   const service = {
-    onboardingRoleChange: vi.fn(async (..._args: unknown[]) => {}),
+    reconcileRoles: vi.fn(async (..._args: unknown[]) => {}),
     recordSubscription: vi.fn(),
   };
   const recipient = member(requirements);
@@ -140,41 +140,26 @@ describe('paid role onboarding', () => {
     await expect(bot.onboardingRoles()).rejects.toThrow('Discord roles could not be verified');
   });
 
-  it('wakes the same owner on delayed roles even with ordinary subscriber events off', async () => {
-    const { change, service } = await fixture();
-    await change(member([]), member([paid]));
-    await change(member([paid]), member([paid, verified]));
-    await change(member([paid, verified]), member(requirements));
-    await change(member(requirements), member([...requirements, '900001']));
-    await change(member(requirements), member([extra, verified, tos]));
-    expect(service.onboardingRoleChange.mock.calls).toEqual([
-      [owner, [], [paid], guildId],
-      [owner, [paid], [paid, verified], guildId],
-      [owner, [paid, verified], requirements, guildId],
-      [owner, requirements, [extra, verified, tos], guildId],
-    ]);
+  it('reconciles current roles for an uncached raw update without trusting event roles', async () => {
+    const { client, service } = await fixture();
+    const update = (guild_id: string, bot = false) =>
+      client.emit('raw', {
+        t: 'GUILD_MEMBER_UPDATE',
+        d: { guild_id, user: { id: owner, username: 'crew', bot } },
+      });
+    update('800001');
+    update(guildId, true);
+    expect(service.reconcileRoles).not.toHaveBeenCalled();
+    update(guildId);
+    update(guildId);
+    await vi.waitFor(() =>
+      expect(service.reconcileRoles).toHaveBeenCalledWith(new Map([[owner, 'crew']])),
+    );
+    expect(service.reconcileRoles).toHaveBeenCalledOnce();
     expect(service.recordSubscription).not.toHaveBeenCalled();
   });
 
-  it('ignores partial, bot, foreign, and contradictory role updates', async () => {
-    const { change, service } = await fixture();
-    const bad = [
-      { ...member(requirements), partial: true },
-      { ...member(requirements), user: { ...member([]).user, partial: true } },
-      { ...member(requirements), user: { ...member([]).user, bot: true } },
-      { ...member(requirements), guild: { id: '800001' } },
-      { ...member(requirements), user: { ...member([]).user, id: '800001' } },
-      member(requirements, '800001'),
-    ];
-    for (const invalid of bad) {
-      await change(invalid, member([]));
-      await change(member([]), invalid);
-    }
-    expect(service.onboardingRoleChange).not.toHaveBeenCalled();
-    expect(service.recordSubscription).not.toHaveBeenCalled();
-  });
-
-  it('keeps expiry, suppresses generic positive role events and announcements', async () => {
+  it('never substitutes legacy role or announcement events for a verified paid roster', async () => {
     const { change, service, settings } = await fixture({
       discord_role_events: true,
       discord_message_events: true,
@@ -193,10 +178,7 @@ describe('paid role onboarding', () => {
     } as unknown as Message);
     expect(service.recordSubscription).not.toHaveBeenCalled();
     await change(member([settings.discord_member_role_id]), member([]));
-    expect(service.recordSubscription).toHaveBeenCalledOnce();
-    expect(service.recordSubscription).toHaveBeenCalledWith(
-      expect.objectContaining({ action: 'expire', discord_user_id: owner }),
-    );
+    expect(service.recordSubscription).not.toHaveBeenCalled();
   });
 
   it('checks exact fresh human membership and rejects same-name replacement roles', async () => {

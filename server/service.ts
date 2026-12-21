@@ -1,3 +1,4 @@
+import { scanRoles } from './role-reconciliation.js';
 import {
   guardSelectedCreation,
   prepareCreation,
@@ -23,6 +24,7 @@ import {
   verifiedRosters,
 } from './media-server-identity.js';
 import { migrationAccess } from './migration-entitlement.js';
+import { readPaidOwner, recordPaidTier } from './mee6-membership.js';
 import { assertCatchUpOwner } from './catch-up.js';
 import {
   carryMigrationFamily,
@@ -273,6 +275,7 @@ export interface ReviewedHouseholdAccess {
   input: HouseholdAccessInput;
   context: string;
   allowance: { limit: number; active: boolean };
+  paid_owner?: { username: string; tier_id: string } | null;
   servers: Partial<Record<MediaKind, string>>;
   summary: { disabled: boolean; account_limit: number; accounts: HouseholdAccessAccount[] };
 }
@@ -402,6 +405,7 @@ export interface Job {
   migration_scope?: MigrationScope;
 }
 export interface SubscriptionEvent {
+  role_expiry_revision?: string;
   stripe_entitlement?: StripeEntitlementFact;
   stripe_expiry_deferred?: true;
   stripe_price_review_required?: true;
@@ -2272,12 +2276,19 @@ export class Service {
       throw new ServiceError('The media server changed. Review account access again.');
     return info.Id;
   }
-  householdAccessAllowance(owner: string, settings: Settings) {
+  householdAccessAllowance(owner: string, settings: Settings, paidTier?: string | null) {
     const membership = this.memberships.get(owner, settings);
     const tiers = settings.membership_tiers ?? DEFAULT_MEMBERSHIP_TIERS;
     let limit = membership?.account_limit ?? 1;
     const paid = membership?.access_mode !== 'complimentary';
     let active = membership?.active !== false;
+    if (paid && settings.new_subscriber_source === 'mee6_roles' && paidTier !== undefined) {
+      const tier = tiers.find(({ id }) => id === paidTier);
+      return {
+        limit: tier?.account_limit ?? 0,
+        active: !!tier && active && !membership?.new_subscriber_pending,
+      };
+    }
     if (paid && membership) {
       const tier = tiers.find(({ id }) => id === membership.tier_id);
       if (tier) limit = Math.min(limit, tier.account_limit);
@@ -2305,9 +2316,21 @@ export class Service {
     if (this.demo) throw new ServiceError('Demo account access is read-only.');
     const settings = this.store.settings();
     const owner = input.expected_discord_user_id;
-    const enrollment = () => this.householdAccessAllowance(owner, settings);
-    const allowance = enrollment();
     const context = this.membershipWorkflowContext(owner);
+    let paid: ReviewedHouseholdAccess['paid_owner'];
+    if (
+      !input.disabled &&
+      settings.new_subscriber_source === 'mee6_roles' &&
+      this.recipientRequiresSubscription(owner)
+    ) {
+      authorize();
+      signal?.throwIfAborted();
+      this.assertDiscordAuthority(owner, settings);
+      const verified = await readPaidOwner(this, settings, owner);
+      paid = verified?.tier_id ? { username: verified.username, tier_id: verified.tier_id } : null;
+    }
+    const enrollment = () => this.householdAccessAllowance(owner, settings, paid && paid.tier_id);
+    const allowance = enrollment();
     const guard = () => {
       authorize();
       signal?.throwIfAborted();
@@ -2447,12 +2470,75 @@ export class Service {
     }
     guard();
     summary.accounts.sort((a, b) => a.slot - b.slot || a.kind.localeCompare(b.kind));
-    return { input, context, allowance, servers, summary };
+    return {
+      input,
+      context,
+      allowance,
+      servers,
+      summary,
+      ...(paid !== undefined ? { paid_owner: paid } : {}),
+    };
+  }
+  async expireRoleHousehold(
+    owner: string,
+    context: string,
+    guard: () => void,
+    verify: () => Promise<void>,
+  ) {
+    const settings = this.store.settings();
+    const member =
+      this.memberships.get(owner, settings) ??
+      this.listMemberships().find((item) => item.discord_user_id === owner);
+    guard();
+    if (
+      !settings.auto_disable ||
+      !member ||
+      member.access_mode !== 'subscription' ||
+      member.active === false ||
+      context !== this.membershipWorkflowContext(owner)
+    )
+      throw new ServiceError('Refresh the household before disabling access.');
+    const link = this.store.linksForMember(owner)[0];
+    const owned = this.mediaOwnerships.forOwner(owner, settings)[0];
+    const mapping = this.mappings.getAllForDiscord(owner, settings)[0];
+    const anchor = link
+      ? { kind: 'jellyfin' as const, user_id: link.remote_id, expected_username: link.username }
+      : owned
+        ? { kind: owned.kind, user_id: owned.account_id, expected_username: owned.username }
+        : mapping
+          ? {
+              kind: 'emby' as const,
+              user_id: mapping.source_user_id,
+              expected_username: mapping.source_username,
+            }
+          : undefined;
+    if (anchor) {
+      const reviewed = await this.reviewHouseholdAccess(
+        {
+          ...anchor,
+          expected_discord_user_id: owner,
+          disabled: true,
+          expected_profile_revision:
+            this.profiles.get(anchor.kind, anchor.user_id, settings)?.revision ?? '',
+        },
+        guard,
+      );
+      if (reviewed.context !== context)
+        throw new ServiceError('The household changed. Refresh members.');
+      await this.applyHouseholdAccess(reviewed, guard, undefined, verify);
+    }
+    guard();
+    return this.memberships.save(
+      { ...member, active: false, inactive_reason: 'expire' },
+      settings,
+      member.revision || undefined,
+    );
   }
   async applyHouseholdAccess(
     reviewed: ReviewedHouseholdAccess,
     authorize: () => void = () => {},
     signal?: AbortSignal,
+    verifyLoss?: () => Promise<void>,
   ) {
     const { input } = reviewed;
     const preflight = this.reviewHouseholdAccess(input, authorize, signal);
@@ -2461,12 +2547,25 @@ export class Service {
       throw new ServiceError(
         'Account access or the subscription changed. Review the household again.',
       );
-    const targets = current.summary.accounts.filter((account) => account.eligible);
+    const exceptions = verifyLoss
+      ? this.mediaOwnerships.exceptions(this.store.settings())
+      : undefined;
+    const targets = current.summary.accounts.filter(
+      (account) =>
+        account.eligible &&
+        (!verifyLoss ||
+          (input.disabled &&
+            !account.disabled &&
+            !exceptions?.has('account:' + account.kind + ':' + account.user_id) &&
+            !this.profiles.get(account.kind, account.user_id, this.store.settings())?.family)),
+    );
+    if (verifyLoss && !targets.length) return { disabled: true, changed: 0 };
     if (!targets.length)
       throw new ServiceError('No linked accounts qualify for this access change.');
     return this.mutationMutex.run(async () => {
       const settings = this.store.settings();
       const owner = input.expected_discord_user_id;
+      const paid = current.paid_owner;
       let context = current.context;
       let changed = 0;
       const assertCurrent = () => {
@@ -2476,7 +2575,10 @@ export class Service {
           context !== this.membershipWorkflowContext(owner) ||
           this.store.hasActiveMemberJob(owner) ||
           (!input.disabled &&
-            !isDeepStrictEqual(current.allowance, this.householdAccessAllowance(owner, settings)))
+            !isDeepStrictEqual(
+              current.allowance,
+              this.householdAccessAllowance(owner, settings, paid && paid.tier_id),
+            ))
         )
           throw new ServiceError('The household or subscription changed.');
       };
@@ -2517,12 +2619,38 @@ export class Service {
                   assertCurrent();
                   return target;
                 };
+                if (
+                  paid &&
+                  account.disabled &&
+                  !input.disabled &&
+                  !this.profiles.get(kind, user_id, settings)?.family
+                )
+                  await requireOnboardingRoles(
+                    this,
+                    owner,
+                    settings,
+                    paid.tier_id,
+                    account.slot,
+                    assertCurrent,
+                  );
                 const target = await read();
                 if (target.Policy!.IsDisabled !== account.disabled)
                   throw new ServiceError('The linked account access changed.');
                 authorize();
                 signal?.throwIfAborted();
-                if (kind === 'emby')
+                if (verifyLoss) {
+                  await verifyLoss();
+                  assertCurrent();
+                  if (
+                    this.profiles.get(kind, user_id, settings)?.family ||
+                    this.mediaOwnerships.exceptions(settings).has('account:' + kind + ':' + user_id)
+                  )
+                    throw new ServiceError('Family access or an account exception changed.');
+                  if (kind === 'jellyfin' && this.store.linkForRemote(user_id)) {
+                    this.store.setLinkPending(owner, true, account.slot);
+                    context = this.membershipWorkflowContext(owner);
+                  }
+                } else if (kind === 'emby')
                   releaseCutover(this.store, current.servers.emby!, user_id, username);
                 if (account.disabled !== input.disabled) {
                   try {
@@ -2539,7 +2667,10 @@ export class Service {
                   changed++;
                 }
                 const link = kind === 'jellyfin' ? this.store.linkForRemote(user_id) : null;
-                if (link) this.store.markLinkAccessManual(link);
+                if (link) {
+                  if (verifyLoss) this.store.saveLink(owner, username, user_id, true, account.slot);
+                  else this.store.markLinkAccessManual(link);
+                }
                 if (account.disabled !== input.disabled)
                   this.store.saveHouseholdAccessChange(owner, settings, {
                     kind,
@@ -2558,6 +2689,10 @@ export class Service {
           },
           signal,
         );
+      }
+      if (paid) {
+        assertCurrent();
+        recordPaidTier(this, settings, owner, paid.username, paid.tier_id);
       }
       return { disabled: input.disabled, changed };
     });
@@ -2882,7 +3017,7 @@ export class Service {
         'An existing account or access decision requires an explicit Jellyfin opt-in.',
       );
   }
-  private membershipWorkflowContext(discordId: string): string {
+  membershipWorkflowContext(discordId: string): string {
     const settings = this.store.settings();
     const owners = this.mediaOwnerships.forOwner(discordId, settings);
     const mappings = this.mappings.getAllForDiscord(discordId, settings);
@@ -4796,7 +4931,7 @@ export class Service {
       admissionGuard?.();
     }
     const mappingOwnerTargets = { ...explicitOwners, ...registeredMappingApprovals };
-    const explicitOwnerNames = linkOwnersOnly
+    const { names: explicitOwnerNames, tiers: paidTiers } = linkOwnersOnly
       ? await confirmMigrationSuggestions(
           this,
           ownerSuggestions,
@@ -4805,7 +4940,7 @@ export class Service {
           settings,
           admissionGuard,
         )
-      : new Map<string, string>();
+      : { names: new Map<string, string>(), tiers: new Map<string, string>() };
     if (!linkOwnersOnly)
       for (const recipient of new Set(
         requests.flatMap((request) => (request.discord_user_id ? [request.discord_user_id] : [])),
@@ -5188,6 +5323,8 @@ export class Service {
                 ).filter((addition) => addition.kind === 'emby');
               });
               this.mediaOwnerships.save(additions, settings);
+              for (const [id, tier] of paidTiers)
+                recordPaidTier(this, settings, id, explicitOwnerNames.get(id)!, tier);
               for (const request of queuedRequests) {
                 const proof = reviewedOwners[request.source_user_id ?? ''];
                 if (!proof) continue;
@@ -8195,6 +8332,12 @@ export class Service {
     if (!['applied', 'ignored'].includes(event.status))
       throw new ServiceError('Stripe membership action requires administrator review.');
   }
+  rolesStopped() {
+    return this.stopping;
+  }
+  async reconcileRoles(changed?: Map<string, string>) {
+    if (!this.stopping) await scanRoles(this, changed);
+  }
   async onboardingRoleChange(owner: string, before: string[], after: string[], guild: string) {
     if (!this.stopping) await onboardingRoleChange(this, owner, before, after, guild);
   }
@@ -9008,6 +9151,14 @@ export class Service {
   }
 
   private async reconcileMembershipPass(): Promise<void> {
+    if (
+      !this.stopping &&
+      this.bot?.roleRoster &&
+      this.store.settings().new_subscriber_source === 'mee6_roles'
+    ) {
+      await this.reconcileRoles();
+      return;
+    }
     if (!this.stopping && this.bot) await reconcileOnboarding(this);
     const settings = this.store.settings();
     const bot = this.bot;

@@ -1634,16 +1634,20 @@ export function SubscriptionsPage({
                         <tr key={event.id}>
                           <td data-label="Member">
                             <strong>{event.username || 'Discord member'}</strong>
-                            <small>{event.discord_user_id}</small>
+                            {event.source === 'mee6_roles' && event.result && !event.error && (
+                              <small>{event.result}</small>
+                            )}
                             {event.error && <small className="red">{event.error}</small>}
                             {event.status === 'superseded' && <small>{event.result}</small>}
                           </td>
                           <td data-label="Event">
                             <span>{names[event.action] || event.action}</span>
                             <small>
-                              {event.source === 'mee6_message'
-                                ? 'MEE6 announcement'
-                                : event.source || 'Discord'}
+                              {event.source === 'mee6_roles'
+                                ? 'Discord roles'
+                                : event.source === 'mee6_message'
+                                  ? 'MEE6 announcement'
+                                  : event.source || 'Discord'}
                             </small>
                             {event.action === 'subscribe' &&
                               event.source === 'mee6_message' &&
@@ -1662,7 +1666,21 @@ export function SubscriptionsPage({
                             {date(event.created_at)}
                           </td>
                           <td className="right nowrap" data-label="Actions">
-                            {['pending', 'failed'].includes(event.status) ? (
+                            {event.source === 'mee6_roles' && needsReview(event) ? (
+                              <button
+                                className="btn btn-small btn-primary"
+                                disabled={busy}
+                                onClick={() => review(event)}
+                              >
+                                {event.job_id
+                                  ? 'View operation'
+                                  : event.error?.includes('Emby')
+                                    ? 'Review in Migrate'
+                                    : !event.discord_user_id || event.error?.includes('Refresh')
+                                      ? 'Refresh members'
+                                      : 'Review member'}
+                              </button>
+                            ) : ['pending', 'failed'].includes(event.status) ? (
                               <div className="row-actions">
                                 <button
                                   className="btn btn-small btn-quiet"

@@ -230,6 +230,60 @@ it('bulk approval provisions the exact Discord household and numbered slots, nev
   expect((await read()).rows.filter((r) => r.decision === 'accepted')).toHaveLength(3);
 }, 15000);
 
+it('records the live Galleon tier atomically with approval, preserving history-only access and opt-outs', async () => {
+  const { service, servers, store, read, submit } = await fixture();
+  const owner = '111111111111111111';
+  const settings = store.settings();
+  const roles = ['310001', '310002', '310003'];
+  store.saveSettings({
+    ...settings,
+    new_subscriber_source: 'mee6_roles',
+    onboarding_roles: {
+      guild_id: settings.discord_guild_id,
+      verified_role_id: '310001',
+      tos_role_id: '310002',
+      tiers: [{ tier_id: 'galleon', role_id: '310003' }],
+    },
+  });
+  const member = { id: owner, username: 'crew_owner', roles };
+  service.bot!.onboardingMember = async () => member;
+  service.bot!.listIdentityMembers = async () => ({
+    complete: true,
+    members: [member],
+    fetched_at: new Date().toISOString(),
+  });
+  const billing = vi.fn().mockRejectedValue(new Error('Stripe is offline'));
+  service.reviewStripeMigrationMembership = billing;
+  const names = ['crew_owner', 'crew_owner_2', 'crew_owner_3'];
+  const Policy = { IsAdministrator: false, IsDisabled: false };
+  servers.users.emby = names.map((Name) => ({ Name, Id: 'e-' + Name, Policy }));
+  for (const name of names) servers.played['e-' + name] = new Set(['1']);
+  servers.users.jellyfin.push({ Name: names[0]!, Id: 'j-primary', Policy });
+  const plan = await read();
+  expect(plan.rows.filter((r) => r.confidence === 'high')).toHaveLength(3);
+  expect(service.memberships.get(owner, store.settings())).toBeNull();
+  store.db.exec(
+    "CREATE TRIGGER fail_plan BEFORE UPDATE ON migration_plans BEGIN SELECT RAISE(ABORT, 'synthetic rollback'); END",
+  );
+  const action = { revision: plan.revision, action: 'bulk' };
+  expect((await submit(action)).statusCode).toBeGreaterThanOrEqual(400);
+  expect(service.memberships.get(owner, store.settings())).toBeNull();
+  store.db.exec('DROP TRIGGER fail_plan');
+  const result = await submit(action);
+  expect(result.statusCode, result.body).toBe(202);
+  await vi.waitFor(() => expect(store.activeJobCount()).toBe(0), { timeout: 10000 });
+  expect(store.jobs()[0]?.status).toBe('completed');
+  expect(service.memberships.get(owner, store.settings())).toMatchObject({
+    tier_id: 'galleon',
+    account_limit: 3,
+    provision_jellyfin: false,
+    base_username: 'crew_owner',
+  });
+  expect(store.linksForMember(owner)).toHaveLength(3);
+  expect(servers.played['j-primary']).toEqual(new Set(['1']));
+  expect(billing).not.toHaveBeenCalled();
+}, 15000);
+
 it('uses local entitlement for suggestions and can merge an existing numbered account without an invoice request', async () => {
   const { service, store, servers, read, submit } = await fixture();
   const owner = '111111111111111111';

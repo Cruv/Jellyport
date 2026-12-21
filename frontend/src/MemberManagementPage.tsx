@@ -1,3 +1,4 @@
+import { RoleApprovals } from './RoleApprovals';
 import { useEffect, useState } from 'react';
 import { Heading } from './components';
 import IdentityReviewPanel from './IdentityReviewPanel';
@@ -57,6 +58,9 @@ export default function MemberManagementPage({
         title="Memberships"
         description="Connect identities, review access gaps, and manage paid or complimentary membership. Jellyfin is optional."
       />
+      {!demo && settings.new_subscriber_source === 'mee6_roles' && (
+        <RoleApprovals api={api} refresh={refresh} notify={notify} />
+      )}
       <Tabs
         id="member-management"
         label="Membership sections"

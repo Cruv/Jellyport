@@ -4,6 +4,7 @@ import type { Service, MigrationOwnerMembership } from './service.js';
 import { abortable } from './media.js';
 import { discordAuthority } from './discord-authority.js';
 import { eligibleSlot } from './migration-entitlement.js';
+import { readPaidOwner } from './mee6-membership.js';
 import { ServiceError } from './errors.js';
 import { parseAccountUsername } from './account-naming.js';
 import { nameKey } from './identity.js';
@@ -132,7 +133,7 @@ export async function confirmMigrationSuggestions(
   settings: Settings,
   guard?: () => void,
 ) {
-  const result = new Map<string, string>();
+  const result = { names: new Map<string, string>(), tiers: new Map<string, string>() };
   const pending = [...new Set(Object.values(recipients))];
   if (!pending.length) return result;
   const bot = service.bot;
@@ -168,14 +169,16 @@ export async function confirmMigrationSuggestions(
       while (pending.length) {
         guard?.();
         const id = pending.shift()!;
-        const verified = await bot.recipientIdentity(id, false);
+        const paid = await readPaidOwner(service, settings, id);
+        const verified = paid ?? (await bot.recipientIdentity(id, false));
         guard?.();
         if (
           verified.id !== id ||
           (proposedNames.has(id) && proposedNames.get(id) !== verified.username)
         )
           throw new ServiceError('A Discord owner changed. Refresh the migration.');
-        result.set(id, verified.username);
+        result.names.set(id, verified.username);
+        if (paid?.tier_id) result.tiers.set(id, paid.tier_id);
       }
     }),
   );

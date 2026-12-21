@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { catchUpProof } from './catch-up.js';
-import { requireOnboardingRoles } from './role-onboarding.js';
+import { requireOnboardingRoles, selectedPaidTier } from './role-onboarding.js';
 import { discordAuthority } from './discord-authority.js';
 import { ServiceError } from './errors.js';
 import { readLifecycle, saveLifecycle, type AccountLifecycle } from './household-lifecycle.js';
@@ -253,19 +253,8 @@ export async function cutover(
           // a manual enable, leaving observation of an earlier write independent.
           if (!disable && owner.owner) {
             const { owner: id, slot } = owner;
-            const currentMember = () => {
-              const allowed = service.householdAccessAllowance(id, settings);
-              const member = service.memberships.get(id, settings);
-              if (
-                !allowed.active ||
-                !slot ||
-                slot > allowed.limit ||
-                (!member && service.memberships.hasOtherScope(id, settings))
-              )
-                throw new ServiceError('The current household plan does not cover this account.');
-              return member;
-            };
-            const member = currentMember();
+            const member = service.memberships.get(id, settings);
+            let paidTier: string | null | undefined;
             if (
               settings.new_subscriber_source === 'mee6_roles' &&
               member?.access_mode !== 'complimentary'
@@ -274,19 +263,28 @@ export async function cutover(
                 service,
                 id,
                 settings,
-                member?.tier_id,
+                undefined,
                 slot,
                 check,
               );
               // Role lookup yielded. Preserve any intervening media or household edit.
               const fresh = await readAccess(service, settings, record, emby, jellyfin);
               roles.guard();
+              paidTier = selectedPaidTier(settings, roles.role_ids) ?? null;
               if (
                 policyKey(policy) !== policyKey(fresh) ||
-                currentMember()?.revision !== member?.revision
+                service.memberships.get(id, settings)?.revision !== member?.revision
               )
                 throw changed();
             }
+            const allowed = service.householdAccessAllowance(id, settings, paidTier);
+            if (
+              !allowed.active ||
+              !slot ||
+              slot > allowed.limit ||
+              (!member && service.memberships.hasOtherScope(id, settings))
+            )
+              throw new ServiceError('The current household plan does not cover this account.');
           }
           verified(record, disable);
           const next = { ...policy, IsDisabled: disable };

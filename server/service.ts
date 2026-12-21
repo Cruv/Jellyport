@@ -88,7 +88,8 @@ import {
   type DestinationReadEvent,
   type CatalogProgress,
 } from './media.js';
-import type { MigrationSubmission, Store } from './store.js';
+import type { MigrationSubmission, PendingMigrationCreation, Store } from './store.js';
+import { readLifecycle } from './household-lifecycle.js';
 import type { MediaServerObservation, Settings } from './types.js';
 import type { BotAdapter } from './bot-adapter.js';
 export type { BotAdapter } from './bot-adapter.js';
@@ -193,6 +194,8 @@ export interface JobRequest {
   source_ownership?: { server_id?: string; identity_hash: string | null };
   discord_user_id?: string | null;
   recover_target_id?: string;
+  /** Only the continuation route can queue a password-preserving recovery. */
+  continue_creation?: true;
   recovery_mapping_source_id?: string;
   mapping_id?: string;
   mapping_revision?: string;
@@ -318,12 +321,14 @@ export interface MigrationAmbiguitySummary extends MigrationItemSummary {
 /** Per account, including both result lists; full matching counts remain unbounded by display. */
 export const MAX_RESULT_DIAGNOSTIC_BYTES = 1024 * 1024;
 export interface JobResult extends Partial<JobStats> {
+  can_continue?: true;
   cloned_from_user_id?: string;
   cloned_from_username?: string;
   history_only?: true;
   migration_outcome?: {
     version: 1;
     execution: 'verified' | 'needs_review';
+    separate_delivery?: true;
     unresolved_source_history: number;
   };
   destination_catalog?: DestinationCatalogMetadata;
@@ -4080,6 +4085,197 @@ export class Service {
     }
     return disabled || !isDisabled || Boolean(link.disabled_by_jellyport);
   }
+  private readonly checkingCreations = new Map<string, Promise<Job>>();
+  canContinueMigration(job: Job, result: JobResult): boolean {
+    if (
+      job.kind !== 'migrate' ||
+      ['queued', 'running'].includes(job.status) ||
+      !result.source_user_id ||
+      !['failed', 'interrupted'].includes(result.status)
+    )
+      return false;
+    const pending = this.store.pendingMigrationCreation(result.username);
+    return pending?.job_id === job.id && pending.request.source_user_id === result.source_user_id;
+  }
+  async continueMigration(
+    jobId: string,
+    sourceId: string,
+    principal: string,
+    authorize: () => void,
+    signal: AbortSignal,
+  ): Promise<Job> {
+    authorize();
+    const key =
+      'continue:' +
+      createHash('sha256')
+        .update(JSON.stringify([jobId, sourceId]))
+        .digest('hex');
+    const receipt = this.store.migrationSubmission(key);
+    if (receipt) return this.getJob(receipt.id);
+    const active = this.checkingCreations.get(key);
+    if (active) {
+      const queued = await active;
+      authorize();
+      return structuredClone(queued);
+    }
+    const check = this.verifyInterruptedCreation(
+      jobId,
+      sourceId,
+      { key, owner: principal, requestHash: key },
+      authorize,
+      signal,
+    );
+    this.checkingCreations.set(key, check);
+    try {
+      return await check;
+    } finally {
+      this.checkingCreations.delete(key);
+    }
+  }
+  private async verifyInterruptedCreation(
+    jobId: string,
+    sourceId: string,
+    submission: MigrationSubmission,
+    authorize: () => void,
+    signal: AbortSignal,
+  ): Promise<Job> {
+    const job = this.getJob(jobId);
+    const result = job.results.find((row) => row.source_user_id === sourceId);
+    const pending = result && this.store.pendingMigrationCreation(result.username);
+    const request = pending?.request;
+    const source = request?.migration_source,
+      destination = request?.migration_destination;
+    const settings = this.store.settings();
+    const unavailable = () =>
+      new ServiceError(
+        `${result?.username ?? 'Account'} could not be verified. Inspect the account in Accounts before recovering it.`,
+      );
+    if (
+      !result ||
+      !pending ||
+      !request ||
+      !source ||
+      !destination ||
+      !this.canContinueMigration(job, result) ||
+      destination.target_user_id !== null ||
+      destination.username !== result.username ||
+      source.user_id !== sourceId ||
+      source.username !== destination.source_username ||
+      request.migration_scope !== job.migration_scope ||
+      request.history_only_target ||
+      request.catch_up ||
+      request.clone_source ||
+      request.recover_target_id
+    )
+      throw unavailable();
+    const check = () => {
+      authorize();
+      const current = this.store.pendingMigrationCreation(result.username);
+      const lifecycle = readLifecycle(this.store, source);
+      if (
+        !isDeepStrictEqual(current, pending) ||
+        pending.context !== this.membershipReviewSettings() ||
+        lifecycle.last_job_id !== jobId ||
+        lifecycle.state === 'migrating' ||
+        (settings.default_role_id &&
+          request.default_role_revision !==
+            this.roles.get(settings.default_role_id, settings)?.revision)
+      )
+        throw unavailable();
+      this.sourceOwnership(request, settings, source.server_id);
+      this.requestMapping(request, settings);
+      this.assertMembershipRequest(request, settings);
+    };
+    check();
+    await this.withClient(
+      settings,
+      'emby',
+      async (client) => {
+        const info = await client.systemInfo({ signal });
+        this.store.assertMediaIdentity('emby', settings, info.Id);
+        assertMigrationSource(source, info.Id, await client.user(sourceId));
+      },
+      signal,
+    );
+    check();
+    const recipient = request.discord_user_id;
+    const slot = request.membership_slot ?? 1;
+    const access = recipient ? await migrationAccess(this, recipient, settings, signal) : undefined;
+    if (access && !access.covers(slot) && !(access.manual && slot === 1))
+      throw new ServiceError(`Review ${result.username}’s current membership before continuing.`);
+    check();
+    const targetId = await this.withClient(
+      settings,
+      'jellyfin',
+      async (client) => {
+        const info = await client.systemInfo({ signal });
+        this.store.assertMediaIdentity('jellyfin', settings, info.Id);
+        if (info.Id !== destination.server_id) throw unavailable();
+        const username = result.username;
+        const users = await client.users();
+        const candidate = this.target(users, username);
+        const target = this.mappedTarget(
+          users,
+          this.requestMapping(request, settings),
+          username,
+          settings,
+          candidate?.Id,
+        );
+        const validate = (live: MediaUser | null) => {
+          check();
+          if (
+            !live?.Id ||
+            live.Id !== target?.Id ||
+            live.Name !== username ||
+            live.Id === settings.template_user_id ||
+            live.Policy?.IsAdministrator !== false ||
+            live.Policy.IsDisabled !== false ||
+            this.store.linkForRemote(live.Id) ||
+            this.mediaOwnerships.get('jellyfin', destination.server_id, live.Id, settings)
+          )
+            throw unavailable();
+        };
+        validate(target);
+        const password = this.store.accountPassword(this.store.account(username)!);
+        if (
+          !target ||
+          !password ||
+          !client.verifyCreatedAccount ||
+          !(await client
+            .verifyCreatedAccount(destination.server_id, target.Id, username, password)
+            .catch(() => false))
+        )
+          throw unavailable();
+        validate(await client.user(target.Id));
+        if ((await client.systemInfo({ signal })).Id !== destination.server_id) throw unavailable();
+        return target.Id;
+      },
+      signal,
+    );
+    check();
+    access?.assertCurrent();
+    return this.queue(
+      'migrate',
+      [
+        {
+          ...request,
+          recover_target_id: targetId,
+          continue_creation: true,
+          migration_destination: { ...destination, target_user_id: targetId },
+        },
+      ],
+      undefined,
+      undefined,
+      (_, next) => {
+        check();
+        this.store.transferPendingCreation(result.username, pending, next.id);
+      },
+      submission,
+      migrationSourceScope(this.store, settings, source.server_id),
+      job.destination_catalog_id ?? null,
+      jobId,
+    );
+  }
   async recoveryInfo(username: string): Promise<{
     username: string;
     target_exists: boolean;
@@ -5736,6 +5932,156 @@ export class Service {
       })
       .catch(() => {});
   }
+  // Offer only the latest definitively refused attempt. A pending journal entry
+  // survives crashes, so an ambiguous delivery can never become another send.
+  resendCandidates(job: Job) {
+    const rows = new Map<string, BotMessageHistory>();
+    if (
+      ['queued', 'running'].includes(job.status) ||
+      !job.results.some((r) => r.discord_delivery === 'failed')
+    )
+      return rows;
+    const available = this.store.unclaimedCredentialNames(job.id);
+    const messages = this.store.botMessages(job.id);
+    if (messages.length >= 1000) return rows;
+    for (const message of messages) {
+      if (
+        message.status !== 'failed' ||
+        !message.delivery_server ||
+        !available.has(message.account_username)
+      ) {
+        available.delete(message.account_username);
+        rows.delete(message.account_username);
+      } else rows.set(message.account_username, message);
+    }
+    return rows;
+  }
+  async resendCredentials(id: string, username: string) {
+    const fail = () =>
+      new ServiceError(
+        username + ': Check the linked account and current Discord member before sending.',
+      );
+    if (this.sendingCredentials.has(id))
+      throw new ServiceError(username + ': A message is in progress. Refresh this operation.');
+    this.sendingCredentials.add(id);
+    try {
+      const job = this.getJob(id);
+      const previous = this.resendCandidates(job).get(username);
+      const result = job.results.find((r) => r.username === username);
+      if (
+        !previous ||
+        !result?.created ||
+        !result.target_user_id ||
+        result.discord_delivery !== 'failed' ||
+        result.error
+      )
+        throw fail();
+      const target = result.target_user_id;
+      const settings = this.store.settings(),
+        member = previous.recipient_id,
+        slot = previous.membership_slot;
+      const server = previous.delivery_server!;
+      const verify = () => {
+        this.assertConnections(settings);
+        this.assertDiscordAuthority(member, settings);
+        const live = this.store.settings();
+        const link = this.store.link(member, slot);
+        const local = this.store.account(username);
+        if (
+          !live.discord_enabled ||
+          live.new_subscriber_source !== settings.new_subscriber_source ||
+          live.jellyfin_public_url !== settings.jellyfin_public_url ||
+          target === live.template_user_id ||
+          local?.remote_id !== target ||
+          local.status !== 'ready' ||
+          link?.remote_id !== target ||
+          link.username !== username ||
+          link.disabled_by_jellyport ||
+          link.pending_disabled != null ||
+          previous.delivery_authority !== discordAuthority(live)
+        )
+          throw fail();
+      };
+      verify();
+      const access = await migrationAccess(this, member, settings);
+      if (!access.covers(slot)) throw fail();
+      const roles =
+        settings.new_subscriber_source === 'mee6_roles'
+          ? await requireOnboardingRoles(this, member, settings, undefined, slot, verify)
+          : undefined;
+      await this.withClient(settings, 'jellyfin', async (client) => {
+        const info = await client.systemInfo();
+        if (info.Id !== server) throw fail();
+        const user = await client.user(target);
+        if (
+          user.Id !== target ||
+          user.Name !== username ||
+          user.Policy?.IsDisabled !== false ||
+          user.Policy.IsAdministrator !== false
+        )
+          throw fail();
+      });
+      verify();
+      access.assertCurrent();
+      const bot = this.requireBot();
+      const secret = this.store.deliveryCredential(id, username);
+      if (!secret || !this.resendCandidates(job).has(username)) throw fail();
+      const pending: BotMessageHistory = {
+        ...previous,
+        id: randomUUID(),
+        status: 'pending',
+        created_at: now(),
+        delivery_issue: undefined,
+      };
+      const publicUrl = settings.jellyfin_public_url || settings.jellyfin_url;
+      const body = accountCredentialMessage(settings, username, secret.password);
+      this.store.beginRedelivery(id, previous.id, pending);
+      let receipt: BotMessageReceipt | void;
+      try {
+        receipt = await bot.sendCredentials(
+          member,
+          username,
+          secret.password,
+          publicUrl,
+          this.recipientRequiresMembershipRole(member),
+          body,
+          roles,
+          (recipient, name) => {
+            verify();
+            access.assertCurrent();
+            if (recipient !== member || name !== previous.recipient_username) throw fail();
+          },
+        );
+      } catch (error) {
+        const issue = error instanceof DiscordDeliveryError ? error.issue : 'send_error';
+        this.store.saveBotMessage(id, {
+          ...pending,
+          status: issue === 'rejected' || issue === 'unavailable' ? 'failed' : 'uncertain',
+          delivery_issue: issue,
+        });
+        result.delivery_issue = issue;
+        result.delivery_error =
+          discordDeliveryIssueLabel(issue) ?? 'Open this account to review delivery.';
+        this.save(job);
+        return;
+      }
+      this.store.saveBotMessage(id, {
+        ...pending,
+        status: 'sent',
+        message_id: receipt?.message_id,
+        channel_id: receipt?.channel_id,
+        sent_at: receipt?.sent_at ?? now(),
+      });
+      this.store.deleteCredentials(id, username);
+      result.discord_delivery = 'sent';
+      delete result.delivery_issue;
+      delete result.delivery_error;
+      this.save(job);
+    } finally {
+      this.sendingCredentials.delete(id);
+    }
+  }
+  readonly sendingCredentials = new Set<string>();
   getJob(id: string): Job {
     const job = this.store.job(id);
     if (!job) throw new ServiceError('Job not found.');
@@ -5876,6 +6222,7 @@ export class Service {
     confirmMigrationSource?: () => Promise<void>,
     confirmPaidRoles?: () => Promise<unknown>,
     checkCreated?: (target: MediaUser) => void,
+    creation?: PendingMigrationCreation,
   ): Promise<[MediaUser, boolean, string | null]> {
     const roleGuard = async () => {
       if (template.accountRole) await this.requireRoleServer(jellyfin, template.accountRole);
@@ -5897,7 +6244,8 @@ export class Service {
         forExisting &&
         (!live ||
           live.Policy?.IsAdministrator !== false ||
-          (!recoverTargetId && live.Policy.IsDisabled !== false))
+          ((!recoverTargetId || creation?.request.continue_creation) &&
+            live.Policy.IsDisabled !== false))
       )
         throw new ServiceError(
           'The destination account is disabled, protected or unverifiable. Prepare a new migration review.',
@@ -5952,20 +6300,41 @@ export class Service {
         throw new ServiceError(
           'Recovery target changed. Inspect the account again; no password was reset.',
         );
-      password = preparedPassword(this.store.accountPassword(local) ?? generatePassword(settings));
-      this.store.saveAccount(
-        username,
-        target.Id,
-        deferActivation ? 'clone_incomplete' : 'provisioning',
-        password,
-      );
-      await roleGuard();
-      if (migrationPin) await validatePin(await jellyfin.user(target.Id), true);
-      await jellyfin.setPassword(target.Id, password);
+      if (creation?.request.continue_creation) {
+        const pending = this.store.pendingMigrationCreation(username);
+        const original = this.store.accountPassword(local);
+        if (
+          !original ||
+          pending?.job_id !== creation.job_id ||
+          pending.context !== this.membershipReviewSettings() ||
+          pending.request.source_user_id !== creation.request.source_user_id ||
+          target.Policy?.IsAdministrator !== false ||
+          target.Policy.IsDisabled !== false
+        )
+          throw new ServiceError(
+            `Review ${username} in Accounts. The interrupted creation changed.`,
+          );
+        password = preparedPassword(original);
+        await confirmMigrationSource?.();
+        await validatePin(await jellyfin.user(target.Id), true);
+      } else {
+        password = preparedPassword(
+          this.store.accountPassword(local) ?? generatePassword(settings),
+        );
+        this.store.saveAccount(
+          username,
+          target.Id,
+          deferActivation ? 'clone_incomplete' : 'provisioning',
+          password,
+        );
+        await roleGuard();
+        if (migrationPin) await validatePin(await jellyfin.user(target.Id), true);
+        await jellyfin.setPassword(target.Id, password);
+      }
     }
     if (target) {
       if (recoverTargetId) {
-        /* Explicit inspected recovery already reset this tracked account. */
+        /* Recovery already verified this account or performed an approved password reset. */
       } else if (local && local.remote_id === target.Id && local.status === 'provisioning') {
         password = preparedPassword(
           this.store.accountPassword(local) ?? generatePassword(settings),
@@ -6008,6 +6377,7 @@ export class Service {
         null,
         deferActivation ? 'clone_uncertain' : 'uncertain',
         password,
+        creation,
       );
       try {
         target = await jellyfin.createUser(username, password);
@@ -6016,12 +6386,7 @@ export class Service {
           this.store.saveAccount(username, null, 'rejected');
           throw error;
         }
-        this.store.saveAccount(
-          username,
-          null,
-          deferActivation ? 'clone_uncertain' : 'uncertain',
-          password,
-        );
+        // Keep the original encrypted pre-POST journal, including its deadline.
         throw new ServiceError(
           'Account creation outcome is uncertain. Inspect Jellyfin before retrying; no password was reset.',
         );
@@ -7074,9 +7439,14 @@ export class Service {
     const owner = recipient ?? registeredSource.value?.discord_user_id ?? mapping?.discord_user_id;
     const slot = request.membership_slot ?? mapping?.membership_slot ?? 1;
     const needsProvision =
-      !currentTarget || this.store.account(username)?.status === 'provisioning';
+      !currentTarget ||
+      !!request.continue_creation ||
+      this.store.account(username)?.status === 'provisioning';
     const access =
-      request.link_owners_only && !historyOnly && owner && needsProvision
+      (request.link_owners_only || request.continue_creation) &&
+      !historyOnly &&
+      owner &&
+      needsProvision
         ? await migrationAccess(this, owner, settings, this.jobControllers.get(job.id)?.signal)
         : undefined;
     if (access && !access.covers(slot) && !(slot === 1 && access.manual))
@@ -7125,7 +7495,10 @@ export class Service {
       // Finish the fresh destination check before configuration, even when the
       // source could not be verified. Its exact target is needed for recovery.
       if (migrationPin)
-        await validateLiveDestination(target.Id, Boolean(request.recover_target_id));
+        await validateLiveDestination(
+          target.Id,
+          Boolean(request.recover_target_id && !request.continue_creation),
+        );
       if (!historyOnly && targetOwnershipServerId && !targetOwnershipPin) {
         const owner = this.mediaOwnerships.get(
           'jellyfin',
@@ -7210,6 +7583,11 @@ export class Service {
                       )
                   : undefined,
                 selected?.checkCreated,
+                job.kind === 'migrate' &&
+                  request.source_user_id &&
+                  (!currentTarget || request.continue_creation)
+                  ? { job_id: job.id, request, context: this.membershipReviewSettings() }
+                  : undefined,
               );
         Object.assign(result, { created, target_user_id: target.Id });
         destinationId = target.Id;
@@ -7735,6 +8113,8 @@ export class Service {
             kind: 'credentials',
             recipient_id: recipient,
             recipient_username: identity.username,
+            delivery_server: targetOwnershipServerId ?? undefined,
+            delivery_authority: discordAuthority(settings),
             account_username: username,
             membership_slot: slot,
             content: '',
@@ -7804,9 +8184,11 @@ export class Service {
         const writes = result.data.write_metrics;
         result.migration_outcome = {
           version: 1,
+          ...(result.delivery_error || result.discord_delivery === 'failed'
+            ? { separate_delivery: true as const }
+            : {}),
           execution:
             !result.error &&
-            !result.delivery_error &&
             !result.warnings?.length &&
             !result.data.failed_items &&
             !result.data.warnings.some((warning) => !informationalWarnings.has(warning)) &&

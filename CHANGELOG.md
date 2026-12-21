@@ -1,5 +1,11 @@
 # Jellyport changelog
 
+## [0.44.0] - 2026-12-21
+
+- See account issues first. Resend a refused private message without repeating the history merge.
+- Check and continue an interrupted creation with the original account and history selection.
+- Undo a completed cutover from its refreshed row. Bulk actions clear their selection.
+
 ## [0.43.0] - 2026-12-21
 
 - Stripe connects customers with a confirmed Discord ID and matching paid role during sync. Confirm remaining name matches together and choose unmatched members by hand.

@@ -397,3 +397,81 @@ it('F-3 leaves an approved Discord access exception in place on paid role loss',
   await request('/api/discord/role-review', { action: 'refresh', revision: '' });
   expect(await signIn(gateway.messages[0]!)).toBe('exceptional');
 });
+
+it('F-8 keeps verified history synced when Discord refuses a message and retries delivery only once', async () => {
+  const { gateway, enable, request, ids, media, signIn } = await install();
+  const owner = gateway.join('refused1', [ids.sloop, ids.verified, ids.tos], { silent: true });
+  gateway.refused.add(owner);
+  for (const Name of ['refused1', 'sent1']) {
+    if (Name === 'sent1') gateway.join(Name, [ids.sloop, ids.verified, ids.tos], { silent: true });
+    media.users.emby.push({
+      Id: 'e-' + Name,
+      Name,
+      Policy: { IsAdministrator: false, IsDisabled: false, EnableAllFolders: true },
+    });
+    media.played['e-' + Name] = new Set(['1', '2']);
+  }
+  await enable();
+  const path = '/api/migrations/plan';
+  const plan = await request(path);
+  const reply = await request(path, { action: 'bulk', revision: plan.revision });
+  const url = '/api/jobs/' + reply.jobs[0];
+  await waitFor(async () => expect((await request(url)).status).toMatch(/completed|partial/));
+  const job = await request(url);
+  const row = job.results.find((r: { username: string }) => r.username === 'refused1');
+  expect(row).toMatchObject({
+    can_resend: true,
+    discord_delivery: 'failed',
+    migration_outcome: { execution: 'verified' },
+  });
+  expect(
+    (await request(path)).rows.find(
+      (r: { source_username: string }) => r.source_username === 'refused1',
+    ),
+  ).toMatchObject({ decision: 'accepted' });
+  expect((await request(url + '/summary')).outcome_status).toBe('completed');
+  expect(gateway.messages).toHaveLength(2);
+  gateway.refused.clear();
+  const resend = () => request(url + '/resend', { username: row.username });
+  expect(
+    (await Promise.allSettled([resend(), resend()])).filter((r) => r.status === 'fulfilled'),
+  ).toHaveLength(1);
+  expect(gateway.messages).toHaveLength(3);
+  expect(await signIn(gateway.messages.at(-1)!)).toBe('refused1');
+  expect(fixture.app.jellyport.store.credentialDeliveryIssues(6)).toHaveLength(0);
+  expect((await request(url)).credential_availability.available).toBe(0);
+  await expect(resend()).rejects.toThrow();
+  expect(media.users.jellyfin.filter((u) => u.Name === row.username)).toHaveLength(1);
+  expect(gateway.messages).toHaveLength(3);
+});
+
+it.each(['lost', 'claimed', 'changed', 'expired'] as const)(
+  'F-8 withholds a resend after a %s delivery or account',
+  async (fault) => {
+    const { gateway, enable, request, ids, media } = await install();
+    const Name = 'noresend';
+    const owner = gateway.join(Name, [ids.sloop, ids.verified, ids.tos], { silent: true });
+    if (fault === 'lost') gateway.faults.dropMessageResponse = true;
+    else gateway.refused.add(owner);
+    media.users.emby.push({
+      Id: 'noresend-id',
+      Name,
+      Policy: { IsAdministrator: false, IsDisabled: false, EnableAllFolders: true },
+    });
+    media.played['noresend-id'] = new Set(['1', '2']);
+    await enable();
+    const path = '/api/migrations/plan',
+      plan = await request(path);
+    const reply = await request(path, { action: 'bulk', revision: plan.revision });
+    const url = '/api/jobs/' + reply.jobs[0];
+    await waitFor(async () => expect((await request(url)).status).toMatch(/completed|partial/));
+    expect(gateway.messages).toHaveLength(1);
+    gateway.refused.clear();
+    if (fault === 'claimed') await request(url + '/credentials', { recoverable: true });
+    if (fault === 'changed')
+      media.users.jellyfin.find((u) => u.Name === Name)!.Name = 'replacement';
+    if (fault === 'expired') gateway.update(owner, [ids.verified, ids.tos]);
+    await expect(request(url + '/resend', { username: Name })).rejects.toThrow();
+    expect(gateway.messages).toHaveLength(1);
+  },
+);

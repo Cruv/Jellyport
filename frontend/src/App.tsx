@@ -61,6 +61,7 @@ import {
   type ApiOptions,
   type Credential,
   type Job,
+  type JobResult,
   type Overview,
   type Page,
   type Preview,
@@ -199,6 +200,7 @@ const nextPreviewPoll = (signal: AbortSignal) =>
   });
 
 function rosterChanged(previous: LiveOperations, next: LiveOperations) {
+  if(next.cutover && next.cutover.revision !== (previous.cutover?.revision??0)) return true;
   // A long job may have fallen outside the recent list. A missing active ID
   // proves it finished only when the active list itself is complete.
   const activeComplete = next.active_count === next.active.length;
@@ -990,7 +992,7 @@ export default function App() {
         if (!controller.signal.aborted && !document.hidden) {
           const wait = wakePending
             ? 0
-            : operationPollDelay(!!previous?.active_count || !!displayedJob(), failures);
+            : operationPollDelay(!!previous?.active_count || !!previous?.cutover?.pending || !!displayedJob(), failures);
           wakePending = false;
           timer = setTimeout(() => void poll(), wait);
         }
@@ -1339,6 +1341,24 @@ export default function App() {
       setSelected(new Set());
       created(job);
       notify('Migration started. You can follow its progress here.');
+    });
+  }
+  function resolveAccount(job: Job, result: JobResult, action: 'resend' | 'continue') {
+    const version = dialogVersion.current;
+    void work('resolve-account', async () => {
+      const next = await api<Job>('/api/jobs/' + encodeURIComponent(job.id) + '/' + action, {
+        method: 'POST',
+        body:
+          action === 'resend'
+            ? { username: result.username }
+            : { source_user_id: result.source_user_id },
+      });
+      if (version !== dialogVersion.current) return;
+      if (action === 'continue') created(next);
+      else {
+        await openJob(job.id);
+        setActivityRefresh((value) => value + 1);
+      }
     });
   }
   function cancelJob(id: string) {
@@ -1981,6 +2001,7 @@ export default function App() {
         {session?.authenticated && dialog && (
           <DialogContent
             api={api}
+            resolveAccount={resolveAccount}
             reviewFollowUp={reviewFollowUp}
             dialog={dialog}
             close={dismissDialog}
@@ -2188,6 +2209,7 @@ function DialogContent({
   close,
   startMigration,
   refreshPreview,
+  resolveAccount,
   reviewFollowUp,
   reveal,
   cancelJob,
@@ -2204,6 +2226,7 @@ function DialogContent({
   close: () => void;
   startMigration: (event: FormEvent<HTMLFormElement>) => void;
   refreshPreview: () => void;
+  resolveAccount: (job: Job, result: JobResult, action: 'resend' | 'continue') => void;
   reviewFollowUp: (id: string) => void;
   reveal: (id: string) => void;
   cancelJob: (id: string) => void;
@@ -2253,16 +2276,31 @@ function DialogContent({
               data.preferences?.length ||
               data.avatar),
         ));
-    const results = (job.results ?? []).map((result) => ({
-      result,
-      report: migrationReport(result),
-    }));
+    const results = (job.results ?? [])
+      .map((result) => ({
+        result,
+        report: migrationReport(result),
+        attention: !!(
+          result.can_continue ||
+          result.delivery_error ||
+          result.discord_delivery === 'failed' ||
+          result.discord_delivery === 'uncertain' ||
+          resultOutcome(result, job.migration_scope).needsReview
+        ),
+      }))
+      .sort((a, b) => Number(b.attention) - Number(a.attention));
+    const resends = results.filter((r) => r.result.can_resend).length;
+    const done = results.filter(
+      (r) => !r.attention && resultOutcome(r.result, job.migration_scope).value === 'completed',
+    ).length;
+    const directRecovery = results.some((r) => r.result.can_continue);
     const mayHaveCredentials =
       !activeJob(job) &&
       (job.credential_availability
         ? job.credential_availability.available > 0
         : job.results?.some((result) => result.created && result.discord_delivery !== 'sent'));
-    const guidance = migrationJob && migrationGuidance(job, !!mayHaveCredentials);
+    const guidance =
+      migrationJob && !directRecovery && migrationGuidance(job, !!mayHaveCredentials);
     const actions = migrationJob ? job.migration_actions : undefined;
     return (
       <Modal
@@ -2342,7 +2380,8 @@ function DialogContent({
             {guidance.text}
           </Callout>
         )}
-        {(!!actions?.recover.length || (job.kind === 'create' && jobOutcome(job).needsReview)) && (
+        {((!!actions?.recover.length && !directRecovery) ||
+          (job.kind === 'create' && jobOutcome(job).needsReview)) && (
           <button
             type="button"
             className="btn btn-quiet"
@@ -2391,266 +2430,326 @@ function DialogContent({
             Open the reveal in that session.
           </Callout>
         )}
-        {results.map(({ result, report }, index) => (
-          <section className="job-result" key={index}>
-            <div className="job-result-header">
-              <h3>{result.username || 'User'}</h3>
-              <Status
-                {...(migrationJob
-                  ? resultOutcome(result, job.migration_scope)
-                  : { value: result.status })}
+        {results.length > 1 && finishedJob(job) && (
+          <p className="muted">
+            {done} done{resends > 0 && <> · {resends} to resend</>}
+          </p>
+        )}
+        {results.map(({ result, report, attention }, index) =>
+          results.length > 5 && !attention && finishedJob(job) ? (
+            <details className="job-result" key={result.source_user_id ?? index}>
+              <summary>
+                {result.username} · {resultOutcome(result, job.migration_scope).label ?? 'Done'}
+              </summary>
+              {migrationJob && <MigrationCoverage result={result} />}
+              <DiscordDeliverySummary result={result} />
+              <Issues
+                label="Unmatched items"
+                items={result.unmatched_items}
+                count={result.unmatched}
               />
-            </div>
-            {result.history_only && (
-              <p className="subtle text-small">Watch history only · existing protected account</p>
-            )}
-            {result.cloned_from_username && (
-              <p className="muted">Cloned from Jellyfin: {result.cloned_from_username}</p>
-            )}
-            {!cloneJob && result.source_username && result.source_username !== result.username && (
-              <p className="subtle text-small">
-                Emby: {result.source_username} → Jellyfin: {result.username}
-              </p>
-            )}
-            {result.role_name && (
-              <p className="subtle text-small">
-                Account role: {result.role_name} · Applied groups:{' '}
-                {result.role_sections
-                  ?.map(
-                    (section) =>
-                      ({
-                        policy: 'permissions',
-                        configuration: 'account preferences',
-                        display: 'Home preferences',
-                      })[section],
-                  )
-                  .join(', ') || 'none'}
-              </p>
-            )}
-            <div className="job-meta">
-              {result.created && (
-                <span>
-                  <Icon name="userPlus" /> New account
-                </span>
+              <Issues
+                label="Ambiguous items"
+                items={result.ambiguous_items}
+                count={result.ambiguous}
+                ambiguous
+              />
+            </details>
+          ) : (
+            <section className="job-result" key={index}>
+              <div className="job-result-header">
+                <h3>{result.username || 'User'}</h3>
+                <Status
+                  {...(migrationJob
+                    ? resultOutcome(result, job.migration_scope)
+                    : { value: result.status })}
+                />
+              </div>
+              {result.can_resend && (
+                <button
+                  className="btn btn-primary"
+                  disabled={busy.has('resolve-account')}
+                  onClick={() => resolveAccount(job, result, 'resend')}
+                >
+                  Resend private message
+                </button>
               )}
-              {result.matched !== undefined && (!migrationJob || activeJob(job)) && (
-                <span>{num(result.matched)} matched</span>
+              {result.can_continue && (
+                <button
+                  className="btn btn-primary"
+                  disabled={busy.has('resolve-account')}
+                  onClick={() => resolveAccount(job, result, 'continue')}
+                >
+                  Check and continue
+                </button>
               )}
-              {result.applied !== undefined && (
-                <span className="mint">
-                  {num(result.applied)}{' '}
-                  {job.migration_scope === 'played_favorites' ? 'item updates' : 'played updates'}
-                </span>
+              {result.history_only && (
+                <p className="subtle text-small">Watch history only · existing protected account</p>
               )}
-              {!!result.already_played && <span>{num(result.already_played)} already played</span>}
-              {job.migration_scope === 'played_favorites' &&
-                result.source_favorites !== undefined && (
-                  <span>{num(result.source_favorites)} source favorites</span>
+              {result.cloned_from_username && (
+                <p className="muted">Cloned from Jellyfin: {result.cloned_from_username}</p>
+              )}
+              {!cloneJob &&
+                result.source_username &&
+                result.source_username !== result.username && (
+                  <p className="subtle text-small">
+                    Emby: {result.source_username} → Jellyfin: {result.username}
+                  </p>
                 )}
-              {!migrationJob && !!result.unmatched && (
-                <span>{num(result.unmatched)} unmatched</span>
-              )}
-              {!migrationJob && !!result.ambiguous && (
-                <span>{num(result.ambiguous)} ambiguous</span>
-              )}
-              {result.data && (
-                <>
-                  {result.applied === undefined && (
-                    <span>{num(result.data.items_updated)} items updated</span>
-                  )}
-                  {!!report.failed && <span>{num(report.failed)} failed updates</span>}
-                  {!!result.data.favorites && (
-                    <span>
-                      {num(result.data.favorites)}{' '}
-                      {job.migration_scope === 'played_favorites' ? 'favorites added' : 'favorites'}
-                    </span>
-                  )}
-                  {!!result.data.resume_positions && (
-                    <span>{num(result.data.resume_positions)} resume positions</span>
-                  )}
-                  {!!result.data.play_counts && (
-                    <span>{num(result.data.play_counts)} play counts</span>
-                  )}
-                  {!!result.data.last_played_dates && (
-                    <span>{num(result.data.last_played_dates)} playback dates</span>
-                  )}
-                  {!!result.data.ratings && <span>{num(result.data.ratings)} ratings / likes</span>}
-                  {!!result.data.playlists_created && (
-                    <span>{num(result.data.playlists_created)} playlists created</span>
-                  )}
-                  {!!result.data.playlists_existing && (
-                    <span>{num(result.data.playlists_existing)} playlists already imported</span>
-                  )}
-                  {!!result.data.playlist_items_added && (
-                    <span>{num(result.data.playlist_items_added)} playlist entries</span>
-                  )}
-                  {!!result.data.preferences?.length && (
-                    <span>{result.data.preferences.length} playback preferences</span>
-                  )}
-                  {result.data.avatar && <span>Profile image copied</span>}
-                </>
-              )}
-            </div>
-            {!!report.verification?.unsupported_fields && (
-              <p className="subtle text-small">
-                {num(report.verification.unsupported_fields)}{' '}
-                {report.verification.unsupported_fields === 1 ? 'change' : 'changes'} skipped
-              </p>
-            )}
-            {!!report.failed && (
-              <details className="disclosure">
-                <summary>
-                  {job.migration_scope === 'watched_only'
-                    ? 'Failed played updates'
-                    : 'Failed item updates'}{' '}
-                  ({num(report.failed)})
-                </summary>
-                {result.data?.failed_updates?.length ? (
-                  <>
-                    <ul>
-                      {result.data?.failed_updates.slice(0, 200).map((failure, failureIndex) => (
-                        <li key={`${failure.target_id}-${failureIndex}`}>
-                          <code>{failure.target_id}</code> · {failure.item_type || 'Unknown type'} ·{' '}
-                          {failure.error}
-                        </li>
-                      ))}
-                    </ul>
-                    {report.failed > Math.min(result.data?.failed_updates.length, 200) && (
-                      <p className="mt-8">
-                        Showing {num(Math.min(result.data?.failed_updates.length, 200))} of{' '}
-                        {num(report.failed)} failed updates. At most 200 item details are retained
-                        per account.
-                      </p>
-                    )}
-                  </>
-                ) : (
-                  <p className="mt-8">Individual failure details were not recorded for this job.</p>
-                )}
-              </details>
-            )}
-            {report.verification &&
-              !!(
-                report.verification.verified ||
-                report.verification.preserved_newer ||
-                report.verification.missing ||
-                report.verification.mismatched
-              ) && (
+              {result.role_name && (
                 <p className="subtle text-small">
-                  Independent{' '}
-                  {job.migration_scope === 'played_favorites'
-                    ? 'played-status and favorites'
-                    : job.migration_scope === 'watched_only'
-                      ? 'played-status'
-                      : 'history'}{' '}
-                  verification: {num(report.verification.verified)} verified
-                  {!!report.verification.preserved_newer && (
-                    <>
-                      {' '}
-                      · {num(report.verification.preserved_newer)} newer Jellyfin entries preserved
-                    </>
-                  )}
-                  {!!report.verification.missing && (
-                    <> · {num(report.verification.missing)} missing</>
-                  )}
-                  {!!report.verification.mismatched && (
-                    <> · {num(report.verification.mismatched)} mismatched</>
-                  )}
+                  Account role: {result.role_name} · Applied groups:{' '}
+                  {result.role_sections
+                    ?.map(
+                      (section) =>
+                        ({
+                          policy: 'permissions',
+                          configuration: 'account preferences',
+                          display: 'Home preferences',
+                        })[section],
+                    )
+                    .join(', ') || 'none'}
                 </p>
               )}
-            {report.warnings.map((warning, index) => (
-              <div
-                className={
-                  result.status === 'partial' &&
-                  !resultOutcome(result, job.migration_scope).needsReview
-                    ? 'info-block'
-                    : 'error-block'
-                }
-                key={index}
-              >
-                {warning}
+              <div className="job-meta">
+                {result.created && (
+                  <span>
+                    <Icon name="userPlus" /> New account
+                  </span>
+                )}
+                {result.matched !== undefined && (!migrationJob || activeJob(job)) && (
+                  <span>{num(result.matched)} matched</span>
+                )}
+                {result.applied !== undefined && (
+                  <span className="mint">
+                    {num(result.applied)}{' '}
+                    {job.migration_scope === 'played_favorites' ? 'item updates' : 'played updates'}
+                  </span>
+                )}
+                {!!result.already_played && (
+                  <span>{num(result.already_played)} already played</span>
+                )}
+                {job.migration_scope === 'played_favorites' &&
+                  result.source_favorites !== undefined && (
+                    <span>{num(result.source_favorites)} source favorites</span>
+                  )}
+                {!migrationJob && !!result.unmatched && (
+                  <span>{num(result.unmatched)} unmatched</span>
+                )}
+                {!migrationJob && !!result.ambiguous && (
+                  <span>{num(result.ambiguous)} ambiguous</span>
+                )}
+                {result.data && (
+                  <>
+                    {result.applied === undefined && (
+                      <span>{num(result.data.items_updated)} items updated</span>
+                    )}
+                    {!!report.failed && <span>{num(report.failed)} failed updates</span>}
+                    {!!result.data.favorites && (
+                      <span>
+                        {num(result.data.favorites)}{' '}
+                        {job.migration_scope === 'played_favorites'
+                          ? 'favorites added'
+                          : 'favorites'}
+                      </span>
+                    )}
+                    {!!result.data.resume_positions && (
+                      <span>{num(result.data.resume_positions)} resume positions</span>
+                    )}
+                    {!!result.data.play_counts && (
+                      <span>{num(result.data.play_counts)} play counts</span>
+                    )}
+                    {!!result.data.last_played_dates && (
+                      <span>{num(result.data.last_played_dates)} playback dates</span>
+                    )}
+                    {!!result.data.ratings && (
+                      <span>{num(result.data.ratings)} ratings / likes</span>
+                    )}
+                    {!!result.data.playlists_created && (
+                      <span>{num(result.data.playlists_created)} playlists created</span>
+                    )}
+                    {!!result.data.playlists_existing && (
+                      <span>{num(result.data.playlists_existing)} playlists already imported</span>
+                    )}
+                    {!!result.data.playlist_items_added && (
+                      <span>{num(result.data.playlist_items_added)} playlist entries</span>
+                    )}
+                    {!!result.data.preferences?.length && (
+                      <span>{result.data.preferences.length} playback preferences</span>
+                    )}
+                    {result.data.avatar && <span>Profile image copied</span>}
+                  </>
+                )}
               </div>
-            ))}
-            {result.warnings?.map((warning, index) => (
-              <div className="error-block" key={`role-${index}`}>
-                {warning}
-              </div>
-            ))}
-            {migrationJob && !activeJob(job) && <MigrationCoverage result={result} />}
-            <DiscordDeliverySummary result={result} />
-            {result.error && <div className="error-block">{result.error}</div>}
-            <Issues
-              label="Unmatched items"
-              items={result.unmatched_items}
-              count={result.unmatched}
-            />
-            <Issues
-              label="Ambiguous items"
-              items={result.ambiguous_items}
-              count={result.ambiguous}
-              ambiguous
-            />
-            {(result.source_snapshot ||
-              result.destination_catalog ||
-              result.timing ||
-              result.source_catalog ||
-              result.data?.write_metrics) && (
-              <details className="disclosure">
-                <summary>Technical details</summary>
-                <div className="form-stack mt-8">
-                  {result.source_snapshot && (
-                    <SourceSnapshotNote snapshot={result.source_snapshot} />
-                  )}
-                  {result.destination_catalog && (
-                    <p className="subtle text-small">
-                      Jellyfin matching backup: {date(result.destination_catalog.backup_created_at)}{' '}
-                      · {num(result.destination_catalog.items)} catalog items. Shared import:{' '}
-                      {(result.destination_catalog.import_elapsed_ms / 1000).toFixed(1)} seconds.
+              {!!report.verification?.unsupported_fields && (
+                <p className="subtle text-small">
+                  {num(report.verification.unsupported_fields)}{' '}
+                  {report.verification.unsupported_fields === 1 ? 'change' : 'changes'} skipped
+                </p>
+              )}
+              {!!report.failed && (
+                <details className="disclosure">
+                  <summary>
+                    {job.migration_scope === 'watched_only'
+                      ? 'Failed played updates'
+                      : 'Failed item updates'}{' '}
+                    ({num(report.failed)})
+                  </summary>
+                  {result.data?.failed_updates?.length ? (
+                    <>
+                      <ul>
+                        {result.data?.failed_updates.slice(0, 200).map((failure, failureIndex) => (
+                          <li key={`${failure.target_id}-${failureIndex}`}>
+                            <code>{failure.target_id}</code> · {failure.item_type || 'Unknown type'}{' '}
+                            · {failure.error}
+                          </li>
+                        ))}
+                      </ul>
+                      {report.failed > Math.min(result.data?.failed_updates.length, 200) && (
+                        <p className="mt-8">
+                          Showing {num(Math.min(result.data?.failed_updates.length, 200))} of{' '}
+                          {num(report.failed)} failed updates. At most 200 item details are retained
+                          per account.
+                        </p>
+                      )}
+                    </>
+                  ) : (
+                    <p className="mt-8">
+                      Individual failure details were not recorded for this job.
                     </p>
                   )}
-                  {result.timing && (
-                    <p className="subtle text-small">
-                      Account work: {(result.timing.elapsed_ms / 1000).toFixed(1)} seconds.{' '}
-                      {Object.entries(result.timing.phase_ms)
-                        .map(
-                          ([phase, ms]) =>
-                            `${phase.replaceAll('_', ' ')}: ${(ms / 1000).toFixed(1)}s`,
-                        )
-                        .join(' · ')}
-                    </p>
-                  )}
-                  {result.timing?.checkpoints && (
-                    <p className="subtle text-small">
-                      Progress checkpoints: {num(result.timing.checkpoints.count)} persisted ·{' '}
-                      {(result.timing.checkpoints.total_duration_ms / 1000).toFixed(1)} seconds
-                      total · {(result.timing.checkpoints.max_duration_ms / 1000).toFixed(1)}{' '}
-                      seconds slowest.
-                    </p>
-                  )}
-                  {result.source_catalog && (
-                    <p className="subtle text-small">
-                      Matching catalog collected {date(result.source_catalog.captured_at)} ·{' '}
-                      {num(result.source_catalog.items)} items
-                    </p>
-                  )}
-                  {result.data?.write_metrics && (
-                    <p className="subtle text-small">
-                      {job.migration_scope === 'played_favorites'
-                        ? 'Played-status and favorites'
-                        : 'Played-status'}{' '}
-                      write requests: {num(result.data.write_metrics.attempts)} attempted ·{' '}
-                      {num(result.data.write_metrics.succeeded)} succeeded ·{' '}
-                      {num(result.data.write_metrics.failed)} failed · peak{' '}
-                      {num(result.data.write_metrics.peak_in_flight)} in flight. Cumulative request
-                      time: {(result.data.write_metrics.cumulative_ms / 1000).toFixed(1)} seconds;
-                      slowest request: {(result.data.write_metrics.max_ms / 1000).toFixed(1)}{' '}
-                      seconds.
-                    </p>
-                  )}
+                </details>
+              )}
+              {report.verification &&
+                !!(
+                  report.verification.verified ||
+                  report.verification.preserved_newer ||
+                  report.verification.missing ||
+                  report.verification.mismatched
+                ) && (
+                  <p className="subtle text-small">
+                    Independent{' '}
+                    {job.migration_scope === 'played_favorites'
+                      ? 'played-status and favorites'
+                      : job.migration_scope === 'watched_only'
+                        ? 'played-status'
+                        : 'history'}{' '}
+                    verification: {num(report.verification.verified)} verified
+                    {!!report.verification.preserved_newer && (
+                      <>
+                        {' '}
+                        · {num(report.verification.preserved_newer)} newer Jellyfin entries
+                        preserved
+                      </>
+                    )}
+                    {!!report.verification.missing && (
+                      <> · {num(report.verification.missing)} missing</>
+                    )}
+                    {!!report.verification.mismatched && (
+                      <> · {num(report.verification.mismatched)} mismatched</>
+                    )}
+                  </p>
+                )}
+              {report.warnings.map((warning, index) => (
+                <div
+                  className={
+                    result.status === 'partial' &&
+                    !resultOutcome(result, job.migration_scope).needsReview
+                      ? 'info-block'
+                      : 'error-block'
+                  }
+                  key={index}
+                >
+                  {warning}
                 </div>
-              </details>
-            )}
-          </section>
-        ))}
+              ))}
+              {result.warnings?.map((warning, index) => (
+                <div className="error-block" key={`role-${index}`}>
+                  {warning}
+                </div>
+              ))}
+              {migrationJob && !activeJob(job) && <MigrationCoverage result={result} />}
+              <DiscordDeliverySummary result={result} />
+              {result.error && (
+                <div className="error-block">
+                  {result.can_continue ? 'Jellyfin did not confirm creation.' : result.error}
+                </div>
+              )}
+              <Issues
+                label="Unmatched items"
+                items={result.unmatched_items}
+                count={result.unmatched}
+              />
+              <Issues
+                label="Ambiguous items"
+                items={result.ambiguous_items}
+                count={result.ambiguous}
+                ambiguous
+              />
+              {(result.source_snapshot ||
+                result.destination_catalog ||
+                result.timing ||
+                result.source_catalog ||
+                result.data?.write_metrics) && (
+                <details className="disclosure">
+                  <summary>Technical details</summary>
+                  <div className="form-stack mt-8">
+                    {result.source_snapshot && (
+                      <SourceSnapshotNote snapshot={result.source_snapshot} />
+                    )}
+                    {result.destination_catalog && (
+                      <p className="subtle text-small">
+                        Jellyfin matching backup:{' '}
+                        {date(result.destination_catalog.backup_created_at)} ·{' '}
+                        {num(result.destination_catalog.items)} catalog items. Shared import:{' '}
+                        {(result.destination_catalog.import_elapsed_ms / 1000).toFixed(1)} seconds.
+                      </p>
+                    )}
+                    {result.timing && (
+                      <p className="subtle text-small">
+                        Account work: {(result.timing.elapsed_ms / 1000).toFixed(1)} seconds.{' '}
+                        {Object.entries(result.timing.phase_ms)
+                          .map(
+                            ([phase, ms]) =>
+                              `${phase.replaceAll('_', ' ')}: ${(ms / 1000).toFixed(1)}s`,
+                          )
+                          .join(' · ')}
+                      </p>
+                    )}
+                    {result.timing?.checkpoints && (
+                      <p className="subtle text-small">
+                        Progress checkpoints: {num(result.timing.checkpoints.count)} persisted ·{' '}
+                        {(result.timing.checkpoints.total_duration_ms / 1000).toFixed(1)} seconds
+                        total · {(result.timing.checkpoints.max_duration_ms / 1000).toFixed(1)}{' '}
+                        seconds slowest.
+                      </p>
+                    )}
+                    {result.source_catalog && (
+                      <p className="subtle text-small">
+                        Matching catalog collected {date(result.source_catalog.captured_at)} ·{' '}
+                        {num(result.source_catalog.items)} items
+                      </p>
+                    )}
+                    {result.data?.write_metrics && (
+                      <p className="subtle text-small">
+                        {job.migration_scope === 'played_favorites'
+                          ? 'Played-status and favorites'
+                          : 'Played-status'}{' '}
+                        write requests: {num(result.data.write_metrics.attempts)} attempted ·{' '}
+                        {num(result.data.write_metrics.succeeded)} succeeded ·{' '}
+                        {num(result.data.write_metrics.failed)} failed · peak{' '}
+                        {num(result.data.write_metrics.peak_in_flight)} in flight. Cumulative
+                        request time: {(result.data.write_metrics.cumulative_ms / 1000).toFixed(1)}{' '}
+                        seconds; slowest request:{' '}
+                        {(result.data.write_metrics.max_ms / 1000).toFixed(1)} seconds.
+                      </p>
+                    )}
+                  </div>
+                </details>
+              )}
+            </section>
+          ),
+        )}
         {!job.results?.length && !activeJob(job) && !job.error && (
           <p className="muted text-small mt-18">This operation has no per-user results.</p>
         )}
@@ -2676,7 +2775,7 @@ function DialogContent({
             </p>
           </details>
         )}
-        <BotMessageHistoryPanel key={job.id} jobId={job.id} api={api} />
+        <BotMessageHistoryPanel key={job.id + job.updated_at} jobId={job.id} api={api} />
       </Modal>
     );
   }

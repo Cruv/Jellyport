@@ -101,6 +101,8 @@ export interface BotMessageReceipt {
   sent_at?: string;
 }
 export interface BotMessageHistory {
+  delivery_authority?: string;
+  delivery_server?: string;
   id: string;
   kind: 'credentials';
   recipient_id: string;

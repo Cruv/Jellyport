@@ -4,7 +4,7 @@ import {
   JellyfinAuthError,
   normalizeJellyfinUrl,
 } from '../server/jellyfin-auth.js';
-import type { FetchTransport } from '../server/media.js';
+import { MediaClient, type FetchTransport } from '../server/media.js';
 
 const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
@@ -34,6 +34,62 @@ function successfulTransport(): FetchTransport {
 }
 
 describe('Jellyfin authentication client', () => {
+  it.each([
+    'ok',
+    'foreign server',
+    'changed ID',
+    'privileged',
+    'changed session',
+    'logout failure',
+  ])(
+    'confirms a generated account only against the pinned Jellyfin server and revokes its temporary login (%s)',
+    async (mode) => {
+      const calls: string[] = [];
+      const member = {
+        ...user,
+        Name: 'synthetic-member',
+        Id: 'synthetic-id',
+        Policy: { IsAdministrator: mode === 'privileged', IsDisabled: false },
+      };
+      const client = new MediaClient('https://jellyfin.example.test', 'synthetic-api', 'jellyfin', {
+        transport: async (address, init) => {
+          const path = new URL(address).pathname;
+          calls.push(path);
+          expect(JSON.stringify([address, init.headers])).not.toMatch(
+            /synthetic-generated|synthetic-api/,
+          );
+          if (path === '/System/Info/Public')
+            return json({ Id: mode === 'foreign server' ? 'another-server' : 'server-id' });
+          if (path === '/Users/AuthenticateByName') {
+            expect(JSON.parse(String(init.body))).toEqual({
+              Username: member.Name,
+              Pw: 'synthetic-generated',
+            });
+            return json({
+              ...authentication,
+              User: mode === 'changed ID' ? { ...member, Id: 'other' } : member,
+            });
+          }
+          if (path === '/Users/Me')
+            return json(mode === 'changed session' ? { ...member, Id: 'other' } : member);
+          if (path === '/Sessions/Logout')
+            return new Response(null, { status: mode === 'logout failure' ? 500 : 204 });
+          throw new Error('Unexpected synthetic request.');
+        },
+      });
+      const proof = client.verifyCreatedAccount(
+        'server-id',
+        member.Id,
+        member.Name,
+        'synthetic-generated',
+      );
+      if (mode === 'logout failure') await expect(proof).rejects.toThrow(/Jellyfin/);
+      else await expect(proof).resolves.toBe(mode === 'ok');
+      if (mode === 'foreign server') expect(calls).toEqual(['/System/Info/Public']);
+      else expect(calls.at(-1)).toBe('/Sessions/Logout');
+      await client.close();
+    },
+  );
   it('authenticates with the official body and unique device metadata, then checks the server and current administrator', async () => {
     const seen: Array<{ address: string; init: RequestInit }> = [];
     const success = successfulTransport();

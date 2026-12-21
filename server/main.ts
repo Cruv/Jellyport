@@ -1,6 +1,6 @@
 import { currentRoleReview, scanRoles } from './role-reconciliation.js';
 import type { CreateAccountInput as AccountRequest } from './account-creation.js';
-import { registerLifecycle, reconcileLifecycle } from './lifecycle-actions.js';
+import { registerLifecycle, reconcileLifecycle, cutoverProgress, finalizingCutover } from './lifecycle-actions.js';
 import { scheduleCatchUp } from './catch-up.js';
 import { verifyEmbyEdit } from './media-server-identity.js';
 import { migrationActions, remainingMigrationIds } from './job-outcome.js';
@@ -1391,10 +1391,15 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
       },
     });
     return {
-      emby: users.emby.map((user) => ({
-        ...summary(user),
-        migration: publicLifecycle(roster?.get(user.Id), user.Name),
-      })),
+      emby: users.emby.map((user) => {
+        const record=roster?.get(user.Id);
+        const migration=publicLifecycle(record,user.Name);
+        return {
+          ...summary(user),
+          migration: record?.source.username===user.Name && finalizingCutover(service,record.last_job_id)
+            ? {...migration,pending_cutover_sync:true} : migration,
+        };
+      }),
       jellyfin: users.jellyfin.map(summary),
       errors: users.errors,
       template_user_id: store.settings().template_user_id,
@@ -2342,6 +2347,39 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     },
     async (request) => service.renameAccountRecovery(request.query.user_id),
   );
+  app.post<{ Params: { job_id: string }; Body: { source_user_id: string } }>(
+    '/api/jobs/:job_id/continue',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['source_user_id'],
+          properties: { source_user_id: id },
+        },
+      },
+    },
+    async (request, reply) => {
+      const read = workflowRequest(request, reply, 60_000);
+      try {
+        return reply
+          .code(202)
+          .send(
+            await service.continueMigration(
+              request.params.job_id,
+              request.body.source_user_id,
+              submissionOwner(request),
+              read.guard,
+              read.signal,
+            ),
+          );
+      } catch (error) {
+        return read.fail(error);
+      } finally {
+        read.dispose();
+      }
+    },
+  );
   app.get<{ Querystring: { username: string } }>(
     '/api/accounts/recovery',
     {
@@ -2415,6 +2453,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     }),
   );
   app.get('/api/jobs/live', async () => ({
+    cutover:cutoverProgress(service),
     active: store.jobSummaries({ status: 'active', limit: 12 }).jobs,
     active_count: store.activeJobCount(),
     recent: store.jobSummaries({ limit: 6 }).jobs,
@@ -2487,12 +2526,37 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     },
     async (request) => service.clearJobHistory(request.body.job_ids),
   );
+  app.post<{ Params: { job_id: string }; Body: { username: string } }>(
+    '/api/jobs/:job_id/resend',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['username'],
+          properties: { username: { type: 'string', minLength: 1, maxLength: 256 } },
+        },
+      },
+    },
+    async (request) => {
+      await service.resendCredentials(request.params.job_id, request.body.username);
+      return { id: request.params.job_id };
+    },
+  );
   app.get<{ Params: { job_id: string } }>('/api/jobs/:job_id', async (request) => {
     const job = service.getJob(request.params.job_id);
+    const resend = service.resendCandidates(job);
     return {
       ...job,
       ...(!['queued', 'running'].includes(job.status)
         ? {
+            results: job.results.map((result) => ({
+              ...result,
+              ...(result.discord_delivery === 'failed' && resend.has(result.username)
+                ? { can_resend: true }
+                : {}),
+              ...(service.canContinueMigration(job, result) ? { can_continue: true } : {}),
+            })),
             migration_actions: migrationActions(job, store),
             credential_availability: store.jobCredentialAvailability(
               job.id,
@@ -2519,6 +2583,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     '/api/jobs/:job_id/credentials',
     async (request) => {
       const job = service.getJob(request.params.job_id);
+      if (service.sendingCredentials.has(job.id))
+        throw new ServiceError('Wait for private delivery to finish, then open the credentials.');
       if (['queued', 'running'].includes(job.status))
         throw new ServiceError('Wait for the job to finish before revealing its credentials.');
       return {
@@ -2540,7 +2606,16 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     const job = service.getJob(request.params.job_id);
     reply.header('Cache-Control', 'no-store');
     return {
-      messages: store.botMessages(job.id).map(({ content: _privateBody, ...message }) => message),
+      messages: store
+        .botMessages(job.id)
+        .map(
+          ({
+            content: _privateBody,
+            delivery_authority: _authority,
+            delivery_server: _server,
+            ...message
+          }) => message,
+        ),
     };
   });
   const publicSubscription = (event: Awaited<ReturnType<Service['applySubscription']>>) => {

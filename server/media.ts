@@ -80,6 +80,12 @@ export interface MediaAPI {
   user(id: string): Promise<MediaUser>;
   items(userId?: string): Promise<MediaItem[]>;
   createUser(name: string, password: string): Promise<MediaUser>;
+  verifyCreatedAccount?(
+    serverId: string,
+    userId: string,
+    username: string,
+    generated: string,
+  ): Promise<boolean>;
   /** Same-server account clone: only current, accessible played items, with bounded pages. */
   clonePlayedItems?(userId: string): Promise<MediaItem[]>;
   /** Rename an existing stable ID, preserving its freshly read configuration. */
@@ -2121,6 +2127,27 @@ export class MediaClient implements MediaAPI {
       throw new MediaError('A username and nonempty password are required.');
     return this.validUser(
       await this.request('POST', 'Users/New', undefined, { Name: name, Password: password }),
+    );
+  }
+  async verifyCreatedAccount(
+    serverId: string,
+    userId: string,
+    username: string,
+    generated: string,
+  ) {
+    if (this.kind !== 'jellyfin') return false;
+    const { JellyfinAuthClient } = await import('./jellyfin-auth.js');
+    const verifier = new JellyfinAuthClient({
+      transport: this.transport,
+      timeoutMs: Math.min(this.timeoutMs, 10_000),
+    });
+    return verifier.verifyCreatedAccount(
+      this.baseUrl,
+      serverId,
+      userId,
+      username,
+      generated,
+      this.controller.signal,
     );
   }
   async renameUser(userId: string, name: string, configuration: JsonObject): Promise<void> {

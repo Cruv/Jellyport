@@ -230,10 +230,14 @@ export interface DestinationCatalogMetadata {
   expires_at: string;
 }
 export interface JobResult {
+  source_user_id?: string;
+  can_resend?: boolean;
+  can_continue?: boolean;
   history_only?: boolean;
   migration_outcome?: {
     version: 1;
     execution: 'verified' | 'needs_review';
+    separate_delivery?: true;
     unresolved_source_history: number;
   };
   destination_catalog?: DestinationCatalogMetadata;
@@ -513,6 +517,7 @@ export interface ActivityResults {
   active: number;
 }
 export interface LiveOperations {
+  cutover?: {pending:boolean;revision:number};
   active: Job[];
   active_count: number;
   recent: Job[];

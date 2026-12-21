@@ -142,6 +142,60 @@ afterEach(async () => {
 });
 
 describe('Emby cutover', () => {
+  it('only restores a paid MEE6 slot with fresh payment, verified and ToS roles and unchanged policy', async () => {
+    link(2);
+    const member = {
+      discord_user_id: owner,
+      base_username: 'river',
+      tier_id: 'brigantine',
+      account_limit: 2,
+    };
+    const paid = '800001',
+      verified = '800002',
+      tos = '800003';
+    store.saveSettings({
+      ...store.settings(),
+      new_subscriber_source: 'mee6_roles',
+      onboarding_roles: {
+        guild_id: guild,
+        verified_role_id: verified,
+        tos_role_id: tos,
+        tiers: [{ role_id: paid, tier_id: 'brigantine' }],
+      },
+    });
+    service.memberships.save(member, store.settings());
+    const eligible = { id: owner, username: 'river', roles: [paid, verified, tos] };
+    const live = vi.fn(async () => eligible);
+    service.bot!.onboardingMember = live;
+    sync();
+    await run();
+    for (const missing of eligible.roles) {
+      live.mockResolvedValueOnce({
+        ...eligible,
+        roles: eligible.roles.filter((role) => role !== missing),
+      });
+      await expect(run(false)).rejects.toThrow('Verify the paid tier');
+    }
+    live.mockImplementationOnce(async () => {
+      emby().Policy!.EnabledFolders = ['newer'];
+      return eligible;
+    });
+    await expect(run(false)).rejects.toThrow('changed');
+    expect(emby().Policy!.EnabledFolders).toEqual(['newer']);
+    emby().Policy!.EnabledFolders = ['approved'];
+    live.mockImplementationOnce(async () => {
+      service.memberships.save({ ...member, active: false }, store.settings());
+      return eligible;
+    });
+    await expect(run(false)).rejects.toThrow();
+    expect(writes).toHaveLength(1);
+    expect(read().cutover?.phase).toBe('disabled');
+    service.memberships.save(member, store.settings());
+    await run(false);
+    expect(live).toHaveBeenCalledTimes(6);
+    expect(writes).toHaveLength(2);
+    expect(read().cutover?.phase).toBe('enabled');
+  });
   it.each(['tier reduction', 'inactive', 'billing expiry'])(
     'refuses to restore a linked slot after %s while Jellyfin remains enabled',
     async (change) => {
@@ -321,6 +375,40 @@ describe('Emby cutover', () => {
     expect(read().state).toBe('migrated');
     expect(writes).toHaveLength(1);
   });
+  it.each([true, false])(
+    'cancels an unconfirmed change only on the original unchanged policy (disable %s)',
+    async (disable) => {
+      link();
+      sync();
+      if (!disable) await run();
+      fault = 'no_write';
+      await expect(run(disable)).rejects.toThrow('could not be confirmed');
+      const prior = read();
+      const count = writes.length;
+      expect(prior.cutover?.phase).toBe(disable ? 'disabling' : 'enabling');
+      fault = undefined;
+      await reopen();
+      emby().Policy!.EnabledFolders = ['independent'];
+      await expect(run(!disable)).rejects.toThrow('could not be confirmed');
+      expect(read()).toEqual(prior);
+      emby().Policy!.EnabledFolders = ['approved'];
+      emby().Policy!.IsDisabled = disable;
+      await expect(run(!disable)).rejects.toThrow('could not be confirmed');
+      expect(read()).toEqual(prior);
+      emby().Policy!.IsDisabled = !disable;
+      await run(!disable);
+      expect(writes).toHaveLength(count);
+      expect(read().cutover?.phase).toBe(disable ? 'enabled' : 'disabled');
+      expect(read().state).toBe(disable ? 'migrated' : 'cut_over');
+      expect(notify).toHaveBeenCalledTimes(disable ? 0 : 1);
+      if (!disable) {
+        expect(read().cutover?.notification).toBe('sent');
+        await run(false);
+        expect(read().cutover?.phase).toBe('enabled');
+        expect(writes).toHaveLength(count + 1);
+      }
+    },
+  );
   it('recovers lost disable and undo replies after restart with no duplicate effect', async () => {
     link();
     sync();

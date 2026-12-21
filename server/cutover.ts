@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { catchUpProof } from './catch-up.js';
+import { requireOnboardingRoles } from './role-onboarding.js';
 import { discordAuthority } from './discord-authority.js';
 import { ServiceError } from './errors.js';
 import { readLifecycle, saveLifecycle, type AccountLifecycle } from './household-lifecycle.js';
@@ -218,7 +219,23 @@ export async function cutover(
         check();
         let journal = prior;
         const active = policy.IsDisabled === false;
-        if ((prior?.phase === 'disabled' || (!disable && prior?.phase === 'disabling')) && active) {
+        // An opposite request against an uncertain intent only acknowledges
+        // unchanged access. The planned policy differs from the original by one flag.
+        if (
+          (prior?.phase === 'disabling' && !disable) ||
+          (prior?.phase === 'enabling' && disable)
+        ) {
+          if (
+            policy.IsDisabled !== disable ||
+            prior.policy !== policyKey({ ...policy, IsDisabled: !disable })
+          )
+            throw uncertain();
+          save({ ...prior, phase: disable ? 'disabled' : 'enabled', policy: policyKey(policy) });
+          return disable
+            ? 'Restore canceled. Emby access remains off.'
+            : 'Cutover canceled. Emby access remains on.';
+        }
+        if (prior?.phase === 'disabled' && active) {
           save({ ...prior, phase: 'enabled' });
           return 'Emby access was already restored. No change was made.';
         }
@@ -227,7 +244,7 @@ export async function cutover(
           if (!active) throw changed();
           return 'Emby access is already on.';
         }
-        if ((prior?.phase !== 'disabling' || !disable) && prior?.phase !== 'enabling') {
+        if (prior?.phase !== 'disabling' && prior?.phase !== 'enabling') {
           if (disable !== active || (!disable && (!prior || prior.policy !== policyKey(policy))))
             throw new ServiceError(
               'Emby access was changed independently. Preserve that decision or edit access manually.',
@@ -235,15 +252,41 @@ export async function cutover(
           // Undo grants access. Apply the same current slot and billing limits as
           // a manual enable, leaving observation of an earlier write independent.
           if (!disable && owner.owner) {
-            const allowed = service.householdAccessAllowance(owner.owner, settings);
-            const member = service.memberships.get(owner.owner, settings);
+            const { owner: id, slot } = owner;
+            const currentMember = () => {
+              const allowed = service.householdAccessAllowance(id, settings);
+              const member = service.memberships.get(id, settings);
+              if (
+                !allowed.active ||
+                !slot ||
+                slot > allowed.limit ||
+                (!member && service.memberships.hasOtherScope(id, settings))
+              )
+                throw new ServiceError('The current household plan does not cover this account.');
+              return member;
+            };
+            const member = currentMember();
             if (
-              !allowed.active ||
-              !owner.slot ||
-              owner.slot > allowed.limit ||
-              (!member && service.memberships.hasOtherScope(owner.owner, settings))
-            )
-              throw new ServiceError('The current household plan does not cover this account.');
+              settings.new_subscriber_source === 'mee6_roles' &&
+              member?.access_mode !== 'complimentary'
+            ) {
+              const roles = await requireOnboardingRoles(
+                service,
+                id,
+                settings,
+                member?.tier_id,
+                slot,
+                check,
+              );
+              // Role lookup yielded. Preserve any intervening media or household edit.
+              const fresh = await readAccess(service, settings, record, emby, jellyfin);
+              roles.guard();
+              if (
+                policyKey(policy) !== policyKey(fresh) ||
+                currentMember()?.revision !== member?.revision
+              )
+                throw changed();
+            }
           }
           verified(record, disable);
           const next = { ...policy, IsDisabled: disable };

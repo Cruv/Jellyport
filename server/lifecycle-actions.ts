@@ -12,7 +12,7 @@ import {
 } from './household-lifecycle.js';
 
 interface Command {
-  action: 'enable' | 'pause' | 'sync' | 'cutover' | 'undo';
+  action: 'enable' | 'pause' | 'sync' | 'cutover' | 'undo' | 'cancel';
   users: Array<{ id: string; revision: string }>;
 }
 interface Workflow {
@@ -25,7 +25,7 @@ const body = {
   additionalProperties: false,
   required: ['action', 'users'],
   properties: {
-    action: { type: 'string', enum: ['enable', 'pause', 'sync', 'cutover', 'undo'] },
+    action: { type: 'string', enum: ['enable', 'pause', 'sync', 'cutover', 'undo', 'cancel'] },
     users: {
       type: 'array',
       minItems: 1,
@@ -126,14 +126,22 @@ export function registerLifecycle(
             const record = readLifecycle(store, initial.source);
             if (lifecycleRevision(record) !== revision || record.pendingCutover) throw stale();
             if (
+              action === 'cancel' ||
               action === 'undo' ||
               (action === 'cutover' && record.cutover?.phase === 'disabling')
             ) {
               const phase = record.cutover?.phase;
+              if (action === 'cancel' && phase !== 'disabling' && phase !== 'enabling')
+                throw stale();
               if (action === 'undo' && phase !== 'disabled' && phase !== 'enabling') throw stale();
               results.push({
                 id,
-                ...(await cutover(service, record, action === 'cutover', guard)),
+                ...(await cutover(
+                  service,
+                  record,
+                  action === 'cutover' || (action === 'cancel' && phase === 'enabling'),
+                  guard,
+                )),
               });
             } else {
               if (

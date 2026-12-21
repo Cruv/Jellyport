@@ -152,7 +152,13 @@ it.each([
     expect(screen.getByText('Access not confirmed.')).toBeTruthy();
     click('Sync & cutover for sam');
     const dialog = within(screen.getByRole('dialog'));
-    expect(dialog.getAllByRole('button').map((button) => button.textContent)).toEqual(['', label]);
+    expect(dialog.getAllByRole('button').map((button) => button.textContent)).toEqual([
+      '',
+      label,
+      ...(cutover_pending
+        ? [cutover_pending === 'enabling' ? 'Keep Emby disabled' : 'Keep Emby enabled']
+        : []),
+    ]);
     click(label);
     await screen.findByText('Applied');
     expect(post).toHaveBeenCalledWith({

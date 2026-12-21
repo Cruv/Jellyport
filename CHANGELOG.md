@@ -1,5 +1,11 @@
 # Jellyport changelog
 
+## [0.39.0] - 2026-12-20
+
+- Enable daily history sync for selected migrated accounts or run it once from the Emby roster.
+- Move one or several accounts to Jellyfin. Jellyport verifies a final live sync before turning off Emby access and notifying linked members.
+- Restore Emby access from the same roster or resolve an interrupted change without repeating it.
+
 ## [0.38.0] - 2026-12-20
 
 - Welcome paid members automatically when MEE6 gives them a tier role and they hold Verified Crewmember and Blackbeard ToS.

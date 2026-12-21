@@ -66,3 +66,9 @@ Run `npm run build` and `npm run test:e2e -- e2e/media-admin-onboarding.spec.ts`
 | Import history and deliver credentials for one previously approved Emby owner | No equivalent role trigger | 0 / 0 |
 
 The one-time role configuration and any existing Emby owner approval precede measurement. The older two-account household measurement included choosing an owner. Its 10 / 11 actions do not form a like-for-like baseline for a single preapproved account. An unapproved owner still requires the administrator’s decision.
+
+## Daily sync and cutover
+
+From a visible migrated account, opening **Sync & cutover** and choosing the action costs two clicks for daily sync, cutover or undo. Closing the result adds one click. The original release had no equivalent scheduled or verified cutover action. Daily runs cost zero operator actions after opt-in.
+
+Run `npm run build` and `npm run test:e2e -- e2e/media-admin-lifecycle-actions.spec.ts`. The four browser profiles check a fresh play on the final sync, persistence after reload, exclusion of a second ineligible account, one disable and one restore.

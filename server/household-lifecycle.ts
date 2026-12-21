@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import type { Job, JobRequest, MigrationSourceBinding } from './service.js';
 import type { Store } from './store.js';
 import { legacyMigrationResults } from './job-summary-upgrade.js';
-import { matchingCoverage, resultOutcome } from './job-outcome.js';
+import { jobOutcome, matchingCoverage, resultOutcome } from './job-outcome.js';
 import { nameKey } from './identity.js';
 
 export type HouseholdStage =
@@ -167,7 +167,8 @@ export function finishLifecycle(store: Store, job: Job) {
     if (
       prior.pendingCutover?.job_id === job.id &&
       (!verified ||
-        job.status !== 'completed' ||
+        !['completed', 'partial'].includes(job.status) ||
+        jobOutcome(job).value !== 'completed' ||
         job.cancel_requested ||
         job.error ||
         request.use_snapshots ||

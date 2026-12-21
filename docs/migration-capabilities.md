@@ -267,3 +267,5 @@ From 0.24.0, an existing enabled Jellyfin administrator or selected template can
 A changed or disabled destination requires a new review. Protected-account checks run before history work, before writes, after every 100 write permits and around readback; concurrent workers share each check. Already-played items do not cause one account-policy request per item. The upstream API has no atomic account lock: a concurrent external change can happen after a check, and already accepted or in-flight played updates remain applied. No account permissions or credentials are changed by these updates.
 
 Earlier primary API research on **2026-10-08** included Jellyfin 10.8.13, 10.9.0, 10.10.7, 10.11.10 and 12.2. The current migration scope is played and favorite flags only; older broad-state capabilities remain historical. Fixture and local performance evidence, with their dates and limitations, are recorded in [workload safety](performance-safety.md).
+
+After a verified migration, use [daily sync or reversible Emby cutover](sync-cutover.md) from the roster.

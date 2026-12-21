@@ -8,6 +8,7 @@ const actions = {
   sync: 'Sync now',
   cutover: 'Cut over to Jellyfin',
   undo: 'Re-enable Emby',
+  cancel: 'Keep original access',
 };
 type Action = keyof typeof actions;
 type Result = { id: string; job_id?: string; message?: string; error?: string };
@@ -179,14 +180,22 @@ export function MigrationLifecycleDialog({
               <div>
                 <h3>Confirm Emby was disabled</h3>
                 <p>{names(disabling)}</p>
-                {button('cutover', disabling, 'Verify Emby disable')}
+                <p>If access never changed, keep it on and close this attempt.</p>
+                <div className="button-row">
+                  {button('cutover', disabling, 'Verify Emby disable')}
+                  {button('cancel', disabling, 'Keep Emby enabled')}
+                </div>
               </div>
             )}
             {!!enabling.length && (
               <div>
                 <h3>Confirm Emby was re-enabled</h3>
                 <p>{names(enabling)}</p>
-                {button('undo', enabling, 'Verify Emby restore')}
+                <p>If access never changed, leave it off and close this attempt.</p>
+                <div className="button-row">
+                  {button('undo', enabling, 'Verify Emby restore')}
+                  {button('cancel', enabling, 'Keep Emby disabled')}
+                </div>
               </div>
             )}
             {!!restore.length && (

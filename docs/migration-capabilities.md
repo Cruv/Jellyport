@@ -37,7 +37,7 @@ Migration checks Jellyfin's partial-field user-data contract through `api-docs/o
 
 ## Membership account slots
 
-One Discord membership may own up to three independent Jellyfin account slots. Membership provisioning migrates each slot's matching Emby account, or its explicitly approved user mapping, separately. A slot without a matching source starts fresh; the primary account's history is not copied into its additional accounts. Defaults come from the selected Jellyport role or legacy template. Tier downgrades disable excess slots while retaining all their data, and later upgrades restore the same Jellyport-disabled accounts. Existing installations keep their original links as slot 1. See [membership allowances](../README.md#one-membership-with-several-accounts) for configuration and lifecycle behavior.
+One Discord membership may own up to three independent Jellyfin account slots. Membership provisioning migrates each slot's matching Emby account, or its explicitly approved user mapping, separately. A slot without a matching source starts fresh; the primary account's history is not copied into its additional accounts. Defaults come from the selected Jellyport role or legacy template. Tier downgrades disable excess slots while retaining all their data, and later upgrades restore the same Jellyport-disabled accounts. Existing installations keep their original links as slot 1. See [membership allowances](operator-guide.md#one-membership-with-several-accounts) for configuration and lifecycle behavior.
 
 Migration has one review. Exact Discord usernames and unambiguous, covered numbered accounts are editable proposals. Confirmed links stay fixed. Choosing a member assigns the checked accounts to that member, with distinct account numbers. Skipping an optional link leaves local migration available. Existing destinations can receive additive history independently of billing. Provisioning and delivery still check current entitlement for linked accounts.
 
@@ -61,7 +61,7 @@ The shared Home scope is visible in [Android TV's user settings](https://github.
 
 The default role applies only to newly provisioned accounts; no Emby preferences are imported. Existing destination accounts retain their settings during migration. To change them, assign a role explicitly, choose the setting groups, and review/apply an update for up to 100 eligible accounts. Each account has one Jellyport role; saving a role or assigning it alone causes no remote settings change. Passwords and personal media history remain intact during a role update.
 
-Role application status records successful application of a saved revision, including partial setting-group results. It does not monitor live configuration drift or prevent users from subsequently changing permitted preferences. See [the role workflow](../README.md#account-roles-and-defaults) for creating defaults and updating existing accounts.
+Role application status records successful application of a saved revision, including partial setting-group results. It does not monitor live configuration drift or prevent users from subsequently changing permitted preferences. See [the role workflow](operator-guide.md#account-roles-and-defaults) for creating defaults and updating existing accounts.
 
 ## Shows awaiting a future season
 

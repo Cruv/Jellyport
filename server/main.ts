@@ -1,3 +1,4 @@
+import type { CreateAccountInput as AccountRequest } from './account-creation.js';
 import { registerLifecycle, reconcileLifecycle } from './lifecycle-actions.js';
 import { scheduleCatchUp } from './catch-up.js';
 import { verifyEmbyEdit } from './media-server-identity.js';
@@ -12,6 +13,7 @@ import cookie from '@fastify/cookie';
 import staticFiles from '@fastify/static';
 import { registerUserMappingRoutes } from './user-mappings.js';
 import { registerDiscordMemberRoutes } from './discord-members.js';
+import { registerDiscordSetup } from './setup-discord.js';
 import { registerAccountRoleRoutes } from './account-roles.js';
 import { registerStripeRoutes } from './stripe-routes.js';
 import {
@@ -42,6 +44,7 @@ import { WorkflowReadiness } from './workflow-readiness.js';
 import { WorkflowReviews } from './workflow-reviews.js';
 import { lifecycleRoster, publicLifecycle } from './household-lifecycle.js';
 import { registerMigrationPlan } from './migration-plan-routes.js';
+import { registerSetupPaths } from './setup-paths.js';
 import { registerMigrationDrafts } from './migration-drafts.js';
 import { PreviewTasks } from './preview-tasks.js';
 import { CloneReviews, type CloneAccountsInput } from './account-cloning.js';
@@ -103,11 +106,7 @@ interface Session {
     generation: string;
   };
 }
-interface AccountRequest {
-  username: string;
-  discord_user_id?: string | null;
-}
-interface RecoveryRequest extends AccountRequest {
+interface RecoveryRequest extends Omit<AccountRequest, 'expected_discord_username'> {
   target_user_id: string;
 }
 interface MigrationRequest {
@@ -161,11 +160,12 @@ const accountFields = {
   username: { type: 'string', minLength: 1, maxLength: 64 },
   discord_user_id: discordId,
 };
+const expectedDiscordUsername = { type: 'string', minLength: 1, maxLength: 64 };
 const accountSchema = {
   type: 'object',
   additionalProperties: false,
   required: ['username'],
-  properties: accountFields,
+  properties: { ...accountFields, expected_discord_username: expectedDiscordUsername },
 };
 const migrationSchema = {
   type: 'object',
@@ -623,11 +623,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     }
     if (path === '/api/setup' && request.method === 'GET') return;
     if (
-      request.method === 'GET' &&
-      (path === '/api/jobs' ||
-        path === '/api/overview/inbox' ||
-        path.startsWith('/api/jobs/') ||
-        path.startsWith('/api/migrations/preview/'))
+      (request.method === 'POST' && path === '/api/discord/setup') ||
+      (request.method === 'GET' &&
+        (path === '/api/jobs' ||
+          path === '/api/setup/path-mappings' ||
+          path === '/api/overview/inbox' ||
+          path.startsWith('/api/jobs/') ||
+          path.startsWith('/api/migrations/preview/')))
     ) {
       // Keep both Jellyfin identity checks on every status read. A disconnected
       // poll must not keep consuming upstream work while the browser retries.
@@ -2153,6 +2155,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
               },
               read.signal,
               submission,
+              request.body.expected_discord_username,
             ),
           ),
         );
@@ -2163,7 +2166,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
       }
     },
   );
-  app.post<{ Body: { username: string; discord_user_id?: string } }>(
+  app.post<{ Body: AccountRequest }>(
     '/api/accounts/review',
     {
       schema: {
@@ -2173,6 +2176,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
           required: ['username'],
           properties: {
             username: accountFields.username,
+            expected_discord_username: expectedDiscordUsername,
             discord_user_id: { type: 'string', pattern: '^[0-9]{5,22}$' },
           },
         },
@@ -2890,8 +2894,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
   );
   registerMigrationPlan(app, service, submissionOwner, workflowRequest);
   registerLifecycle(app, service, workflowRequest);
+  registerSetupPaths(app, service, workflowRequest);
   registerUserMappingRoutes(app);
   registerDiscordMemberRoutes(app);
+  registerDiscordSetup(app, workflowRequest);
   registerAccountRoleRoutes(app);
   registerStripeRoutes(
     app,

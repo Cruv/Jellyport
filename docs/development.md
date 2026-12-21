@@ -43,7 +43,7 @@ steps and test the resulting behavior, including rejected or interrupted work.
 Keep one source for each procedure. README can summarize and link; other AI clients
 should use AGENTS as their adapter target. Do not create skills, client files or
 review layers without a concrete need. Unrelated feature ideas belong in the
-existing [automation backlog](../README.md#planned-automation-improvements), not in
+existing [automation backlog](operator-guide.md#planned-automation-improvements), not in
 the current task's acceptance conditions.
 
 ## Commands and isolated development

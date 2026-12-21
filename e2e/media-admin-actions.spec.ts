@@ -201,6 +201,33 @@ async function create(page: Page) {
   await page.getByRole('main').getByRole('button', { name: 'Create account', exact: true }).click();
 }
 
+demo(
+  'creates a custom Jellyfin username for the selected Discord member',
+  async ({ page, isolated: { app, url } }) => {
+    const report = await startCount(page, url);
+    await navigate(page, 'Create account');
+    await page.getByRole('searchbox', { name: 'Discord member (optional)' }).fill('new_member');
+    await page.getByRole('button', { name: 'Select @new_member' }).click();
+    const username = page.getByLabel('Username', { exact: true });
+    await expect(username).toHaveValue('new_member');
+    await username.fill('RiverGuest');
+    await page
+      .getByRole('main')
+      .getByRole('button', { name: 'Create account', exact: true })
+      .click();
+    const { store } = app.jellyport;
+    await expect
+      .poll(() => store.jobs()[0]?.results[0]?.discord_delivery, { timeout: 15000 })
+      .toBe('sent');
+    expect(store.jobs()).toHaveLength(1);
+    expect(store.botMessages(store.jobs()[0]!.id)).toMatchObject([
+      { recipient_id: guestOwner, account_username: 'RiverGuest', status: 'sent' },
+    ]);
+    expect(store.linksForMember(guestOwner)).toMatchObject([{ username: 'RiverGuest' }]);
+    await report('New subscriber with custom Jellyfin username', 5);
+  },
+);
+
 for (const { name, owner, usernames, run, limit } of [
   {
     name: 'Existing household',

@@ -89,6 +89,16 @@ export class DemoClient implements MediaAPI {
       Version: 'simulation',
     };
   }
+  async libraryFolders() {
+    return [
+      {
+        Name: 'Movies',
+        CollectionType: 'movies',
+        Locations: [this.kind === 'emby' ? '/media/movies' : '/library/movies'],
+      },
+      { Name: 'TV', CollectionType: 'tvshows', Locations: ['/media/tv'] },
+    ];
+  }
   async users(): Promise<MediaUser[]> {
     return structuredClone(this.servers.users[this.kind]);
   }

@@ -251,7 +251,7 @@ export default function AuthScreen({
         <h1>
           {setup
             ? connection
-              ? 'Choose account permissions'
+              ? 'Confirm Jellyfin'
               : 'Connect your Jellyfin server'
             : httpsRequired
               ? 'HTTPS is required for sign-in'
@@ -260,18 +260,12 @@ export default function AuthScreen({
         <p>
           {setup
             ? connection
-              ? 'New accounts will copy the permissions of your template user.'
+              ? 'Sign in next to connect Emby and choose a template.'
               : 'Create an API key in Jellyfin, then paste it here to link your server.'
             : httpsRequired
               ? 'Jellyport uses secure sign-in cookies. Open your HTTPS reverse-proxy address to continue.'
               : 'Sign in with your Jellyfin administrator account to manage your community.'}
         </p>
-        {setup && (
-          <div className="setup-progress" aria-label="Setup progress">
-            <span className={!connection ? 'current' : ''}>1 · Connect Jellyfin</span>
-            <span className={connection ? 'current' : ''}>2 · Choose template</span>
-          </div>
-        )}
         {error && (
           <div className="error-block mb-17" role="alert">
             {error}
@@ -280,8 +274,8 @@ export default function AuthScreen({
         {setupComplete && !setup && (
           <div className="setup-server mb-17" role="status">
             {httpsRequired
-              ? 'Setup complete. Your server connection has been saved.'
-              : 'Setup complete. Sign in with your Jellyfin administrator account to continue.'}
+              ? 'Jellyfin connected.'
+              : 'Jellyfin connected. Sign in to continue setup.'}
           </div>
         )}
         {busy === 'resume' || busy === 'session' ? (
@@ -306,40 +300,37 @@ export default function AuthScreen({
                 Connected to <strong>{connection.server.url}</strong>
               </span>
             </div>
-            <div className="field">
-              <label htmlFor="setup-template">Template user</label>
-              <select
-                id="setup-template"
-                name="template_user_id"
-                defaultValue={connection.defaults.template_user_id}
-                disabled={!!busy}
-              >
-                <option value="">Configure an account role after setup</option>
-                {templates.map((user) => (
-                  <option key={user.Id} value={user.Id}>
-                    {user.Name}
-                  </option>
-                ))}
-              </select>
-              <small>
-                Optionally choose an enabled regular account as a fallback template. You can instead
-                finish setup, create a saved account role, and select it as the default in Settings.
-              </small>
-              {!templates.length && (
-                <small className="setup-warning">
-                  No regular template users are available. You can finish setup and configure an
-                  account role later.
-                </small>
-              )}
-              <button
-                className="text-button setup-refresh"
-                type="button"
-                onClick={() => void refresh()}
-                disabled={!!busy}
-              >
-                {busy === 'refresh' ? 'Refreshing…' : 'Refresh users'}
-              </button>
-            </div>
+            <details className="help-disclosure">
+              <summary>Choose a template now (optional)</summary>
+              <div className="field mt-8">
+                <label htmlFor="setup-template">Template user</label>
+                <select
+                  id="setup-template"
+                  name="template_user_id"
+                  defaultValue={connection.defaults.template_user_id}
+                  disabled={!!busy}
+                >
+                  <option value="">Choose after sign-in</option>
+                  {templates.map((user) => (
+                    <option key={user.Id} value={user.Id}>
+                      {user.Name}
+                    </option>
+                  ))}
+                </select>
+                <small>New accounts copy permissions from the selected Jellyfin user.</small>
+                {!templates.length && (
+                  <small className="setup-warning">No regular Jellyfin users are available.</small>
+                )}
+                <button
+                  className="text-button setup-refresh"
+                  type="button"
+                  onClick={() => void refresh()}
+                  disabled={!!busy}
+                >
+                  {busy === 'refresh' ? 'Refreshing…' : 'Refresh users'}
+                </button>
+              </div>
+            </details>
             <div className="field">
               <label htmlFor="setup-public-url">
                 Public sign-in URL <span className="optional">optional</span>
@@ -356,7 +347,7 @@ export default function AuthScreen({
             </div>
             <button className="btn btn-primary" type="submit" disabled={!!busy}>
               {busy === 'complete' ? <span className="spinner" /> : <Icon name="check" />}
-              {busy === 'complete' ? 'Finishing setup…' : 'Finish setup'}
+              {busy === 'complete' ? 'Finishing setup…' : 'Continue to sign-in'}
             </button>
             <button
               className="btn btn-quiet"

@@ -1854,6 +1854,74 @@ describe('React account safeguards', () => {
       discord_user_id: '123456789012345678',
     });
   });
+  async function openDiscordCreation() {
+    const member = { id: '123456789012345678', username: 'river.actual', nickname: 'Captain' };
+    responses['/api/discord/members?query=Captain'] = {
+      members: [{ ...member, membership_active: true }],
+      truncated: false,
+    };
+    responses['/api/accounts'] = job;
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Create account' }));
+    const username = (await screen.findByLabelText('Username')) as HTMLInputElement;
+    const form = username.closest('form')!;
+    const submit = within(form).getByRole('button', {
+      name: 'Create account',
+    }) as HTMLButtonElement;
+    const select = async () => {
+      const search = within(form).getByRole('searchbox', { name: 'Discord member (optional)' });
+      fireEvent.change(search, { target: { value: 'Captain' } });
+      fireEvent.click(await screen.findByRole('button', { name: 'Select @river.actual' }));
+    };
+    const requestBody = (path: string) =>
+      JSON.parse(String(requests.filter((request) => request.path === path).at(-1)?.options?.body));
+    const reviewed = async () => {
+      await waitFor(() => expect(submit.disabled).toBe(false));
+      return requestBody('/api/accounts/review');
+    };
+    const create = async () => {
+      fireEvent.click(submit);
+      await waitFor(() => expect(requests.some(({ path }) => path === '/api/accounts')).toBe(true));
+      return requestBody('/api/accounts');
+    };
+    return { member, username, form, submit, select, reviewed, create };
+  }
+  it('requires a fresh review for a custom Jellyfin name and keeps the selected Discord identity', async () => {
+    const { member, username, form, submit, select, reviewed, create } =
+      await openDiscordCreation();
+    await select();
+    expect(username.readOnly).toBe(false);
+    expect(await reviewed()).toEqual({ username: member.username, discord_user_id: member.id });
+    fireEvent.change(username, { target: { value: 'RiverGuest' } });
+    expect(submit.disabled).toBe(true);
+    fireEvent.submit(form);
+    expect(requests.some(({ path }) => path === '/api/accounts')).toBe(false);
+    const expected = {
+      username: 'RiverGuest',
+      discord_user_id: member.id,
+      expected_discord_username: member.username,
+    };
+    expect(await reviewed()).toEqual(expected);
+    expect(await create()).toEqual(expected);
+  });
+  it('clears a previous manual Discord ID and drops the selected identity when changing the member', async () => {
+    const { member, username, form, submit, select, reviewed, create } =
+      await openDiscordCreation();
+    const manual = within(form).getByLabelText('Discord user ID (advanced)') as HTMLInputElement;
+    fireEvent.change(manual, { target: { value: '987654321098765432' } });
+    await select();
+    fireEvent.change(username, { target: { value: 'RiverGuest' } });
+    expect(await reviewed()).toMatchObject({ expected_discord_username: member.username });
+    fireEvent.click(screen.getByRole('button', { name: 'Clear Discord member @river.actual' }));
+    expect(manual.value).toBe('');
+    expect(submit.disabled).toBe(true);
+    expect(await reviewed()).toEqual({ username: 'RiverGuest' });
+    fireEvent.change(manual, { target: { value: member.id } });
+    expect(submit.disabled).toBe(true);
+    const expected = { username: 'RiverGuest', discord_user_id: member.id };
+    expect(await reviewed()).toEqual(expected);
+    expect(await create()).toEqual(expected);
+  });
   it('shows confirmed Discord delivery and recorded errors in Activity', async () => {
     const message = {
       id: 'archive-1',
@@ -4251,9 +4319,9 @@ describe('Jellyfin administrator sign-in and setup', () => {
     fireEvent.change(apiKey, { target: { value: 'local-setup-api-key' } });
     fireEvent.click(screen.getByRole('button', { name: 'Connect Jellyfin' }));
     expect(apiKey.value).toBe('');
-    await screen.findByText('Choose account permissions');
-    fireEvent.click(screen.getByRole('button', { name: 'Finish setup' }));
-    await screen.findByText('Setup complete. Your server connection has been saved.');
+    await screen.findByText('Confirm Jellyfin');
+    fireEvent.click(screen.getByRole('button', { name: 'Continue to sign-in' }));
+    await screen.findByText('Jellyfin connected.');
     expect(screen.getByRole('heading', { name: 'HTTPS is required for sign-in' })).toBeTruthy();
     expect(screen.queryByLabelText('Jellyfin API key')).toBeNull();
     expect(screen.queryByLabelText('Jellyfin username')).toBeNull();
@@ -4383,7 +4451,8 @@ describe('Jellyfin administrator sign-in and setup', () => {
     fireEvent.change(apiKey, { target: { value: 'pre-created-api-key' } });
     fireEvent.click(screen.getByRole('button', { name: 'Connect Jellyfin' }));
     expect(apiKey.value).toBe('');
-    await screen.findByText('Choose account permissions');
+    await screen.findByText('Confirm Jellyfin');
+    fireEvent.click(screen.getByText('Choose a template now (optional)'));
     expect(screen.queryByRole('option', { name: 'Admin user' })).toBeNull();
     expect(screen.queryByRole('option', { name: 'Disabled user' })).toBeNull();
     expect(screen.getByRole('option', { name: 'Member template' })).toBeTruthy();
@@ -4393,10 +4462,8 @@ describe('Jellyfin administrator sign-in and setup', () => {
       api_key: 'pre-created-api-key',
     });
     expect(requests.some((request) => request.path === '/api/overview')).toBe(false);
-    fireEvent.click(screen.getByRole('button', { name: 'Finish setup' }));
-    await screen.findByText(
-      'Setup complete. Sign in with your Jellyfin administrator account to continue.',
-    );
+    fireEvent.click(screen.getByRole('button', { name: 'Continue to sign-in' }));
+    await screen.findByText('Jellyfin connected. Sign in to continue setup.');
     expect(screen.getByText('Welcome back')).toBeTruthy();
     expect(screen.queryByLabelText('Jellyfin API key')).toBeNull();
     expect((screen.getByLabelText('Jellyfin password') as HTMLInputElement).value).toBe('');
@@ -4462,7 +4529,7 @@ describe('Jellyfin administrator sign-in and setup', () => {
       target: { value: 'existing-server-api-key' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Connect Jellyfin' }));
-    await screen.findByText('Choose account permissions');
+    await screen.findByText('Confirm Jellyfin');
     const connect = requests.find((request) => request.path === '/api/setup/connect')!;
     expect(JSON.parse(String(connect.options?.body))).toEqual({
       jellyfin_url: storedUrl,
@@ -4474,18 +4541,17 @@ describe('Jellyfin administrator sign-in and setup', () => {
     responses['/api/session'] = pendingSession;
     responses['/api/setup'] = { ...connection, templates: [] };
     render(<App />);
-    await screen.findByText(
-      'No regular template users are available. You can finish setup and configure an account role later.',
-    );
+    fireEvent.click(await screen.findByText('Choose a template now (optional)'));
+    await screen.findByText('No regular Jellyfin users are available.');
     expect(screen.queryByLabelText('Jellyfin API key')).toBeNull();
     expect(
-      (screen.getByRole('button', { name: 'Finish setup' }) as HTMLButtonElement).disabled,
+      (screen.getByRole('button', { name: 'Continue to sign-in' }) as HTMLButtonElement).disabled,
     ).toBe(false);
     responses['/api/setup'] = connection;
     fireEvent.click(screen.getByRole('button', { name: 'Refresh users' }));
     await screen.findByRole('option', { name: 'Member template' });
     expect(
-      (screen.getByRole('button', { name: 'Finish setup' }) as HTMLButtonElement).disabled,
+      (screen.getByRole('button', { name: 'Continue to sign-in' }) as HTMLButtonElement).disabled,
     ).toBe(false);
   });
 
@@ -4525,7 +4591,7 @@ describe('Jellyfin administrator sign-in and setup', () => {
     responses['/api/logout'] = restartedSession;
     responses['/api/setup/connect'] = connection;
     render(<App />);
-    await screen.findByText('Choose account permissions');
+    await screen.findByText('Confirm Jellyfin');
     fireEvent.click(screen.getByRole('button', { name: 'Reconnect Jellyfin' }));
     await screen.findByText('Connect your Jellyfin server');
     expect((screen.getByLabelText('Jellyfin API key') as HTMLInputElement).value).toBe('');
@@ -4541,7 +4607,7 @@ describe('Jellyfin administrator sign-in and setup', () => {
       target: { value: 'new-api-key' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Connect Jellyfin' }));
-    await screen.findByText('Choose account permissions');
+    await screen.findByText('Confirm Jellyfin');
     const connect = requests.find((request) => request.path === '/api/setup/connect')!;
     expect((connect.options?.headers as Record<string, string>)['X-CSRF-Token']).toBe(
       'restarted-csrf',
@@ -4553,11 +4619,11 @@ describe('Jellyfin administrator sign-in and setup', () => {
     responses['/api/setup/complete'] = { detail: 'Setup session expired. Connect Jellyfin again.' };
     statuses['/api/setup/complete'] = 403;
     render(<App />);
-    await screen.findByText('Choose account permissions');
+    await screen.findByText('Confirm Jellyfin');
     responses['/api/session'] = { ...setupSession, csrf_token: 'fresh-csrf' };
-    fireEvent.click(screen.getByRole('button', { name: 'Finish setup' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue to sign-in' }));
     await screen.findByLabelText('Jellyfin server URL');
-    expect(screen.queryByRole('button', { name: 'Finish setup' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Continue to sign-in' })).toBeNull();
     expect(screen.getByText('Connect your Jellyfin server')).toBeTruthy();
     expect((screen.getByLabelText('Jellyfin API key') as HTMLInputElement).value).toBe('');
     expect(requests.some((request) => request.path === '/api/setup/complete')).toBe(false);
@@ -4570,7 +4636,7 @@ describe('Jellyfin administrator sign-in and setup', () => {
     responses['/api/setup'] = connection;
     responses['/api/logout'] = { ...setupSession, csrf_token: 'logout-csrf' };
     render(<App />);
-    await screen.findByText('Choose account permissions');
+    await screen.findByText('Confirm Jellyfin');
     responses['/api/session'] = { ...setupSession, csrf_token: 'renewed-csrf' };
     fireEvent.click(screen.getByRole('button', { name: 'Reconnect Jellyfin' }));
     await screen.findByText('Connect your Jellyfin server');
@@ -4592,7 +4658,7 @@ describe('Jellyfin administrator sign-in and setup', () => {
     fireEvent.change(apiKey, { target: { value: 'server-api-key' } });
     fireEvent.click(screen.getByRole('button', { name: 'Connect Jellyfin' }));
     expect(apiKey.value).toBe('');
-    await screen.findByText('Choose account permissions');
+    await screen.findByText('Confirm Jellyfin');
     const connect = requests.find((request) => request.path === '/api/setup/connect')!;
     expect((connect.options?.headers as Record<string, string>)['X-CSRF-Token']).toBe(
       'renewed-setup-csrf',

@@ -779,6 +779,9 @@ export class BotManager {
   async recipientIdentity(userId: string, requireMembership = true): Promise<Identity> {
     const member = await this.fetchMember(userId);
     if (
+      member.partial ||
+      member.id !== snowflake(userId) ||
+      member.user.id !== member.id ||
       !recipientEligible(member.guild.id, this.settings.discord_guild_id, {
         bot: member.user.bot,
         roleIds: member.roles.cache.keys(),
@@ -1461,6 +1464,7 @@ export class BotManager {
     requireMembership = true,
     message?: string,
     onboarding?: OnboardingDelivery,
+    checkRecipient?: (id: string, username: string) => void,
   ): Promise<BotMessageReceipt> {
     let member: GuildMember;
     let content: string;
@@ -1493,6 +1497,7 @@ export class BotManager {
           : discordCredentialContent(message);
       this.checkActive();
       if (onboarding) this.guardOnboardingDelivery(member, onboarding);
+      checkRecipient?.(member.id, member.user.username);
     } catch (error) {
       throw new DiscordDeliveryError(
         'unavailable',

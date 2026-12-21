@@ -71,6 +71,8 @@ export interface MediaUser extends JsonObject {
 export interface MediaAPI {
   close(): Promise<void>;
   systemInfo(options?: { signal?: AbortSignal; retry?: boolean }): Promise<JsonObject>;
+  /** Setup-only metadata. The setup reader validates both providers' folder lists. */
+  libraryFolders?(signal: AbortSignal): Promise<unknown>;
   jellyfinBackups?(scope?: 'catalog-import'): Promise<JellyfinBackupManifest[]>;
   createJellyfinBackup?(): Promise<JellyfinBackupManifest>;
   jellyfinBackupTasks?(): Promise<JellyfinBackupTask[]>;
@@ -702,6 +704,7 @@ export class MediaClient implements MediaAPI {
       signal?: AbortSignal;
       retry?: boolean;
       timeoutMs?: number;
+      maxBytes?: number;
       onAttempt?: () => void;
     } = {},
   ): Promise<unknown> {
@@ -776,7 +779,7 @@ export class MediaClient implements MediaAPI {
         const maxBytes =
           decode === 'image'
             ? Math.min(this.maxResponseBytes, MAX_IMAGE_BYTES)
-            : this.maxResponseBytes;
+            : Math.min(this.maxResponseBytes, options.maxBytes ?? this.maxResponseBytes);
         const declaredLength = Number(response.headers.get('Content-Length'));
         if (Number.isFinite(declaredLength) && declaredLength > maxBytes)
           throw new MediaError(`${this.label} API response exceeds the supported size.`);
@@ -887,6 +890,13 @@ export class MediaClient implements MediaAPI {
     return this.object(
       await this.request('GET', 'System/Info', undefined, undefined, true, undefined, options),
     );
+  }
+  async libraryFolders(signal: AbortSignal) {
+    return this.request('GET', 'Library/VirtualFolders', undefined, undefined, true, undefined, {
+      signal,
+      retry: false,
+      maxBytes: 1024 * 1024,
+    });
   }
   async jellyfinBackups(scope?: 'catalog-import'): Promise<JellyfinBackupManifest[]> {
     if (this.kind !== 'jellyfin')

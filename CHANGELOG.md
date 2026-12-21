@@ -1,5 +1,12 @@
 # Jellyport changelog
 
+## [0.40.0] - 2026-12-20
+
+- Set up a first migration from one checklist. Connect Emby, pick a Jellyfin template and choose suggested library folders.
+- Choose Discord servers, roles, channels and subscription bots by name after entering the bot token.
+- Choose a different Jellyfin username when creating an account for a selected Discord member.
+- Start with the shorter README and use the operator guide for advanced settings and recovery.
+
 ## [0.39.0] - 2026-12-20
 
 - Enable daily history sync for selected migrated accounts or run it once from the Emby roster.

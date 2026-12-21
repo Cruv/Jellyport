@@ -2,6 +2,7 @@ import { jobOutcome } from './migration-outcome';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Callout, Empty, Heading, Icon, JobsTable, Status, UserCell, Modal } from './components';
 import { ConnectionRows, UserWarnings } from './SettingsPage';
+import FirstMigrationSetup from './FirstMigrationSetup';
 import DiscordMemberPicker from './DiscordMemberPicker';
 import WorkflowRequirements, { useWorkflowAction } from './WorkflowRequirements';
 import { Pagination, Tabs, TabPanel, usePagination } from './ui-layout';
@@ -39,11 +40,33 @@ interface Common {
   openJob: (id: string) => void;
 }
 export function OverviewPage({
+  setupApi,
   overview: data,
   navigate,
   openJob,
   refresh,
-}: Common & { overview: Overview; refresh: () => void }) {
+}: Common & { setupApi?: Api; overview: Overview; refresh: () => void }) {
+  const migration = useWorkflowAction('migrate');
+  const [guide, setGuide] = useState<boolean>();
+  const firstRun = !data.counts.jobs && !!data.connections.jellyfin.configured;
+  const missing =
+    data.connections.emby.configured === false ||
+    !!migration.state?.blockers.some((blocker) => blocker.code === 'account_defaults');
+  useEffect(() => {
+    if (setupApi && firstRun && missing && guide === undefined) setGuide(true);
+  }, [firstRun, missing, guide, setupApi]);
+  if (setupApi && (guide ?? (firstRun && missing))) {
+    return (
+      <FirstMigrationSetup
+        api={setupApi}
+        dismiss={() => {
+          setGuide(false);
+          refresh();
+        }}
+        migrate={() => navigate('migrate')}
+      />
+    );
+  }
   const ready = data.connections.emby.connected && data.connections.jellyfin.connected;
   const repairRoutes: Record<
     NonNullable<NonNullable<Overview['inbox']>[number]['repair']>,
@@ -64,6 +87,11 @@ export function OverviewPage({
         description="Check your servers, manage accounts, and review recent operations."
         actions={
           <>
+            {setupApi && firstRun && (
+              <button type="button" className="btn btn-quiet" onClick={() => setGuide(true)}>
+                Setup checklist
+              </button>
+            )}
             <button className="btn btn-quiet" onClick={refresh}>
               <Icon name="refresh" />
               Refresh
@@ -717,15 +745,25 @@ export function AccountsPage({
     'accounts.discord-member',
     null,
   );
-  const [manualRecipient, setManualRecipient] = useState('');
+  const [manualRecipient, setManualRecipient] = useWorkspaceDraftState(
+    'account-manual-discord.draft',
+    '',
+  );
   const [creationCheck, setCreationCheck] = useState<{ key: string; error?: string } | null>(null);
   const [creationRetry, setCreationRetry] = useState(0);
   const [recipientPolicy, setRecipientPolicy] = useState(false);
-  const effectiveUsername = accountMember?.username || accountUsername;
+  const effectiveUsername = accountUsername.trim();
   const effectiveRecipient = accountMember?.id || manualRecipient.trim();
-  const creationKey = JSON.stringify([effectiveUsername, effectiveRecipient, settings]);
+  const accountFields = {
+    username: effectiveUsername,
+    discord_user_id: effectiveRecipient || undefined,
+    ...(accountMember && accountMember.username !== effectiveUsername
+      ? { expected_discord_username: accountMember.username }
+      : {}),
+  };
+  const creationKey = JSON.stringify([accountFields, accountMember?.username, settings]);
   useEffect(() => {
-    if (!taskReadiness.managed || !taskReadiness.ready || !effectiveUsername.trim()) {
+    if (!taskReadiness.managed || !taskReadiness.ready || !effectiveUsername) {
       setCreationCheck(null);
       return;
     }
@@ -736,10 +774,7 @@ export function AccountsPage({
         '/api/accounts/review',
         {
           method: 'POST',
-          body: {
-            username: effectiveUsername.trim(),
-            ...(effectiveRecipient ? { discord_user_id: effectiveRecipient } : {}),
-          },
+          body: accountFields,
           signal: controller.signal,
         },
       )
@@ -747,7 +782,7 @@ export function AccountsPage({
           if (!controller.signal.aborted) {
             if (
               !result.ready ||
-              result.username !== effectiveUsername.trim() ||
+              result.username !== effectiveUsername ||
               (result.discord_user_id || '') !== effectiveRecipient
             )
               throw new Error('The account review changed. Check it again.');
@@ -780,6 +815,10 @@ export function AccountsPage({
   const [recovery, setRecovery] = useState<Recovery | null>(null);
   const [approved, setApproved] = useState(false);
   const [recoveryRecipient, setRecoveryRecipient] = useState('');
+  const [manualRecovery, setManualRecovery] = useWorkspaceDraftState(
+    'recovery-manual-discord.draft',
+    '',
+  );
   const [creationError, setCreationError] = useState('');
   const recoveryVersion = useRef(0);
   const mounted = useRef(true);
@@ -803,9 +842,7 @@ export function AccountsPage({
     event.preventDefault();
     if (busyRef.current || !creationAllowed || !ready) return;
     const form = event.currentTarget;
-    const values = new FormData(form);
-    const username = String(values.get('username') || '').trim();
-    if (!username) {
+    if (!effectiveUsername) {
       (form.elements.namedItem('username') as HTMLInputElement).focus();
       return;
     }
@@ -817,18 +854,14 @@ export function AccountsPage({
     try {
       const job = await api<Job>('/api/accounts', {
         method: 'POST',
-        body: {
-          username,
-          discord_user_id:
-            String(values.get('discord_user_id') || values.get('discord_manual_id') || '').trim() ||
-            undefined,
-        },
+        body: accountFields,
         signal: controller.signal,
       });
       if (!mounted.current || controller.signal.aborted) return;
       form.reset();
       setAccountUsername('');
       setAccountMember(null);
+      setManualRecipient('');
       created(job);
       notify('Account creation started.');
     } catch (error) {
@@ -1009,8 +1042,8 @@ export function AccountsPage({
                   <input
                     id="account-username"
                     name="username"
-                    value={accountMember?.username || accountUsername}
-                    readOnly={!!accountMember}
+                    value={accountUsername}
+                    disabled={!!busy}
                     onChange={(event) => setAccountUsername(event.target.value)}
                     placeholder="Enter a username"
                     required
@@ -1021,7 +1054,7 @@ export function AccountsPage({
                     spellCheck={false}
                   />
                   <small>
-                    Selecting a Discord member fills in their actual username automatically.
+                    Choose a Discord member to fill this in. You can edit the Jellyfin username.
                   </small>
                 </div>
                 <DiscordMemberPicker
@@ -1029,6 +1062,7 @@ export function AccountsPage({
                   value={accountMember}
                   onChange={(member) => {
                     setAccountMember(member);
+                    setManualRecipient('');
                     if (member) setAccountUsername(member.username);
                   }}
                   suggestedQuery={accountUsername}
@@ -1038,24 +1072,21 @@ export function AccountsPage({
                   id="account-discord"
                   inputName="discord_user_id"
                 />
-                <div className="form-stack">
-                  <p className="section-note">
-                    {overview.connections.discord.connected
-                      ? 'Jellyport will privately message this member with their credentials.'
-                      : 'Connect your Discord bot in Settings to enable private account delivery.'}
-                  </p>
-                  <p className="section-note">
-                    Discord delivery is optional. The recipient’s confirmed username is filled in
-                    automatically; independent accounts use the name you enter.
-                  </p>
-                </div>
+                <p className="section-note">
+                  {overview.connections.discord.connected
+                    ? accountMember
+                      ? `Jellyport will send the new login privately to @${accountMember.username}.`
+                      : 'Choose a recipient for private delivery or leave blank to deliver the login yourself.'
+                    : 'Connect your Discord bot in Settings to enable private account delivery.'}
+                </p>
                 <ManualDiscordId
                   id="account-manual-discord"
                   disabled={!!busy || !!accountMember}
-                  onValue={setManualRecipient}
+                  value={manualRecipient}
+                  setValue={setManualRecipient}
                 />
                 {taskReadiness.managed &&
-                  effectiveUsername.trim() &&
+                  effectiveUsername &&
                   (creationCheck?.key !== creationKey ? (
                     <p role="status">Checking account, recipient, and saved relationships…</p>
                   ) : creationCheck.error ? (
@@ -1178,6 +1209,7 @@ export function AccountsPage({
                     setRecovery(null);
                     setApproved(false);
                     setRecoveryMember(member);
+                    setManualRecovery('');
                   }}
                   suggestedQuery={recoveryUsername}
                   disabled={!!busy}
@@ -1186,7 +1218,12 @@ export function AccountsPage({
                   inputName="discord_user_id"
                 />
               </div>
-              <ManualDiscordId id="recovery-manual-discord" disabled={!!busy || !!recoveryMember} />
+              <ManualDiscordId
+                id="recovery-manual-discord"
+                disabled={!!busy || !!recoveryMember}
+                value={manualRecovery}
+                setValue={setManualRecovery}
+              />
               <div className="form-actions">
                 <button
                   className="btn btn-quiet"
@@ -1253,30 +1290,20 @@ export function AccountsPage({
 function ManualDiscordId({
   id,
   disabled,
-  onValue,
+  value,
+  setValue,
 }: {
   id: string;
   disabled: boolean;
-  onValue?: (value: string) => void;
+  value: string;
+  setValue: (value: string) => void;
 }) {
-  const [value, setValue] = useWorkspaceDraftState(`${id}.draft`, '');
-  const input = useRef<HTMLInputElement>(null);
-  useEffect(() => {
-    onValue?.(value);
-  }, [value, onValue]);
-  useEffect(() => {
-    const form = input.current?.form;
-    const reset = () => setValue('');
-    form?.addEventListener('reset', reset);
-    return () => form?.removeEventListener('reset', reset);
-  }, [setValue]);
   return (
     <details>
       <summary>Advanced Discord details</summary>
       <div className="field">
         <label htmlFor={id}>Discord user ID (advanced)</label>
         <input
-          ref={input}
           id={id}
           name="discord_manual_id"
           disabled={disabled}

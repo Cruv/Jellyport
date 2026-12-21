@@ -1,3 +1,9 @@
+import {
+  guardSelectedCreation,
+  prepareCreation,
+  type CreateAccountInput,
+  type SelectedOwner,
+} from './account-creation.js';
 import { checkUnusedAccounts, subscriberGuard, type NewSubscriberGuard } from './signup-guard.js';
 import {
   onboardingRoleChange,
@@ -27,12 +33,7 @@ import {
 } from './migration-owners.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import {
-  generatePassword,
-  accountCredentialMessage,
-  validatePasswordOptions,
-  validateCredentialMessageOptions,
-} from './credentials.js';
+import { generatePassword, accountCredentialMessage } from './credentials.js';
 import {
   DiscordDeliveryError,
   discordDeliveryIssueLabel,
@@ -169,6 +170,7 @@ export interface ReviewedHistoryTarget {
   template_user_id: string;
 }
 export interface JobRequest {
+  selected_owner?: SelectedOwner;
   role_onboarding?: OnboardingRequest;
   stripe_entitlement?: StripeEntitlementFact;
   /** Exact exemptions approved in the event-bound membership review. */
@@ -1798,152 +1800,34 @@ export class Service {
       }
     }
   }
-  private async validateAccountCreation(
-    username: string,
-    discordUserId?: string | null,
-    authorize: () => void = () => {},
+  private prepareAccountCreation(
+    input: CreateAccountInput,
+    authorize: () => void,
     signal?: AbortSignal,
   ) {
-    const settings = this.store.settings();
-    const auth = JSON.stringify(this.store.authState());
+    validateUsername(input.username);
     const guard = () => {
       signal?.throwIfAborted();
       authorize();
       this.checkStopped();
-      if (
-        !sameReviewSettings(settings, this.store.settings()) ||
-        auth !== JSON.stringify(this.store.authState())
-      )
-        throw new ServiceError('Configuration changed. Review account creation again.');
     };
-    guard();
-    validateUsername(username);
-    if (
-      ['clone_uncertain', 'clone_incomplete'].includes(this.store.account(username)?.status ?? '')
-    )
-      throw new ServiceError(
-        'This account is an incomplete clone. Inspect its identity and restrictions in Jellyfin before continuing, or choose a fresh clone username. Default account recovery cannot replace its restrictions.',
-      );
-    this.assertDestinationMapping(null, null, username, this.store.settings());
-    if (discordUserId && this.resolveDiscordMapping(discordUserId))
-      throw new ServiceError(
-        'This Discord user has an approved Emby mapping. Use migration to preserve their existing data.',
-      );
-    if (discordUserId) {
-      await this.validateRecipients([discordUserId]);
-      guard();
-      const identity = await this.recipientIdentity(discordUserId);
-      guard();
-      if (username !== identity.username)
-        throw new ServiceError(
-          "Use the recipient's Discord username, not their server nickname or display name.",
-        );
-    }
-    this.requireServer(this.store.settings(), 'jellyfin');
-    const member = discordUserId
-      ? this.memberships.get(discordUserId, this.store.settings())
-      : null;
-    if (member?.active === false)
-      throw new ServiceError(
-        'This membership is inactive. Review and activate its tier before creating an account.',
-      );
-    const current = () => {
-      guard();
-      if (
-        discordUserId &&
-        this.memberships.get(discordUserId, this.store.settings())?.revision !== member?.revision
-      )
-        throw new ServiceError('The membership changed. Review account creation again.');
-    };
-    current();
-    return { settings, member, guard: current };
-  }
-  private async prepareAccountCreation(
-    input: { username: string; discord_user_id?: string | null },
-    authorize: () => void = () => {},
-    signal?: AbortSignal,
-  ) {
-    const {
-      settings,
-      member,
-      guard: current,
-    } = await this.validateAccountCreation(
-      input.username,
-      input.discord_user_id,
-      authorize,
+    return prepareCreation(
+      this,
+      input,
+      guard,
       signal,
-    );
-    // Preflight is advice until admission repeats it. Recheck every local identity
-    // prerequisite after upstream reads, immediately before creating durable work.
-    const guard = () => {
-      current();
-      if (['uncertain', 'provisioning'].includes(this.store.account(input.username)?.status ?? ''))
-        throw new ServiceError(
-          'An earlier account creation is incomplete or uncertain. Inspect Recover account before retrying this username.',
-        );
-      this.assertDestinationMapping(null, null, input.username, settings);
-      if (member?.new_subscriber_pending)
-        throw new ServiceError(
-          'This member has an enrollment hold. Review their membership and Jellyfin opt-in before creating an account.',
-        );
-      if (input.discord_user_id) {
-        if (this.resolveDiscordMapping(input.discord_user_id))
-          throw new ServiceError(
-            'This Discord user has an approved Emby mapping. Use migration to preserve their existing data.',
-          );
-        const owners = this.mediaOwnerships
-          .list(settings)
-          .filter((owner) => owner.discord_user_id === input.discord_user_id);
-        if (owners.some((owner) => owner.kind === 'emby'))
-          throw new ServiceError(
-            'This member already has confirmed Emby accounts. Start migration from Users to preserve their history.',
-          );
-        if (
-          this.store.link(input.discord_user_id) ||
-          owners.some((owner) => owner.kind === 'jellyfin' && owner.slot === 1)
-        )
-          throw new ServiceError(
-            'This member already has a confirmed Jellyfin account. Manage it from Users or review their additional membership slots.',
-          );
-      }
-      validatePasswordOptions(settings);
-      validateCredentialMessageOptions(settings);
-    };
-    guard();
-    await this.withClient(
-      settings,
-      'jellyfin',
-      async (client) => {
-        const info = await client.systemInfo();
+      async (id) => {
+        await this.validateRecipients([id]);
         guard();
-        const auth = this.store.authState();
-        if (
-          typeof info.Id !== 'string' ||
-          !info.Id ||
-          (auth?.kind === 'configured' &&
-            (info.Id !== auth.serverId ||
-              normalizeJellyfinUrl(settings.jellyfin_url) !== normalizeJellyfinUrl(auth.serverUrl)))
-        )
-          throw new ServiceError(
-            'The paired Jellyfin connection changed. Restore it before creating accounts.',
-          );
-        const users = await client.users();
-        guard();
-        if (this.target(users, input.username))
-          throw new ServiceError(
-            'This Jellyfin username already exists. Manage the existing account from Users, or inspect Recover account for an incomplete creation.',
-          );
-        await this.template(client, settings);
-        guard();
+        return this.recipientIdentity(id);
       },
-      signal,
+      (users) => this.target(users, input.username),
+      (client, settings) => this.template(client, settings),
     );
-    guard();
-    return { settings, member, guard };
   }
   /** Validate prerequisites and existing identities before collecting final creation approval. */
   async reviewAccountCreation(
-    input: { username: string; discord_user_id?: string | null },
+    input: CreateAccountInput,
     authorize: () => void = () => {},
     signal?: AbortSignal,
   ): Promise<{ username: string; discord_user_id?: string; ready: true }> {
@@ -1960,9 +1844,14 @@ export class Service {
     authorize: () => void = () => {},
     signal?: AbortSignal,
     submission?: MigrationSubmission,
+    expectedDiscordUsername?: string,
   ): Promise<Job> {
-    const { member, guard } = await this.prepareAccountCreation(
-      { username, discord_user_id: discordUserId },
+    const { member, guard, selection } = await this.prepareAccountCreation(
+      {
+        username,
+        discord_user_id: discordUserId,
+        expected_discord_username: expectedDiscordUsername,
+      },
       authorize,
       signal,
     );
@@ -1973,6 +1862,7 @@ export class Service {
         {
           username,
           discord_user_id: discordUserId,
+          ...(selection ? { selected_owner: selection } : {}),
           ...(member ? { membership_slot: 1, membership_revision: member.revision } : {}),
         },
       ],
@@ -5827,6 +5717,7 @@ export class Service {
     migrationPin?: MigrationDestination,
     confirmMigrationSource?: () => Promise<void>,
     confirmPaidRoles?: () => Promise<unknown>,
+    checkCreated?: (target: MediaUser) => void,
   ): Promise<[MediaUser, boolean, string | null]> {
     const roleGuard = async () => {
       if (template.accountRole) await this.requireRoleServer(jellyfin, template.accountRole);
@@ -5977,6 +5868,7 @@ export class Service {
           'Account creation outcome is uncertain. Inspect Jellyfin before retrying; no password was reset.',
         );
       }
+      checkCreated?.(target);
       this.store.saveAccount(
         username,
         target.Id,
@@ -6486,6 +6378,7 @@ export class Service {
   ): Promise<void> {
     const migrationPin = request.migration_destination;
     const sourcePin = request.migration_source;
+    const selected = guardSelectedCreation(this, job.kind, request, settings);
     if (
       request.catch_up &&
       (!sourcePin ||
@@ -6799,6 +6692,7 @@ export class Service {
     guard();
     let newSubscriberDiscordUsername: string | undefined;
     const assertNewSourceBeforeCreate = async () => {
+      if (selected) return selected.beforeCreate(jellyfin, guard);
       if (
         !request.new_subscriber_policy_revision &&
         !(request.role_onboarding && !request.source_user_id)
@@ -6835,7 +6729,10 @@ export class Service {
         currentTarget,
         username,
       );
-    if ((request.new_subscriber_policy_revision || request.role_onboarding) && currentTarget)
+    if (
+      (selected || request.new_subscriber_policy_revision || request.role_onboarding) &&
+      currentTarget
+    )
       throw new ServiceError(
         'An existing Jellyfin account appeared. Review its identity manually.',
       );
@@ -6942,6 +6839,7 @@ export class Service {
           ? await this.requireBot().recipientIdentity(recipient, false)
           : await this.recipientIdentity(recipient),
         link = this.store.link(recipient, slot);
+      selected?.identity(identity);
       if (identity.id && identity.id !== recipient)
         throw new ServiceError(
           'Discord returned a different recipient identity. Review the mapping.',
@@ -6982,6 +6880,7 @@ export class Service {
         );
       if (
         !link &&
+        !selected &&
         username !== identity.username &&
         mapping?.discord_user_id !== recipient &&
         !approvedHouseholdName &&
@@ -7048,6 +6947,7 @@ export class Service {
     this.save(job);
     let migrationPassword: string | null = null;
     const pinCreatedTarget = async (target: MediaUser) => {
+      if (selected) await selected.verify(jellyfin, target, guard);
       destinationId = target.Id;
       let sourceFailure: MigrationSourceVerificationError | undefined;
       if (source) {
@@ -7128,7 +7028,9 @@ export class Service {
                 },
                 pinCreatedTarget,
                 false,
-                Boolean(request.new_subscriber_policy_revision || request.role_onboarding),
+                Boolean(
+                  selected || request.new_subscriber_policy_revision || request.role_onboarding,
+                ),
                 assertNewSourceBeforeCreate,
                 migrationPin,
                 source ? confirmSourceAtBoundary : undefined,
@@ -7143,6 +7045,7 @@ export class Service {
                         guard,
                       )
                   : undefined,
+                selected?.checkCreated,
               );
         Object.assign(result, { created, target_user_id: target.Id });
         destinationId = target.Id;
@@ -7151,7 +7054,7 @@ export class Service {
           ? accountCredentialMessage(settings, username, password)
           : undefined;
         let verifiedTarget: MediaUser | undefined;
-        if (password) {
+        if (password && !selected) {
           if (source) {
             migrationPassword = password;
             await confirmSourceAtBoundary();
@@ -7349,6 +7252,8 @@ export class Service {
             registeredSource.value = boundSource;
             targetOwnershipPin = { id: target.Id, identity_hash: this.ownershipHash(boundTarget) };
             guard();
+          } else if (selected) {
+            await selected.finish(jellyfin, target, guard, job.id, password, publicUrl, message);
           } else
             this.store.saveLink(
               recipient,
@@ -7632,6 +7537,7 @@ export class Service {
             }
             await this.validateRecipients([recipient]);
             identity = await this.recipientIdentity(recipient);
+            selected?.delivery(target.Id, identity.id ?? '', identity.username);
           } catch (error) {
             deliveryIssue = 'unavailable';
             throw error;
@@ -7675,15 +7581,21 @@ export class Service {
           archivedMessage = pending;
           let receipt: BotMessageReceipt | void;
           try {
-            receipt = await bot.sendCredentials(
+            const args: Parameters<BotAdapter['sendCredentials']> = [
               recipient,
               username,
               password,
               publicUrl,
               requiresMembership,
               message,
-              ...(roles ? ([roles] as const) : []),
-            );
+            ];
+            if (roles) args[6] = roles;
+            if (selected)
+              args[7] = (id, name) => {
+                guard();
+                selected.delivery(target.Id, id, name);
+              };
+            receipt = await bot.sendCredentials(...args);
           } catch (error) {
             deliveryIssue = error instanceof DiscordDeliveryError ? error.issue : 'send_error';
             throw error;

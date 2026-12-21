@@ -1,3 +1,4 @@
+import { DiscordConnectionFields } from './DiscordSetupPanel';
 import {
   createContext,
   useCallback,
@@ -47,7 +48,6 @@ import {
   validateCredentialMessageTemplate,
 } from '../../server/credential-message';
 import {
-  safeUrl,
   defaultMembershipTiers,
   type Api,
   type Connections,
@@ -521,7 +521,6 @@ export default function SettingsPage({
   const jfUsers = users.jellyfin.filter(
     (user) => !user.Policy?.IsAdministrator && !user.Policy?.IsDisabled,
   );
-  const invite = safeUrl(s.bot_invite_url);
   let credentialPreview = '';
   let credentialPreviewError = '';
   try {
@@ -1452,72 +1451,11 @@ export default function SettingsPage({
                           description="The bot needs a token, a server, and an authorized admin role."
                           checked={s.discord_enabled}
                         />
-                        <div className="field-row">
-                          <Field
-                            name="discord_bot_token"
-                            label="Bot token"
-                            type="password"
-                            secret
-                            saved={s.discord_bot_token_set}
-                            hint="Stored on the server. Leaving this blank keeps your existing token."
-                          />
-                          <Field
-                            name="discord_application_id"
-                            label="Application ID"
-                            value={s.discord_application_id}
-                            numeric
-                            placeholder="Discord application ID"
-                            hint="Used to generate the bot invite link."
-                          />
-                        </div>
-                        <div className="field-row">
-                          <Field
-                            name="discord_guild_id"
-                            label="Discord server ID"
-                            value={s.discord_guild_id}
-                            numeric
-                            placeholder="Server ID"
-                          />
-                          <Field
-                            name="discord_admin_role_id"
-                            label="Authorized admin role ID"
-                            value={s.discord_admin_role_id}
-                            numeric
-                            placeholder="Role ID"
-                            hint="Only this role and server administrators can run admin commands."
-                          />
-                        </div>
-                        <Field
-                          name="discord_member_role_id"
-                          label="Active membership role ID"
-                          value={s.discord_member_role_id}
-                          numeric
-                          optional
-                          placeholder="Role granted to active subscribers"
-                          hint="Links subscription access to a Discord role. Its removal can be treated as expiration when role events are enabled."
-                        />
-                        {invite ? (
-                          <div>
-                            <a
-                              className="btn btn-quiet"
-                              href={invite}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                            >
-                              <Icon name="discord" />
-                              Invite bot to your server
-                            </a>
-                          </div>
-                        ) : (
-                          <p className="subtle text-tiny">
-                            Save your application ID to generate an invite link.
-                          </p>
-                        )}
+                        <DiscordConnectionFields api={api} settings={s} dirty={dirty} />
                         <details className="help-disclosure">
                           <summary>Bot setup instructions</summary>
                           <div className="support-note">
-                            Enable Developer Mode in Discord to copy user, server, channel, and role
-                            IDs. Create your bot in the{' '}
+                            Create your bot in the{' '}
                             <a
                               href="https://discord.com/developers/applications"
                               target="_blank"
@@ -1859,24 +1797,13 @@ export default function SettingsPage({
                             description="Only messages from the configured bot and channel are considered."
                             checked={s.discord_message_events}
                           />
-                          <div className="field-row">
-                            <Field
-                              name="discord_subscription_channel_id"
-                              label="Subscription channel ID"
-                              value={s.discord_subscription_channel_id}
-                              numeric
-                              optional
-                              placeholder="Trusted announcement channel"
-                            />
-                            <Field
-                              name="discord_subscription_bot_id"
-                              label="Subscription bot user ID"
-                              value={s.discord_subscription_bot_id}
-                              numeric
-                              optional
-                              placeholder="Your membership bot’s user ID"
-                            />
-                          </div>
+                          <button
+                            type="button"
+                            className="text-button"
+                            onClick={() => selectTab('discord', 'connection')}
+                          >
+                            Choose the subscription channel and bot
+                          </button>
                           <hr className="m-0" />
                           <Toggle
                             name="auto_provision"

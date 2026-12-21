@@ -1601,6 +1601,7 @@ export default function App() {
   else if (page === 'overview' && overview)
     content = (
       <OverviewPage
+        setupApi={session?.demo ? undefined : api}
         overview={overview}
         navigate={navigate}
         openJob={openJob}

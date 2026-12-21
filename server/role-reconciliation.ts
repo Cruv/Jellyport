@@ -147,10 +147,16 @@ async function pass(service: Service, changed: Map<string, string>, approval?: A
   }
   guard();
   const held = new Set(previous?.welcome.members.map((m) => m.id));
+  const exceptions = service.mediaOwnerships.exceptions(settings);
   const households = service.listMemberships();
   const managed = new Map(
     households
-      .filter((m) => m.access_mode !== 'complimentary' && m.active !== false)
+      .filter(
+        (m) =>
+          m.access_mode !== 'complimentary' &&
+          m.active !== false &&
+          !exceptions.has('discord:' + m.discord_user_id),
+      )
       .map((m) => [m.discord_user_id, m]),
   );
   const existing = new Set(households.map((m) => m.discord_user_id));
@@ -229,7 +235,7 @@ async function pass(service: Service, changed: Map<string, string>, approval?: A
       }
       continue;
     }
-    if (!creating) continue;
+    if (!creating || exceptions.has('discord:' + id)) continue;
     if (!previous || held.has(id)) welcome.push(candidate(id, username, tier));
     else newlyQualified.push(person);
   }
@@ -326,6 +332,7 @@ async function pass(service: Service, changed: Map<string, string>, approval?: A
     const verify = async () => {
       if (!bot.verifyRoleLoss) throw stale();
       const member = await bot.verifyRoleLoss(id);
+      if (service.mediaOwnerships.exceptions(settings).has('discord:' + id)) throw stale();
       guard();
       if (
         member

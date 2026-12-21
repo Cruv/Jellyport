@@ -2547,12 +2547,16 @@ export class Service {
       throw new ServiceError(
         'Account access or the subscription changed. Review the household again.',
       );
+    const exceptions = verifyLoss
+      ? this.mediaOwnerships.exceptions(this.store.settings())
+      : undefined;
     const targets = current.summary.accounts.filter(
       (account) =>
         account.eligible &&
         (!verifyLoss ||
           (input.disabled &&
             !account.disabled &&
+            !exceptions?.has('account:' + account.kind + ':' + account.user_id) &&
             !this.profiles.get(account.kind, account.user_id, this.store.settings())?.family)),
     );
     if (verifyLoss && !targets.length) return { disabled: true, changed: 0 };
@@ -2637,8 +2641,11 @@ export class Service {
                 if (verifyLoss) {
                   await verifyLoss();
                   assertCurrent();
-                  if (this.profiles.get(kind, user_id, settings)?.family)
-                    throw new ServiceError('Family access changed.');
+                  if (
+                    this.profiles.get(kind, user_id, settings)?.family ||
+                    this.mediaOwnerships.exceptions(settings).has('account:' + kind + ':' + user_id)
+                  )
+                    throw new ServiceError('Family access or an account exception changed.');
                   if (kind === 'jellyfin' && this.store.linkForRemote(user_id)) {
                     this.store.setLinkPending(owner, true, account.slot);
                     context = this.membershipWorkflowContext(owner);

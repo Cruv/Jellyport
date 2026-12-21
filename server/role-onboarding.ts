@@ -77,7 +77,13 @@ function verifySource(service: Service, request: JobRequest, settings: Settings,
 export function assertOnboarding(service: Service, request: JobRequest, settings: Settings) {
   const binding = request.role_onboarding;
   const owner = request.discord_user_id;
-  if (!binding || !owner || !enabled(settings) || !enabled(service.store.settings()))
+  if (
+    !binding ||
+    !owner ||
+    !enabled(settings) ||
+    !enabled(service.store.settings()) ||
+    service.mediaOwnerships.exceptions(settings).has('discord:' + owner)
+  )
     throw failed();
   service.newSubscriberPolicy.assertActive(settings, binding.revision);
   verifySource(service, request, service.store.settings(), owner);
@@ -260,6 +266,7 @@ async function attempt(service: Service, event: SubscriptionEvent) {
       if (
         service.memberships.get(owner, settings) ||
         service.memberships.hasOtherScope(owner, settings) ||
+        service.mediaOwnerships.exceptions(settings).has('discord:' + owner) ||
         service.store.linksForMember(owner).length ||
         service.mediaOwnerships.forOwner(owner, settings).some((a) => a.kind === 'jellyfin')
       )

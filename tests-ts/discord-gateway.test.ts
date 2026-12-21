@@ -372,3 +372,28 @@ it('F-3 preserves Family access and the attribution of an outside manual disable
     ),
   ).toEqual([1, 0, 0]);
 });
+
+it('F-3 leaves an approved Discord access exception in place on paid role loss', async () => {
+  const { gateway, enable, signIn, request, positive } = await install();
+  await enable();
+  const owner = gateway.join('exceptional', []);
+  gateway.update(owner, positive);
+  await waitFor(() => expect(gateway.messages.length).toBe(1));
+  const { revision, rows } = await request('/api/identity-review');
+  const person = rows.find((row: { member?: { id: string } }) => row.member?.id === owner);
+  await request('/api/identity-review/apply', {
+    revision,
+    selections: [
+      {
+        row_id: person.id,
+        discord_user_id: owner,
+        stripe_customer_ids: [],
+        accounts: [],
+        exception: { kind: 'approved', note: 'Approved personal exception' },
+      },
+    ],
+  });
+  gateway.update(owner, [], true);
+  await request('/api/discord/role-review', { action: 'refresh', revision: '' });
+  expect(await signIn(gateway.messages[0]!)).toBe('exceptional');
+});

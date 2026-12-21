@@ -236,3 +236,46 @@ it('F-10 keeps a recent exact match separate and shows the Discord join date', a
   for (const label of ['Approve and migrate sam', 'Edit migration for sam', 'Skip sam'])
     expect(button(label)).toBeTruthy();
 });
+
+it('refreshes accepted rows after creation and marks a completed cutover done with row undo', async () => {
+  const created = { ...item, target_user_id: null, decision: 'accepted' as const };
+  const { api, props } = fixture([created]);
+  const { rerender } = render(<MigratePage {...props} />);
+  await screen.findByText('New account');
+  const lifecycle = {
+    last_outcome: 'completed',
+    last_synced_at: '2026-12-20T12:00:00Z',
+    coverage: 1,
+    revision: 'latest',
+  };
+  const account = props.users.emby[0];
+  api.mockResolvedValueOnce({ revision: 'created', rows: [{ ...created, target_user_id: 'j1' }] });
+  rerender(
+    <MigratePage
+      {...props}
+      users={{
+        emby: [{ ...account, migration: { ...lifecycle, state: 'migrated' } }],
+        jellyfin: [],
+      }}
+    />,
+  );
+  await screen.findByText('Username match');
+  expect(screen.queryByText('New account')).toBeNull();
+  api.mockResolvedValueOnce({
+    revision: 'disabled',
+    rows: [{ ...created, target_user_id: 'j1', cut_over: true }],
+  });
+  rerender(
+    <MigratePage
+      {...props}
+      users={{
+        emby: [{ ...account, migration: { ...lifecycle, state: 'cut_over' } }],
+        jellyfin: [],
+      }}
+    />,
+  );
+  await screen.findByText('Done');
+  expect(screen.queryByText('Blocked')).toBeNull();
+  expect(button('Undo for alex')).toBeTruthy();
+  expect(api).toHaveBeenCalledTimes(3);
+});

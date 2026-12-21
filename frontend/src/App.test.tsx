@@ -277,6 +277,7 @@ beforeEach(() => {
         let data: unknown;
         if (url.pathname === '/api/jobs/live') {
           data = {
+            cutover: responses['/api/jobs/live/cutover'],
             active: active.slice(0, 12),
             active_count: active.length,
             recent: all.slice(0, 6),
@@ -959,6 +960,16 @@ describe('React account safeguards', () => {
     await tick([quick, ...completed]);
     await tick([quick, ...completed]);
     expect(calls('/api/users')).toBe(before + 3);
+    // Final access changes and the private notice happen after the report finishes.
+    responses['/api/jobs/live/cutover'] = { pending: true, revision: 0 };
+    await tick([quick, ...completed]);
+    expect(calls('/api/users')).toBe(before + 3);
+    responses['/api/users'] = roster('cut_over');
+    responses['/api/jobs/live/cutover'] = { pending: false, revision: 1 };
+    await tick([quick, ...completed]);
+    await tick([quick, ...completed]);
+    expect(calls('/api/users')).toBe(before + 4);
+    expect(screen.getByText('Cut over')).toBeTruthy();
     expect(screen.getByRole('checkbox', { name: 'Select sam' })).toHaveProperty('checked', true);
   });
 

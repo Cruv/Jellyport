@@ -114,7 +114,7 @@ it('requires authentication, CSRF and the exact roster revision for each action'
 });
 
 it('runs a live verification once, preserves the usual snapshot preference and reverses only the exact account', async () => {
-  const { store, service, user, access, post, send, servers } = await fixture();
+  const { store, service, user, access, post, site, headers, servers } = await fixture();
   saveLifecycle(store, { ...record, use_snapshots: true });
   const payload = { action: 'cutover', users: [user()] };
   const [a, b] = await Promise.all([post(payload), post(payload)]);
@@ -135,7 +135,28 @@ it('runs a live verification once, preserves the usual snapshot preference and r
   expect(access()).toBe(true);
   expect(servers.played[target]).toEqual(new Set(['1', '2']));
   expect(servers.users.emby.find((u) => u.Id === 'e-alex')?.Policy?.IsDisabled).toBe(false);
-  expect((await send('undo')).json().results[0]).toMatchObject({
+  const status = (await site.inject({ url: '/api/jobs/live', headers })).json();
+  expect(status.cutover).toEqual({ pending: false, revision: 1 });
+  const plan = (await site.inject({ url: '/api/migrations/plan', headers })).json();
+  expect(
+    plan.rows.find((row: { source_user_id: string }) => row.source_user_id === source.user_id),
+  ).toMatchObject({ decision: 'accepted', cut_over: true });
+  const refreshed = (await site.inject({ url: '/api/users', headers }))
+    .json()
+    .emby.find((row: { Id: string }) => row.Id === source.user_id);
+  expect(refreshed.migration).toMatchObject({
+    state: 'cut_over',
+    revision: user().revision,
+    last_job_id: synced.last_job_id,
+  });
+  expect(
+    (
+      await post({
+        action: 'undo',
+        users: [{ id: source.user_id, revision: refreshed.migration.revision }],
+      })
+    ).json().results[0],
+  ).toMatchObject({
     message: 'Emby access restored.',
   });
   expect(access()).toBe(false);

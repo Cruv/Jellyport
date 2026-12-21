@@ -97,8 +97,15 @@ test('a different preview opens after cancelling a saved draft and keeps the sec
   await expect(review.locator('.preview-user-header strong')).toHaveText('river');
   await expect(review.getByRole('button', { name: 'Start migration' })).toBeEnabled();
   await expect(
-    review.getByRole('combobox', { name: 'Jellyfin destination for river' }),
-  ).toHaveValue('j-river');
+    review
+      .getByRole('combobox', { name: 'Jellyfin destination for river' })
+      .locator('option:checked'),
+  ).toHaveText('river');
+  const draft = async () => (await (await admin.client.get('/api/migrations/draft')).json()).draft;
+  await expect
+    .poll(draft)
+    .toMatchObject({ users: [{ source_user_id: 'e-river', target_user_id: 'j-river' }] });
+  expect((await draft()).choices).not.toHaveProperty('e-sam');
   await expectContainedLayout(page);
   expect(admin.app.jellyport.store.jobs()).toEqual([]);
   expect(admin.writes).toEqual([]);

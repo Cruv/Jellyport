@@ -2,6 +2,12 @@ import { useState } from 'react';
 import { Modal } from './components';
 import type { Api, Notify, Settings } from './types';
 
+export const subscriberSources = {
+  trusted_messages: 'Trusted Discord subscription messages',
+  stripe: 'Stripe billing',
+  mee6_roles: 'MEE6 paid roles',
+} satisfies Record<NonNullable<Settings['new_subscriber_source']>, string>;
+
 export const cutoverFields = [
   'discord_guild_id',
   'discord_member_role_id',
@@ -77,6 +83,12 @@ export function AuthorityCutoverDialog({
         <p>
           Proposed Discord server {review.proposed.discord_guild_id || 'unset'} · Subscriber role{' '}
           {review.proposed.discord_member_role_id || 'unset'}
+        </p>
+      )}
+      {review.current.new_subscriber_source !== review.proposed.new_subscriber_source && (
+        <p>
+          {subscriberSources[review.current.new_subscriber_source ?? 'trusted_messages']} →{' '}
+          {subscriberSources[review.proposed.new_subscriber_source ?? 'trusted_messages']}
         </p>
       )}
       <p>{review.affected.length} affected households</p>

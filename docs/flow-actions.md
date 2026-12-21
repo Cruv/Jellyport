@@ -55,3 +55,14 @@ The same 102-person fixture has 100 exact Jellyfin matches and two unmatched use
 Previously an administrator searched, set the page size to 50, selected both pages separately, opened the preview, advanced twice, and started the migration. Now the administrator opens Migrate and approves all ready accounts. The mobile navigation drawer adds one action. Each browser run verifies the exact submitted IDs, destination played flags and the untouched skipped account.
 
 Run `npm run build` and `npm run test:e2e -- e2e/media-admin-plan.spec.ts` on Node 24. For the baseline, build a clean `git archive bdc7d6b` checkout with `npm ci` and `npm run build`. Copy [the baseline scenario](../scripts/baseline-bdc7d6b/media-admin-plan-baseline.spec.ts) and [its configuration](../scripts/baseline-bdc7d6b/playwright.config.ts) into a directory named `measurement` at that checkout's root. Run `npx playwright test --config measurement/playwright.config.ts` there. The baseline scripts use that revision's wizard and synthetic loopback fixtures. All four profiles were measured on December 20, 2026 with Node 24.22.3.
+
+## Paid onboarding
+
+Run `npm run build` and `npm run test:e2e -- e2e/media-admin-onboarding.spec.ts` on Node 24. The synthetic member gains a paid role first and then Verified Crewmember and Blackbeard ToS. The browser stays on Overview. Each scenario checks that the private message matches the generated sign-in accepted by the synthetic server, access is enabled, the recovery copy is gone and the browser made no administrative changes.
+
+| Task after setup | bdc7d6b desktop / mobile | Paid roles desktop / mobile |
+| --- | --- | --- |
+| Create the new subscriber's account and deliver the password | 4 / 5 | 0 / 0 |
+| Import history and deliver credentials for one previously approved Emby owner | No equivalent role trigger | 0 / 0 |
+
+The one-time role configuration and any existing Emby owner approval precede measurement. The older two-account household measurement included choosing an owner. Its 10 / 11 actions do not form a like-for-like baseline for a single preapproved account. An unapproved owner still requires the administrator’s decision.

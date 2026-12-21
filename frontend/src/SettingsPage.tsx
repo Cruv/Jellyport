@@ -15,6 +15,7 @@ import AdminAlertsPanel from './AdminAlertsPanel';
 import DiscordAuthorityPanel, {
   AuthorityCutoverDialog,
   cutoverFields,
+  subscriberSources,
   type AuthorityCutover,
 } from './DiscordAuthorityPanel';
 import SourceSnapshotsPanel from './SourceSnapshotsPanel';
@@ -22,6 +23,7 @@ import DestinationCatalogPanel from './DestinationCatalogPanel';
 import ActivityRetentionPanel from './ActivityRetentionPanel';
 import StripeIntegrationPanel from './StripeIntegrationPanel';
 import AccountNamingPanel from './AccountNamingPanel';
+import OnboardingRolesPanel from './OnboardingRolesPanel';
 import { validateAccountNaming, type AccountNaming } from '../../server/account-naming';
 import BotMessagesSettings from './BotMessagesSettings';
 import SubscriptionMessageFormats from './SubscriptionMessageFormats';
@@ -54,6 +56,7 @@ import {
   type Users,
   type AccountRole,
   type MembershipTier,
+  type OnboardingRoles,
 } from './types';
 
 const settingsTabs = [
@@ -314,6 +317,14 @@ export default function SettingsPage({
   const [discordTab, setDiscordTab] = useRouteTab('settings', 'discord');
   const [automationTab, setAutomationTab] = useRouteTab('settings', 'automation');
   const [automaticProvisioning, setAutomaticProvisioning] = useState(s.auto_provision);
+  const [source, setSource] = useWorkspaceDraftState<
+    NonNullable<Settings['new_subscriber_source']>
+  >('settings.new-subscriber-source', s.new_subscriber_source ?? 'trusted_messages');
+  const [onboarding, setOnboarding] = useWorkspaceDraftState<OnboardingRoles | undefined>(
+    'settings.onboarding-roles',
+    s.onboarding_roles,
+  );
+  const mee6 = source === 'mee6_roles';
   const [selectedTier, setSelectedTier] = useState(0);
   const [historyTab, setHistoryTab] = useRouteTab('settings', 'history');
   const [dirty, setDirtyDraft] = useWorkspaceDraftState('settings.dirty', false);
@@ -490,6 +501,11 @@ export default function SettingsPage({
     setMappings(s.path_mappings || []);
     setMembershipTiers((s.membership_tiers || defaultMembershipTiers).map((tier) => ({ ...tier })));
   }, [dirty, s.path_mappings, s.membership_tiers, setMappings, setMembershipTiers]);
+  useLayoutEffect(() => {
+    if (latestDirty.current) return;
+    setSource(s.new_subscriber_source ?? 'trusted_messages');
+    setOnboarding(s.onboarding_roles);
+  }, [dirty, s.new_subscriber_source, s.onboarding_roles, setSource, setOnboarding]);
   useEffect(() => {
     const controller = new AbortController();
     void api<{ roles: AccountRole[] }>('/api/account-roles', { signal: controller.signal })
@@ -534,6 +550,39 @@ export default function SettingsPage({
       toggleNames.forEach((key) => {
         data[key] = (form.elements.namedItem(key) as HTMLInputElement).checked;
       });
+      const base = draftBase ?? s;
+      if (mee6) {
+        const enabled = data.mee6_delivery === 'on';
+        // Preserve independent flags on unrelated saves, including configurations set by API.
+        const untouched =
+          base.new_subscriber_source === 'mee6_roles' &&
+          enabled === (base.auto_provision && !!base.auto_create_new_subscribers);
+        data.auto_provision = untouched ? base.auto_provision : enabled;
+        data.auto_create_new_subscribers = untouched ? !!base.auto_create_new_subscribers : enabled;
+      }
+      delete data.mee6_delivery;
+      if (mee6 && onboarding) {
+        const tiers = onboarding.tiers.filter((row) =>
+          membershipTiers.some((tier) => tier.id === row.tier_id),
+        );
+        if (onboarding.guild_id !== data.discord_guild_id) {
+          selectTab('automation', 'rules');
+          throw new Error('Clear role choices and pause delivery before changing Discord servers.');
+        }
+        if (!onboarding.verified_role_id || !onboarding.tos_role_id || !tiers.length) {
+          selectTab('automation', 'rules');
+          throw new Error('Choose both required Discord roles and at least one paid tier role.');
+        }
+        data.onboarding_roles = { ...onboarding, tiers };
+      } else if (
+        mee6 &&
+        (data.auto_provision || data.auto_create_new_subscribers || data.auto_disable)
+      ) {
+        selectTab('automation', 'rules');
+        throw new Error('Choose both required Discord roles and at least one paid tier role.');
+      } else if (!onboarding && base.onboarding_roles) {
+        data.onboarding_roles = null;
+      }
       if (!/^\d+$/.test(passwordLength)) {
         revealField(form.querySelector('#setting-password_length'));
         throw new Error('Password length must be a whole number from 12 to 64.');
@@ -646,7 +695,6 @@ export default function SettingsPage({
         notify(invalid.validationMessage || 'Check the highlighted setting.', true);
         return;
       }
-      const base = draftBase ?? s;
       const revisions = base.field_revisions;
       const originalValues: Record<string, unknown> = {
         default_role_id: '',
@@ -1757,68 +1805,101 @@ export default function SettingsPage({
                           <select
                             id="setting-new_subscriber_source"
                             name="new_subscriber_source"
-                            defaultValue={s.new_subscriber_source ?? 'trusted_messages'}
+                            value={source}
+                            onChange={(event) => setSource(event.target.value as typeof source)}
                           >
-                            <option value="trusted_messages">
-                              Trusted Discord subscription messages
-                            </option>
-                            <option value="stripe">Stripe billing</option>
+                            {Object.entries(subscriberSources).map(([value, label]) => (
+                              <option key={value} value={value}>
+                                {label}
+                              </option>
+                            ))}
                           </select>
-                          <small>
-                            Stripe requires an approved customer-to-Discord link, mapped prices and
-                            billing automation enabled in Settings → Stripe. Discord messages are
-                            optional when Stripe is selected.
-                          </small>
+                          {!mee6 && (
+                            <small>
+                              Stripe requires an approved customer-to-Discord link, mapped prices
+                              and billing automation enabled in Settings → Stripe. Discord messages
+                              are optional when Stripe is selected.
+                            </small>
+                          )}
                         </div>
-                        <Toggle
-                          name="discord_role_events"
-                          label="Watch membership role changes"
-                          description="Adding the active role is a subscription event; removing it is an expiration event."
-                          checked={s.discord_role_events}
-                        />
-                        <Toggle
-                          name="discord_message_events"
-                          label="Watch trusted subscription messages"
-                          description="Only messages from the configured bot and channel are considered."
-                          checked={s.discord_message_events}
-                        />
-                        <div className="field-row">
-                          <Field
-                            name="discord_subscription_channel_id"
-                            label="Subscription channel ID"
-                            value={s.discord_subscription_channel_id}
-                            numeric
-                            optional
-                            placeholder="Trusted announcement channel"
-                          />
-                          <Field
-                            name="discord_subscription_bot_id"
-                            label="Subscription bot user ID"
-                            value={s.discord_subscription_bot_id}
-                            numeric
-                            optional
-                            placeholder="Your membership bot’s user ID"
+                        <div className="form-stack" hidden={!mee6}>
+                          {mee6 && activeTab === 'automation' && automationTab === 'rules' && (
+                            <OnboardingRolesPanel
+                              api={api}
+                              settings={s}
+                              tiers={membershipTiers}
+                              value={onboarding}
+                              onChange={(value) => {
+                                setDirty(true);
+                                setOnboarding(value);
+                              }}
+                            />
+                          )}
+                          <Toggle
+                            name="mee6_delivery"
+                            label="Create Jellyfin accounts and DM login details"
+                            description="Jellyport creates accounts for new paid members and privately sends each new password."
+                            checked={
+                              s.new_subscriber_source === 'mee6_roles' &&
+                              s.auto_provision &&
+                              !!s.auto_create_new_subscribers
+                            }
                           />
                         </div>
-                        <hr className="m-0" />
-                        <Toggle
-                          name="auto_provision"
-                          label="Automatically provision subscribed members"
-                          description="Apply membership changes automatically. Create Jellyfin accounts only when the member or new-subscriber policy allows it, then deliver new credentials. Automatic downgrades also require automatic disabling. With role events enabled, active members are scanned on startup and every five minutes."
-                          checked={s.auto_provision}
-                          onDraftChange={setAutomaticProvisioning}
-                        />
-                        <Toggle
-                          name="auto_create_new_subscribers"
-                          label="Create Jellyfin accounts for new subscribers"
-                          description="Verified future signups can create the tier’s 1–3 Jellyfin accounts and privately deliver login details. Stripe uses approved customer links and verified payments; trusted messages require a fresh recognized plan and new Discord join. Existing Emby accounts and membership choices remain opt-in. No Emby access is created."
-                          checked={s.auto_create_new_subscribers ?? false}
-                        />
-                        <p className="support-note" role="status">
-                          {automaticProvisioning
-                            ? 'Automatic provisioning is enabled. Only verified future signups under the selected authority can use the new-subscriber policy; enabling it does not enroll an existing population.'
-                            : 'Automatic provisioning is paused. Enable “Automatically provision subscribed members” as well as the new-subscriber policy for unattended account creation and DMs.'}
-                        </p>
+                        <div className="form-stack" hidden={mee6}>
+                          <Toggle
+                            name="discord_role_events"
+                            label="Watch membership role changes"
+                            description="Adding the active role is a subscription event; removing it is an expiration event."
+                            checked={s.discord_role_events}
+                          />
+                          <Toggle
+                            name="discord_message_events"
+                            label="Watch trusted subscription messages"
+                            description="Only messages from the configured bot and channel are considered."
+                            checked={s.discord_message_events}
+                          />
+                          <div className="field-row">
+                            <Field
+                              name="discord_subscription_channel_id"
+                              label="Subscription channel ID"
+                              value={s.discord_subscription_channel_id}
+                              numeric
+                              optional
+                              placeholder="Trusted announcement channel"
+                            />
+                            <Field
+                              name="discord_subscription_bot_id"
+                              label="Subscription bot user ID"
+                              value={s.discord_subscription_bot_id}
+                              numeric
+                              optional
+                              placeholder="Your membership bot’s user ID"
+                            />
+                          </div>
+                          <hr className="m-0" />
+                          <Toggle
+                            name="auto_provision"
+                            label="Automatically provision subscribed members"
+                            description="Apply membership changes automatically. Create Jellyfin accounts only when the member or new-subscriber policy allows it, then deliver new credentials. Automatic downgrades also require automatic disabling. With role events enabled, active members are scanned on startup and every five minutes."
+                            checked={s.new_subscriber_source !== 'mee6_roles' && s.auto_provision}
+                            onDraftChange={setAutomaticProvisioning}
+                          />
+                          <Toggle
+                            name="auto_create_new_subscribers"
+                            label="Create Jellyfin accounts for new subscribers"
+                            description="Verified future signups can create the tier’s 1–3 Jellyfin accounts and privately deliver login details. Stripe uses approved customer links and verified payments; trusted messages require a fresh recognized plan and new Discord join. Existing Emby accounts and membership choices remain opt-in. No Emby access is created."
+                            checked={
+                              s.new_subscriber_source !== 'mee6_roles' &&
+                              !!s.auto_create_new_subscribers
+                            }
+                          />
+                          <p className="support-note" role="status">
+                            {automaticProvisioning
+                              ? 'Automatic provisioning is enabled. Only verified future signups under the selected authority can use the new-subscriber policy; enabling it does not enroll an existing population.'
+                              : 'Automatic provisioning is paused. Enable “Automatically provision subscribed members” as well as the new-subscriber policy for unattended account creation and DMs.'}
+                          </p>
+                        </div>
                         <Toggle
                           name="auto_disable"
                           label="Automatically disable expired memberships"
@@ -1831,10 +1912,13 @@ export default function SettingsPage({
                           description="Enable only if access should end at cancellation rather than at the end of the paid period."
                           checked={s.disable_on_cancel}
                         />
-                        <Callout warning title="Start with the review queue." className="mb-0">
-                          Keep automatic creation and disabling off until your membership events are
-                          working as expected. Discord IDs keep links stable when usernames change.
-                        </Callout>
+                        {!mee6 && (
+                          <Callout warning title="Start with the review queue." className="mb-0">
+                            Keep automatic creation and disabling off until your membership events
+                            are working as expected. Discord IDs keep links stable when usernames
+                            change.
+                          </Callout>
+                        )}
                       </div>
                     </Section>
                   </section>

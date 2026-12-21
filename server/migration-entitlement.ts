@@ -1,3 +1,8 @@
+import {
+  selectedPaidTier,
+  requireOnboardingRoles,
+  type OnboardingDelivery,
+} from './role-onboarding.js';
 import type { Settings } from './types.js';
 import type { IdentityDiscordMember } from './identity-review-types.js';
 import type { Service } from './service.js';
@@ -27,6 +32,18 @@ export function eligibleSlot(
   const tiers = settings.membership_tiers ?? DEFAULT_MEMBERSHIP_TIERS;
   const limit = (id: string) => tiers.find((tier) => tier.id === id)?.account_limit ?? 0;
   if (saved && slot > limit(saved.tier_id)) return false;
+  if (settings.new_subscriber_source === 'mee6_roles') {
+    const roles = settings.onboarding_roles;
+    const tier = selectedPaidTier(settings, member.roles);
+    return (
+      !!roles &&
+      roles.guild_id === settings.discord_guild_id &&
+      !!tier &&
+      member.roles.includes(roles.verified_role_id) &&
+      member.roles.includes(roles.tos_role_id) &&
+      slot <= limit(tier)
+    );
+  }
   if (settings.new_subscriber_source === 'stripe') {
     const proof = service.currentStripeAccountEntitlement?.(member.id);
     return (
@@ -52,7 +69,8 @@ export async function migrationAccess(
   const member = service.memberships.get(owner, settings);
   const stripe = settings.new_subscriber_source === 'stripe';
   const complimentary = member?.access_mode === 'complimentary';
-  const requiresRole = !stripe && !complimentary && !!settings.discord_member_role_id;
+  const mee6 = settings.new_subscriber_source === 'mee6_roles';
+  const requiresRole = !mee6 && !stripe && !complimentary && !!settings.discord_member_role_id;
   const tiers = settings.membership_tiers ?? DEFAULT_MEMBERSHIP_TIERS;
   const slots = (tier: string) => tiers.find(({ id }) => id === tier)?.account_limit ?? 0;
   const denied = {
@@ -79,7 +97,15 @@ export async function migrationAccess(
     ? Math.min(member.account_limit, complimentary ? 3 : slots(member.tier_id))
     : 0;
   if (member && !limit) return denied;
-  if (!complimentary && (stripe || !member) && service.reviewStripeMigrationMembership) {
+  let roles: OnboardingDelivery | undefined;
+  if (mee6 && !complimentary) {
+    try {
+      roles = await requireOnboardingRoles(service, owner, settings);
+      limit = Math.min(member ? limit : 3, slots(selectedPaidTier(settings, roles.role_ids)!));
+    } catch {
+      return denied;
+    }
+  } else if (!complimentary && (stripe || !member) && service.reviewStripeMigrationMembership) {
     const billing = await service.reviewStripeMigrationMembership(owner, signal).catch(() => null);
     if (billing?.status === 'inactive') return denied;
     if (billing?.status === 'verified') {
@@ -114,6 +140,7 @@ export async function migrationAccess(
       (!member && service.memberships.hasOtherScope(owner, now))
     )
       throw new ServiceError('This owner’s access changed. Review the account before retrying.');
+    roles?.guard();
     if (proof) service.verifyStripeMigrationMembership!(proof);
   };
   current();

@@ -23,6 +23,8 @@ import type { Job, SubscriptionInput } from './service.js';
 import type { MediaUser } from './media.js';
 import type { UserMapping } from './user-mappings.js';
 import { DEFAULT_MEMBERSHIP_TIERS } from './memberships.js';
+import { onboardingRoleIds } from './onboarding-role-settings.js';
+import type { OnboardingDelivery } from './role-onboarding.js';
 import type { DiscordMemberSearchResult, DiscordMemberSummary } from './discord-members.js';
 import type { AdminAlerts } from './admin-alerts.js';
 import {
@@ -60,6 +62,12 @@ export interface BotService {
   recipientRequiresMembershipRole?(discordId: string): boolean;
   getJob(id: string): Job | null | undefined;
   recordSubscription(event: SubscriptionInput & { guild_id?: string }): Promise<unknown>;
+  onboardingRoleChange?(
+    owner: string,
+    before: string[],
+    after: string[],
+    guild: string,
+  ): Promise<void>;
   reconcileMemberships?(): Promise<unknown>;
   adminAlerts?: AdminAlerts;
 }
@@ -79,6 +87,7 @@ const botConnectionFields = [
   'membership_tiers',
 ] as const satisfies readonly (keyof AppSettings)[];
 const botRuntimeFields = [
+  'onboarding_roles',
   'discord_emby_role_id',
   'discord_jellyfin_role_id',
   'discord_auto_role_sync',
@@ -293,6 +302,7 @@ export function botIntents(settings: Settings): GatewayIntentBits[] {
     );
   } else if (
     settings.discord_role_events ||
+    settings.new_subscriber_source === 'mee6_roles' ||
     settings.new_subscriber_source === 'stripe' ||
     settings.discord_auto_role_sync
   )
@@ -792,6 +802,107 @@ export class BotManager {
     await this.recipientIdentity(userId, requireMembership);
   }
 
+  /** Read-only. Paid roles are assigned by MEE6, so Manage Roles is unnecessary. */
+  async onboardingRoles(): Promise<{ guild_id: string; roles: { id: string; name: string }[] }> {
+    const guild = this.guild();
+    const settings = this.settings;
+    const client = this.client;
+    try {
+      // Refresh definitions in the cache too. Discord.js resolves a fetched member's role
+      // IDs through it, so missing definitions could otherwise hide a second paid tier.
+      const roles = await this.wait(guild.roles.fetch(), 20_000);
+      this.checkActive();
+      if (
+        client !== this.client ||
+        settings !== this.settings ||
+        guild.id !== settings.discord_guild_id
+      )
+        throw new Stopped();
+      const excluded = [
+        guild.id,
+        settings.discord_admin_role_id,
+        settings.discord_emby_role_id,
+        settings.discord_jellyfin_role_id,
+        settings.discord_role_events ? settings.discord_member_role_id : undefined,
+      ];
+      return {
+        guild_id: guild.id,
+        roles: [...roles]
+          .filter(
+            ([id, role]) =>
+              snowflake(id) === id &&
+              role.id === id &&
+              role.guild.id === guild.id &&
+              typeof role.name === 'string' &&
+              !excluded.includes(id) &&
+              role.managed === false &&
+              typeof role.permissions.bitfield === 'bigint' &&
+              (role.permissions.bitfield & PermissionFlagsBits.Administrator) === 0n,
+          )
+          .map(([id, role]) => ({ id, name: role.name }))
+          .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
+      };
+    } catch (error) {
+      if (error instanceof Stopped) throw error;
+      throw new BotError('Discord roles could not be verified. Check bot access and try again.');
+    }
+  }
+
+  private async fetchOnboardingMember(userId: string): Promise<GuildMember> {
+    const settings = this.settings;
+    const { guild_id, roles } = await this.onboardingRoles();
+    const required = onboardingRoleIds(settings);
+    if (
+      settings !== this.settings ||
+      snowflake(userId) !== userId ||
+      settings.onboarding_roles?.guild_id !== guild_id ||
+      required.length < 3 ||
+      new Set(required).size !== required.length ||
+      required.some((id) => !roles.some((role) => role.id === id))
+    )
+      throw new BotError('Review the configured onboarding roles for this Discord server.');
+    const member = await this.fetchMember(userId);
+    if (
+      settings !== this.settings ||
+      member.guild.id !== guild_id ||
+      member.partial !== false ||
+      member.id !== userId ||
+      member.user.id !== userId ||
+      member.user.partial ||
+      member.user.bot !== false ||
+      !member.user.username?.trim() ||
+      [...member.roles.cache.keys()].some((id) => snowflake(id) !== id)
+    )
+      throw new BotError('The Discord member could not be verified for onboarding.');
+    return member;
+  }
+
+  async onboardingMember(id: string): Promise<{ id: string; username: string; roles: string[] }> {
+    const member = await this.fetchOnboardingMember(id);
+    return { id, username: member.user.username, roles: [...member.roles.cache.keys()] };
+  }
+
+  private guardOnboardingDelivery(member: GuildMember, approval: OnboardingDelivery): void {
+    const rules = this.settings.onboarding_roles;
+    const roles = member.roles.cache;
+    const paid = rules?.tiers.filter((tier) => roles.has(tier.role_id));
+    const required = new Set(approval.role_ids);
+    if (
+      this.settings.new_subscriber_source !== 'mee6_roles' ||
+      rules?.guild_id !== member.guild.id ||
+      approval.guild_id !== member.guild.id ||
+      approval.role_ids.length !== 3 ||
+      required.size !== 3 ||
+      paid?.length !== 1 ||
+      !required.has(paid[0]!.role_id) ||
+      !required.has(rules.verified_role_id) ||
+      !required.has(rules.tos_role_id) ||
+      approval.role_ids.some((id) => !roles.has(id))
+    )
+      throw new BotError('The member no longer meets the required onboarding roles.');
+    approval.guard();
+  }
+
   /** Fetch role permissions and our own role hierarchy immediately before use. */
   private async tagRoleContext() {
     const guild = this.guild();
@@ -829,6 +940,7 @@ export class BotManager {
       role.id !== guild.id &&
       role.id !== snowflake(settings.discord_admin_role_id) &&
       role.id !== snowflake(settings.discord_member_role_id) &&
+      !onboardingRoleIds(settings).includes(role.id) &&
       !role.managed &&
       role.permissions.bitfield === 0n &&
       !!bot.roles.highest &&
@@ -898,6 +1010,7 @@ export class BotManager {
         settings.discord_admin_role_id,
         settings.discord_emby_role_id,
         settings.discord_jellyfin_role_id,
+        ...onboardingRoleIds(settings),
       ].includes(role.id) &&
       !role.managed &&
       (role.permissions.bitfield & ~ordinary) === 0n &&
@@ -1347,11 +1460,14 @@ export class BotManager {
     serverUrl: string,
     requireMembership = true,
     message?: string,
+    onboarding?: OnboardingDelivery,
   ): Promise<BotMessageReceipt> {
     let member: GuildMember;
     let content: string;
     try {
-      member = await this.fetchMember(userId);
+      member = onboarding
+        ? await this.fetchOnboardingMember(userId)
+        : await this.fetchMember(userId);
       const recipientId = snowflake(userId);
       if (
         member.partial ||
@@ -1376,6 +1492,7 @@ export class BotManager {
             )
           : discordCredentialContent(message);
       this.checkActive();
+      if (onboarding) this.guardOnboardingDelivery(member, onboarding);
     } catch (error) {
       throw new DiscordDeliveryError(
         'unavailable',
@@ -1795,6 +1912,7 @@ export class BotManager {
           tier: parsed.detail,
           source_event: message.id,
         });
+      if (settings.new_subscriber_source === 'mee6_roles' && parsed.action === 'subscribe') return;
       await this.service.recordSubscription({
         ...parsed,
         id: message.id,
@@ -1818,18 +1936,49 @@ export class BotManager {
     const settings = this.settings;
     const role = snowflake(settings.discord_member_role_id);
     if (
-      !settings.discord_role_events ||
-      !role ||
-      after.user.bot ||
-      before.partial ||
+      before.partial !== false ||
+      after.partial !== false ||
+      before.user.partial ||
+      after.user.partial ||
+      before.user.bot !== false ||
+      after.user.bot !== false ||
+      snowflake(after.id) !== after.id ||
+      before.user.id !== before.id ||
+      after.user.id !== after.id ||
       before.id !== after.id ||
       before.guild.id !== after.guild.id ||
-      snowflake(after.guild.id) !== snowflake(settings.discord_guild_id)
+      snowflake(after.guild.id) !== after.guild.id ||
+      after.guild.id !== settings.discord_guild_id
     )
       return;
-    const hadRole = before.roles.cache.has(role),
-      hasRole = after.roles.cache.has(role);
-    if (hadRole === hasRole) return;
+    const paidRoles = settings.new_subscriber_source === 'mee6_roles';
+    // Snapshot both sides before awaiting a handler. Discord.js can mutate the
+    // live member in place when the next gateway update arrives.
+    const prior = before.roles.cache;
+    const current = after.roles.cache;
+    if (
+      paidRoles &&
+      settings.onboarding_roles?.guild_id === after.guild.id &&
+      this.service.onboardingRoleChange &&
+      onboardingRoleIds(settings).some((id) => prior.has(id) !== current.has(id))
+    ) {
+      this.checkActive();
+      try {
+        await this.service.onboardingRoleChange(
+          after.id,
+          [...prior.keys()],
+          [...current.keys()],
+          after.guild.id,
+        );
+      } catch {
+        this.error =
+          'The onboarding role change could not be recorded. Review membership activity.';
+      }
+    }
+    if (!settings.discord_role_events || !role || this.settings !== settings) return;
+    const hadRole = prior.has(role),
+      hasRole = current.has(role);
+    if (hadRole === hasRole || (paidRoles && hasRole)) return;
     this.checkActive();
     try {
       await this.service.recordSubscription({

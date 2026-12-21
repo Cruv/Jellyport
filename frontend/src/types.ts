@@ -68,6 +68,7 @@ export interface MembershipTier {
   plan_name: string;
   account_limit: number;
 }
+export type OnboardingRoles = import('../../server/types').OnboardingRoles;
 export const defaultMembershipTiers: MembershipTier[] = [
   { id: 'sloop', name: 'Sloop', plan_name: 'Sloop Crewman Plan', account_limit: 1 },
   { id: 'brigantine', name: 'Brigantine', plan_name: 'Brigantine Crewman Plan', account_limit: 2 },
@@ -675,7 +676,8 @@ export interface Settings {
   discord_emby_only_role?: boolean;
   auto_provision: boolean;
   auto_create_new_subscribers?: boolean;
-  new_subscriber_source?: 'trusted_messages' | 'stripe';
+  new_subscriber_source?: import('../../server/types').Settings['new_subscriber_source'];
+  onboarding_roles?: OnboardingRoles;
   auto_disable: boolean;
   disable_on_cancel: boolean;
   membership_tiers?: MembershipTier[];

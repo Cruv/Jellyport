@@ -1,3 +1,4 @@
+import { finishOnboarding } from './role-onboarding.js';
 import {
   assertMediaIdentity,
   bindEmby,
@@ -290,6 +291,7 @@ export class Store {
         json_extract(payload,'$.discord_user_id'),json_extract(payload,'$.discord_authority'),
         json_extract(payload,'$.action'),json_extract(payload,'$.status')
       ) WHERE json_extract(payload,'$.source')='role_reconciliation';
+      CREATE INDEX IF NOT EXISTS onboarding_pending ON subscriptions(json_extract(payload,'$.source'),json_extract(payload,'$.status')) WHERE json_extract(payload,'$.source')='mee6_roles' AND json_extract(payload,'$.status')='pending';
       CREATE INDEX IF NOT EXISTS subscriptions_status ON subscriptions(json_extract(payload,'$.status'));
       CREATE INDEX IF NOT EXISTS subscriptions_stripe_holds ON subscriptions(json_extract(payload,'$.discord_user_id'))
         WHERE json_extract(payload,'$.source')='stripe' AND json_extract(payload,'$.status')='pending'
@@ -431,7 +433,7 @@ export class Store {
           ? this.db.prepare('SELECT status FROM job_summaries WHERE id=?').get(event.job_id)
           : undefined;
         if (
-          event.stripe_price_review_accepted &&
+          (event.stripe_price_review_accepted || event.source === 'mee6_roles') &&
           job?.status === 'queued' &&
           this.db.prepare('SELECT 1 FROM job_queue WHERE job_id=?').get(event.job_id!)
         )
@@ -820,6 +822,7 @@ export class Store {
         .run(job.id, jobRetentionTimestamp(job));
       this.saveJobSummary(job);
       finishLifecycle(this, job);
+      finishOnboarding(this, job);
       this.db.exec('RELEASE jellyport_save_job');
       this.jobRevision++;
     } catch (error) {

@@ -109,6 +109,218 @@ function passwordPage(...args: Parameters<typeof page>) {
   return result;
 }
 
+describe('MEE6 paid roles', () => {
+  const settings: Settings = {
+    ...oldSettings,
+    discord_enabled: true,
+    discord_bot_token_set: true,
+    discord_guild_id: '400001',
+    discord_admin_role_id: '400002',
+    field_revisions: {
+      new_subscriber_source: 'source-1',
+      auto_provision: 'provision-1',
+      auto_create_new_subscribers: 'creation-1',
+      onboarding_roles: 'roles-1',
+    },
+  };
+  const rolePath = '/api/discord/onboarding-roles';
+  const available = {
+    guild_id: settings.discord_guild_id,
+    roles: [
+      { id: '400002', name: 'Administrator' },
+      { id: '400003', name: 'Crew' },
+      { id: '400004', name: 'Terms accepted' },
+      { id: '400005', name: 'Paid' },
+      { id: '400006', name: 'Paid' },
+    ],
+  };
+  const active: Settings = {
+    ...settings,
+    new_subscriber_source: 'mee6_roles',
+    auto_provision: true,
+    auto_create_new_subscribers: true,
+    onboarding_roles: {
+      guild_id: settings.discord_guild_id,
+      verified_role_id: '400003',
+      tos_role_id: '400004',
+      tiers: [{ tier_id: 'brigantine', role_id: '400006' }],
+    },
+  };
+  const enable = () =>
+    screen.getByRole('checkbox', { name: 'Create Jellyfin accounts and DM login details' });
+  const openRules = () => window.history.replaceState(null, '', '#/settings/automation/rules');
+  const choose = (label: string, role: string) => {
+    const picker = screen.getByRole('combobox', { name: label });
+    const option = within(picker).getByRole('option', { name: role }) as HTMLOptionElement;
+    fireEvent.change(picker, { target: { value: option.value } });
+  };
+
+  it('keeps MEE6 draft enrollment separate from Stripe settings and cancels stale role requests', async () => {
+    openRules();
+    const p = page(
+      { ...settings, new_subscriber_source: 'stripe' },
+      vi.fn(async (path) => {
+        if (path === rolePath) return new Promise(() => {});
+        return {};
+      }) as Api,
+    );
+    choose('Subscription authority', 'MEE6 paid roles');
+    fireEvent.click(enable());
+    expect(p.requests.find(({ path }) => path === rolePath)?.options?.signal?.aborted).toBe(false);
+    choose('Subscription authority', 'Stripe billing');
+    expect(p.requests.find(({ path }) => path === rolePath)?.options?.signal?.aborted).toBe(true);
+    expect(
+      screen.getByRole('checkbox', { name: 'Automatically provision subscribed members' }),
+    ).toHaveProperty('checked', false);
+    fireEvent.click(
+      screen.getByRole('checkbox', { name: 'Create Jellyfin accounts for new subscribers' }),
+    );
+    submit();
+    await waitFor(() => expect(p.refresh).toHaveBeenCalledOnce());
+    expect(p.requests.find(({ path }) => path === '/api/settings')?.options?.body).toEqual({
+      changes: { auto_create_new_subscribers: true },
+      expected_revisions: { auto_create_new_subscribers: 'creation-1' },
+    });
+  });
+
+  it('chooses roles by name and saves exact IDs for only the selected tier in one enable', async () => {
+    openRules();
+    let failed = false;
+    const p = page(
+      settings,
+      vi.fn(async (path) => {
+        if (path === rolePath) return available;
+        if (path === '/api/discord/authority/review') return { affected: [] };
+        if (path === '/api/settings' && !failed) {
+          failed = true;
+          throw new Error('Save failed');
+        }
+        return {};
+      }) as Api,
+    );
+    expect(p.requests.some(({ path }) => path === rolePath)).toBe(false);
+    choose('Subscription authority', 'MEE6 paid roles');
+    const verified = await screen.findByRole('combobox', { name: 'Verified Crewmember' });
+    expect(within(verified).queryByRole('option', { name: 'Administrator' })).toBeNull();
+    expect(screen.queryByRole('textbox', { name: /ID/ })).toBeNull();
+    expect(enable()).toHaveProperty('checked', false);
+    choose('Verified Crewmember', 'Crew');
+    expect(
+      within(screen.getByLabelText('Blackbeard ToS')).getByRole('option', { name: 'Crew' }),
+    ).toHaveProperty('disabled', true);
+    choose('Blackbeard ToS', 'Terms accepted');
+    choose('Brigantine · 2 accounts', 'Paid · 400006');
+    fireEvent.click(enable());
+    submit();
+    await waitFor(() => expect(p.notify).toHaveBeenCalledWith('Save failed', true));
+    expect(p.requests.filter(({ path }) => path === rolePath)).toHaveLength(1);
+    settingsTab('Servers');
+    settingsTab('Automation');
+    expect(await screen.findByLabelText('Brigantine · 2 accounts')).toHaveProperty(
+      'value',
+      '400006',
+    );
+    expect(enable()).toHaveProperty('checked', true);
+    submit();
+    await waitFor(() => expect(p.refresh).toHaveBeenCalledOnce());
+    expect(
+      p.requests.find(({ path }) => path === '/api/discord/authority/review')?.options?.body,
+    ).toEqual({ new_subscriber_source: 'mee6_roles' });
+    const body = {
+      changes: {
+        new_subscriber_source: 'mee6_roles',
+        auto_create_new_subscribers: true,
+        auto_provision: true,
+        onboarding_roles: active.onboarding_roles,
+      },
+      expected_revisions: settings.field_revisions,
+    };
+    expect(
+      p.requests.filter(({ path }) => path === '/api/settings').map(({ options }) => options?.body),
+    ).toEqual([body, body]);
+  });
+
+  it('rejects a role list from another guild and leaves missing IDs unavailable until explicitly replaced', async () => {
+    openRules();
+    let tries = 0;
+    const p = page(
+      active,
+      vi.fn(async (path) => {
+        if (path !== rolePath) return {};
+        if (++tries === 1) throw new Error('Offline');
+        if (tries === 2) return { ...available, guild_id: 'other' };
+        return { ...available, roles: available.roles.filter((role) => role.id !== '400006') };
+      }) as Api,
+    );
+    await screen.findByText('Could not load Discord roles.');
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh roles' }));
+    await screen.findByText(/The connected Discord server changed/);
+    expect(screen.queryByLabelText('Verified Crewmember')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh roles' }));
+    const paid = await screen.findByLabelText('Brigantine · 2 accounts');
+    expect(paid).toHaveProperty('value', '400006');
+    expect(within(paid).getByRole('option', { name: 'Saved role unavailable' })).toHaveProperty(
+      'disabled',
+      true,
+    );
+    choose('Brigantine · 2 accounts', 'Paid');
+    submit();
+    await waitFor(() => expect(p.refresh).toHaveBeenCalledOnce());
+    expect(p.requests.find(({ path }) => path === '/api/settings')?.options?.body).toEqual({
+      changes: {
+        onboarding_roles: {
+          ...active.onboarding_roles,
+          tiers: [{ tier_id: 'brigantine', role_id: '400005' }],
+        },
+      },
+      expected_revisions: { onboarding_roles: 'roles-1' },
+    });
+  });
+
+  it('preserves existing role assignments and independent flags on unrelated saves without calling Discord', async () => {
+    const p = page({ ...active, auto_create_new_subscribers: false });
+    const emby_url = 'https://media.example.test';
+    fireEvent.change(document.getElementById('setting-emby_url')!, { target: { value: emby_url } });
+    submit();
+    await waitFor(() => expect(p.refresh).toHaveBeenCalledOnce());
+    expect(p.requests.some(({ path }) => path === rolePath)).toBe(false);
+    expect(p.requests.find(({ path }) => path === '/api/settings')?.options?.body).toEqual({
+      changes: { emby_url },
+      expected_revisions: { emby_url: '0' },
+    });
+  });
+
+  it('requires an explicit pause to clear roles while delivery is enabled', async () => {
+    const p = page(active, vi.fn(async (path) => (path === rolePath ? available : {})) as Api);
+    expect(p.requests.some(({ path }) => path === rolePath)).toBe(false);
+    settingsTab('Automation');
+    fireEvent.click(screen.getByRole('tab', { name: 'Automation rules' }));
+    await screen.findByLabelText('Verified Crewmember');
+    fireEvent.click(screen.getByRole('button', { name: 'Clear role choices' }));
+    submit();
+    expect(p.notify).toHaveBeenCalledWith(
+      expect.stringMatching(/at least one paid tier role/),
+      true,
+    );
+    expect(p.requests.some(({ path }) => path === '/api/settings')).toBe(false);
+    fireEvent.click(enable());
+    submit();
+    await waitFor(() => expect(p.refresh).toHaveBeenCalledOnce());
+    expect(p.requests.find(({ path }) => path === '/api/settings')?.options?.body).toEqual({
+      changes: {
+        onboarding_roles: null,
+        auto_create_new_subscribers: false,
+        auto_provision: false,
+      },
+      expected_revisions: {
+        onboarding_roles: 'roles-1',
+        auto_create_new_subscribers: 'creation-1',
+        auto_provision: 'provision-1',
+      },
+    });
+  });
+});
+
 describe('Settings layout and navigation', () => {
   it.each([false, true])(
     'reconciles current saved settings on remount before a first edit while retaining dirty drafts=%s',

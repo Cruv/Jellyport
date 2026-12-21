@@ -2,6 +2,8 @@
 
 Discord support is optional. Start with administrator commands and the review queue, then enable automatic actions after checking account links and your membership role behavior.
 
+For paid signups, see [private onboarding with MEE6 tier roles](discord-onboarding.md). The paid tier, Verified Crewmember and Blackbeard ToS must all be present in the same Discord server.
+
 ## Create and invite the bot
 
 1. Create an application in the [Discord Developer Portal](https://discord.com/developers/applications). Copy its application ID and generate its bot token on the Bot page. Keep the token private.

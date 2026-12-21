@@ -1,5 +1,10 @@
 # Jellyport changelog
 
+## [0.43.0] - 2026-12-21
+
+- Stripe connects customers with a confirmed Discord ID and matching paid role during sync. Confirm remaining name matches together and choose unmatched members by hand.
+- Keep previously unlinked customers separate on later syncs. MEE6 onboarding and history migration work without Stripe.
+
 ## [0.42.0] - 2026-12-21
 
 - Use Migrate to link existing accounts, change a name or choose a Discord owner. Old bookmarks open the plan.

@@ -3,7 +3,9 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../server/store.js';
+import { readRoleRoster } from '../server/role-roster.js';
 import {
+  StripeClient,
   StripeClientError,
   type StripeSnapshot,
   type StripeIdentityCandidate,
@@ -100,6 +102,279 @@ afterEach(async () => {
     store.close();
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+const paid = '600001',
+  otherPaid = '600002';
+const memberAt = (index: number) => ({
+  id: String(800_000 + index),
+  username: `sailor${index}`,
+  roles: [paid],
+});
+function matchingFixture(count: number, overrides: StripeIntegrationOptions = {}) {
+  const roster = Array.from({ length: count }, (_, i) => memberAt(i));
+  const listDiscordMembers = vi.fn(async () => structuredClone(roster));
+  const f = fixture({ listDiscordMembers, ...overrides });
+  f.store.saveSettings({
+    ...f.store.settings(),
+    discord_enabled: true,
+    new_subscriber_source: 'mee6_roles',
+    onboarding_roles: {
+      guild_id: guild,
+      verified_role_id: '600003',
+      tos_role_id: '600004',
+      tiers: [
+        { tier_id: 'sloop', role_id: paid },
+        { tier_id: 'galleon', role_id: otherPaid },
+      ],
+    },
+  });
+  const rows = snapshot(count);
+  rows.products[0]!.name = 'Sloop';
+  for (const [i, row] of rows.subscriptions.entries()) {
+    row.customer_name = `Customer ${i}`;
+    row.customer_email = `customer${i}@example.test`;
+    row.identity_candidates = [
+      { source: 'subscription_metadata', field: 'discord_id', discord_user_id: roster[i]!.id },
+    ];
+  }
+  return { ...f, roster, listDiscordMembers, rows };
+}
+
+describe('matching Stripe customers to current Discord tier roles', () => {
+  it.each(['failed', 'partial', 'missing roles'])(
+    'keeps the billing snapshot but never links a %s Discord roster',
+    async (failure) => {
+      let complete = false;
+      const listDiscordMembers = () =>
+        readRoleRoster(
+          () => 2,
+          async () => {
+            const page = [memberAt(0), memberAt(1)].map(({ id, username, roles }) => ({
+              user: { id, username },
+              roles,
+            }));
+            if (complete) return page;
+            if (failure === 'failed') throw new Error('Synthetic Discord outage');
+            if (failure === 'partial') return page.slice(0, 1);
+            return [page[0], { user: page[1]!.user }];
+          },
+        );
+      const { integration, configure, rows, setData } = matchingFixture(2, { listDiscordMembers });
+      setData(rows);
+      await configure();
+      await integration.sync();
+      expect(integration.status()).toMatchObject({
+        subscription_count: 2,
+        linked_customer_count: 0,
+      });
+      const review = await integration.matchReview();
+      expect(review.matches).toEqual([]);
+      expect(review.manual.map((r) => r.reason)).toEqual([
+        expect.stringMatching(/Discord/),
+        expect.stringMatching(/Discord/),
+      ]);
+      complete = true;
+      await integration.sync();
+      expect(integration.status().linked_customer_count).toBe(2);
+    },
+  );
+
+  it('does not adopt an old roster response after tier authority changed during sync', async () => {
+    const waiting = deferred<ReturnType<typeof memberAt>[]>();
+    const listDiscordMembers = vi.fn(() => waiting.promise);
+    const { integration, configure, rows, roster, store, setData } = matchingFixture(1, {
+      listDiscordMembers,
+    });
+    setData(rows);
+    await configure();
+    const started = integration.sync();
+    await vi.waitFor(() => expect(listDiscordMembers).toHaveBeenCalledOnce());
+    const settings = store.settings();
+    settings.onboarding_roles!.tiers[0]!.role_id = '700001';
+    store.saveSettings(settings);
+    waiting.resolve(roster);
+    await started;
+    expect(integration.approvedCustomerOwners()).toEqual([]);
+  });
+
+  it('links 59 proven IDs from 91 raw subscriptions, confirms 20 names once, and leaves 12 manual', async () => {
+    const subscriptions = Array.from({ length: 91 }, (_, index) => {
+      const { id, username } = memberAt(index);
+      const metadata = index < 59 ? { discord_user_id: id } : undefined;
+      return {
+        object: 'subscription',
+        id: `sub_${index}`,
+        livemode: false,
+        status: 'active',
+        collection_method: 'charge_automatically',
+        cancel_at_period_end: false,
+        metadata: index % 2 === 0 ? metadata : undefined,
+        customer: {
+          id: `cus_${index}`,
+          object: 'customer',
+          livemode: false,
+          name: index >= 59 && index < 69 ? username : `Customer ${index}`,
+          email:
+            index >= 69 && index < 79
+              ? `${username}@example.test`
+              : `customer${index}@example.test`,
+          metadata: index % 2 === 1 ? metadata : undefined,
+        },
+        items: {
+          has_more: false,
+          data: [
+            {
+              id: `si_${index}`,
+              quantity: 1,
+              current_period_end: 1_800_000_000,
+              price: { id: 'price_Crew', product: 'prod_Crew' },
+            },
+          ],
+        },
+      };
+    });
+    const transport = vi.fn(async (address: string, init: RequestInit) => {
+      expect(init.method).toBe('GET');
+      const path = new URL(address).pathname;
+      const data =
+        path === '/v1/subscriptions'
+          ? subscriptions
+          : path === '/v1/products'
+            ? [{ id: 'prod_Crew', object: 'product', active: true, livemode: false, name: 'Sloop' }]
+            : [];
+      return Response.json({ object: 'list', has_more: false, data });
+    });
+    const { integration, store, configure, roster, memberLookup, listDiscordMembers } =
+      matchingFixture(91, {
+        clientFactory: (token) => new StripeClient(token, { requestGapMs: 0, transport }),
+      });
+    await configure();
+    await integration.sync();
+    expect(integration.status().linked_customer_count).toBe(59);
+    expect(integration.subscriptions().map((row) => row.linked_discord_id)).toEqual(
+      roster.map((m, i) => (i < 59 ? m.id : null)),
+    );
+    const review = await integration.matchReview();
+    expect(review.matches.map((m) => m.discord_user_id).sort()).toEqual(
+      roster
+        .slice(59, 79)
+        .map((m) => m.id)
+        .sort(),
+    );
+    expect(review.manual.map((m) => m.customer_id).sort()).toEqual(
+      Array.from({ length: 12 }, (_, i) => `cus_${79 + i}`).sort(),
+    );
+    await integration.confirmMatches(review.revision);
+    expect(integration.status().linked_customer_count).toBe(79);
+    await integration.sync();
+    expect(integration.status().linked_customer_count).toBe(79);
+    expect((await integration.matchReview()).matches).toEqual([]);
+    expect(memberLookup).not.toHaveBeenCalled();
+    expect(listDiscordMembers.mock.calls.length).toBeLessThanOrEqual(6);
+    expect(store.jobs()).toEqual([]);
+    expect(store.links()).toEqual([]);
+    expect(store.membershipRecords()).toEqual([]);
+    expect(store.subscriptions()).toEqual([]);
+    const restored = new StripeIntegration(store);
+    try {
+      expect(restored.status().linked_customer_count).toBe(79);
+    } finally {
+      await restored.stop();
+    }
+  });
+
+  it('uses an explicit price mapping before product names and never switches an approved owner on sync', async () => {
+    const { integration, configure, roster, rows, setData } = matchingFixture(2);
+    roster[1]!.roles = [otherPaid];
+    await configure();
+    await configure({ price_tiers: [{ price_id: 'price_Crew', tier_id: 'galleon' }] });
+    setData(rows);
+    await integration.sync();
+    expect(integration.subscriptions().map((row) => row.linked_discord_id)).toEqual([
+      null,
+      roster[1]!.id,
+    ]);
+    roster[0]!.roles = [otherPaid];
+    rows.subscriptions[1]!.identity_candidates[0]!.discord_user_id = roster[0]!.id;
+    setData(rows);
+    await integration.sync();
+    expect(integration.subscriptions()[1]?.linked_discord_id).toBe(roster[1]!.id);
+  });
+
+  it('respects an explicit unlink across restarts and fresh syncs with the same identity evidence', async () => {
+    const { store, integration, configure, rows, setData, listDiscordMembers, read, checkout } =
+      matchingFixture(1);
+    setData(rows);
+    await configure();
+    await integration.sync();
+    expect(integration.status().linked_customer_count).toBe(1);
+    integration.unlinkCustomer({
+      customer_id: 'cus_0',
+      expected_revision: integration.status().revision,
+    });
+    await integration.stop();
+    const restarted = new StripeIntegration(store, {
+      clientFactory: () => ({ mode: 'test', snapshot: read, checkoutIdentityCandidates: checkout }),
+      listDiscordMembers,
+      now: () => Date.parse('2026-10-21T12:00:00Z'),
+    });
+    try {
+      await restarted.sync();
+      expect(restarted.approvedCustomerOwners()).toEqual([]);
+    } finally {
+      await restarted.stop();
+    }
+  });
+
+  it('withholds foreign, competing, expired, suspended, incomplete and ambiguous customer evidence', async () => {
+    const { integration, configure, roster, rows, setData } = matchingFixture(12);
+    const all = rows.subscriptions;
+    all[0]!.identity_candidates[0]!.guild_id = '312345678901234567';
+    all[1]!.identity_candidates.push({
+      source: 'customer_metadata',
+      discord_user_id: roster[0]!.id,
+      field: 'discord_id',
+    });
+    all[2]!.items[0]!.current_period_end = 1_500_000_000;
+    all[3]!.pause_collection = true;
+    all[4]!.status = 'canceled';
+    all[5]!.items[0]!.current_period_end = undefined;
+    all[6]!.customer_id = all[7]!.customer_id;
+    roster[8]!.roles = [paid, otherPaid];
+    roster[9]!.roles = [];
+    all[10]!.identity_candidates[0]!.discord_user_id = '400000001';
+    all[11]!.identity_candidates = [
+      {
+        source: 'checkout_client_reference',
+        field: 'client_reference_id',
+        discord_user_id: roster[11]!.id,
+      },
+    ];
+    setData(rows);
+    await configure();
+    await integration.sync();
+    expect(integration.approvedCustomerOwners()).toEqual([]);
+    expect((await integration.matchReview()).manual.length).toBeGreaterThan(0);
+  });
+
+  it('revalidates a bulk confirmation after a Discord rename without committing another candidate first', async () => {
+    const { integration, configure, roster, rows, setData } = matchingFixture(2);
+    for (const [i, row] of rows.subscriptions.entries()) {
+      row.identity_candidates = [];
+      row.customer_name = roster[i]!.username;
+    }
+    setData(rows);
+    await configure();
+    await integration.sync();
+    const review = await integration.matchReview();
+    expect(review.matches).toHaveLength(2);
+    roster[1]!.username = 'renamed';
+    await expect(integration.confirmMatches(review.revision)).rejects.toThrow(
+      /changed|refresh|review/i,
+    );
+    expect(integration.approvedCustomerOwners()).toEqual([]);
+  });
 });
 
 describe('read-only Stripe billing integration', () => {

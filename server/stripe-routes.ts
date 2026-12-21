@@ -90,6 +90,24 @@ export function registerStripeRoutes(
       .digest('hex');
     return { plan, context };
   };
+  app.get('/api/stripe/matches', async () => stripe.matchReview());
+  app.post<{ Body: { revision: string } }>(
+    '/api/stripe/matches',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['revision'],
+          properties: { revision },
+        },
+      },
+    },
+    async (request) => {
+      writable();
+      return stripe.confirmMatches(request.body.revision);
+    },
+  );
   app.get('/api/stripe/status', async () => stripe.status());
   app.get('/api/stripe/cleanup-roles', async () => {
     writable();
@@ -227,6 +245,7 @@ export function registerStripeRoutes(
             customer_id: { type: 'string', pattern: '^cus_[A-Za-z0-9]+$', maxLength: 128 },
             discord_user_id: { type: 'string', pattern: '^[1-9][0-9]{0,19}$' },
             expected_revision: revision,
+            expected_username: { type: 'string', minLength: 1, maxLength: 64 },
           },
         },
       },

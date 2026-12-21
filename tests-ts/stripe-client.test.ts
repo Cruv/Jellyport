@@ -60,6 +60,61 @@ const client = (options: StripeClientOptions) =>
   new StripeClient(key, { requestGapMs: 0, retryDelayMs: 1, ...options });
 
 describe('read-only Stripe API boundary', () => {
+  it('keeps Discord guild scope and competing subscription/customer IDs when projecting raw responses', async () => {
+    const guild = '612345678901234567',
+      other = '712345678901234567',
+      foreign = '812345678901234567';
+    const first = subscription('expanded');
+    const api = client({
+      transport: async (address) => {
+        const url = new URL(address);
+        expect(url.pathname).toBe('/v1/subscriptions');
+        expect(url.searchParams.get('expand[]')).toBe('data.customer');
+        return json(
+          list([
+            {
+              ...first,
+              metadata: { discord_id: discordId, guild_id: guild },
+              customer: {
+                ...first.customer,
+                metadata: { discord_user_id: other, guild_id: foreign, other: 'private-unrelated' },
+              },
+            },
+            { ...subscription('bare'), customer: 'cus_bare', metadata: { discord_user_id: other } },
+            { ...subscription('missing'), customer: 'cus_missing', metadata: undefined },
+            {
+              ...subscription('badScope'),
+              customer: 'cus_badScope',
+              metadata: { discord_id: discordId, guild_id: 'invalid' },
+            },
+          ]),
+        );
+      },
+    });
+    const rows = await api.subscriptions();
+    expect(rows.map((r) => r.identity_candidates)).toEqual([
+      [
+        {
+          source: 'subscription_metadata',
+          field: 'discord_id',
+          discord_user_id: discordId,
+          guild_id: guild,
+        },
+        {
+          source: 'customer_metadata',
+          field: 'discord_user_id',
+          discord_user_id: other,
+          guild_id: foreign,
+        },
+      ],
+      [{ source: 'subscription_metadata', field: 'discord_user_id', discord_user_id: other }],
+      [],
+      [],
+    ]);
+    expect(rows[1]?.customer_email).toBeUndefined();
+    expect(JSON.stringify(rows)).not.toContain('private-');
+  });
+
   it('keeps the restricted key out of accidental object serialization', () => {
     expect(JSON.stringify(client({ transport: async () => json(list([])) }))).not.toContain(key);
   });

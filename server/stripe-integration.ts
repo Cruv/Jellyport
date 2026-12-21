@@ -1,3 +1,5 @@
+import { stripeMatches } from './stripe-matches.js';
+import type { IdentityDiscordMember } from './identity-review-types.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { ServiceError, StripePriceReviewRequired } from './errors.js';
 import { DEFAULT_MEMBERSHIP_TIERS, Memberships } from './memberships.js';
@@ -72,6 +74,7 @@ interface StripeState {
   last_error: string | null;
   snapshot: StripeSnapshot | null;
   links: CustomerLink[];
+  excluded_customers?: string[];
   price_tiers: StripePriceTier[];
   hints: StoredHint[];
   hint_receipts: string[];
@@ -213,6 +216,7 @@ export interface StripeMigrationMembershipReview {
   changes?: StripeMigrationChanges;
 }
 export interface StripeIntegrationOptions {
+  listDiscordMembers?: () => Promise<IdentityDiscordMember[]>;
   clientFactory?: (key: string) => BillingClient;
   resolveDiscordMember?: (id: string) => Promise<{ id?: string; username: string }>;
   now?: () => number;
@@ -1697,6 +1701,72 @@ export class StripeIntegration {
     }
     return { periods, observedByOwner, verified, metrics };
   }
+  private matchScope() {
+    const s = this.store.settings();
+    return migrationDigest([
+      s.discord_enabled,
+      s.discord_guild_id,
+      s.onboarding_roles,
+      s.membership_tiers,
+    ]);
+  }
+  private async matchingRoster() {
+    const s = this.store.settings();
+    if (!s.discord_enabled || !s.onboarding_roles || s.onboarding_roles.guild_id !== this.guild())
+      return;
+    try {
+      return await this.options.listDiscordMembers?.();
+    } catch {
+      return;
+    }
+  }
+  async matchReview() {
+    this.scope();
+    const status_revision = this.state.revision,
+      scope = this.matchScope();
+    const roster = this.state.snapshot?.subscriptions.length
+      ? await this.matchingRoster()
+      : undefined;
+    this.checkRevision(status_revision);
+    if (this.matchScope() !== scope)
+      throw new ServiceError('Discord roles changed. Refresh the matches.');
+    const last = Date.parse(this.state.last_sync ?? '');
+    const reason =
+      !Number.isFinite(last) || this.now() - last > checkoutTtl || this.state.last_error
+        ? 'Sync Stripe to refresh these matches.'
+        : undefined;
+    const { auto, matches, manual } = this.state.snapshot
+      ? stripeMatches(
+          this.store.settings(),
+          this.state.snapshot,
+          roster,
+          this.state,
+          this.now(),
+          reason,
+        )
+      : { auto: [], matches: [], manual: [] };
+    // A member may become verifiable between syncs. A read never changes links.
+    matches.push(...auto);
+    const revision = migrationDigest([status_revision, scope, matches]);
+    return { status_revision, revision, matches, manual };
+  }
+  async confirmMatches(expected: string) {
+    const review = await this.matchReview();
+    if (review.revision !== expected || !review.matches.length)
+      throw new ServiceError('The matches changed. Refresh and review the current members.');
+    this.commitReviewedIdentities(
+      {
+        expected_revision: review.status_revision,
+        links: review.matches.map(({ customer_id, discord_user_id, username }) => ({
+          customer_id,
+          discord_user_id,
+          username,
+        })),
+      },
+      () => {},
+    );
+    return this.status();
+  }
   sync(): Promise<StripeIntegrationStatus> {
     this.scope();
     if (this.task) return this.task;
@@ -1763,6 +1833,21 @@ export class StripeIntegration {
         }
         if (!current())
           throw new ServiceError('Stripe sync canceled because the connection changed or stopped.');
+        const roleScope = this.matchScope();
+        const roster = snapshot.subscriptions.length ? await this.matchingRoster() : undefined;
+        if (!current())
+          throw new ServiceError('Stripe sync canceled because the connection changed or stopped.');
+        if (roster && roleScope === this.matchScope()) {
+          const { auto } = stripeMatches(
+            this.store.settings(),
+            snapshot,
+            roster,
+            this.state,
+            this.now(),
+          );
+          for (const { customer_id, discord_user_id, username } of auto)
+            this.state.links.push({ customer_id, discord_user_id, username });
+        }
         const activeIds = new Set(snapshot.subscriptions.map((subscription) => subscription.id));
         this.state.snapshot = snapshot;
         this.state.checkout_cache = [...cache.values()]
@@ -2049,6 +2134,7 @@ export class StripeIntegration {
     customer_id: string;
     discord_user_id: string;
     expected_revision: string;
+    expected_username?: string;
   }): Promise<StripeIntegrationStatus> {
     this.checkRevision(input.expected_revision);
     if (this.task)
@@ -2088,11 +2174,18 @@ export class StripeIntegration {
       );
     }
     this.checkRevision(input.expected_revision);
-    if (identity.id !== input.discord_user_id || !cleanText(identity.username, 64))
+    if (
+      identity.id !== input.discord_user_id ||
+      !cleanText(identity.username, 64) ||
+      (input.expected_username !== undefined && input.expected_username !== identity.username)
+    )
       throw new ServiceError(
         'Discord member identity could not be verified. Refresh and select the member again.',
       );
     this.state.links = this.state.links.filter((link) => link.customer_id !== input.customer_id);
+    this.state.excluded_customers = this.state.excluded_customers?.filter(
+      (id) => id !== input.customer_id,
+    );
     this.state.links.push({
       customer_id: input.customer_id,
       discord_user_id: input.discord_user_id,
@@ -2144,7 +2237,10 @@ export class StripeIntegration {
       if (existing) Object.assign(existing, link);
       else next.links.push({ ...link });
     }
-    if (input.links.length) next.revision = randomUUID();
+    if (input.links.length) {
+      next.excluded_customers = next.excluded_customers?.filter((id) => !seen.has(id));
+      next.revision = randomUUID();
+    }
     this.store.db.exec('BEGIN IMMEDIATE');
     try {
       writeLocal();
@@ -2166,6 +2262,10 @@ export class StripeIntegration {
     this.checkRevision(input.expected_revision);
     if (!stripeCustomer.test(input.customer_id))
       throw new ServiceError('Select a valid Stripe customer.');
+    if (this.state.links.some((l) => l.customer_id === input.customer_id))
+      this.state.excluded_customers = [
+        ...new Set([...(this.state.excluded_customers ?? []), input.customer_id]),
+      ];
     this.state.links = this.state.links.filter((link) => link.customer_id !== input.customer_id);
     this.state.revision = randomUUID();
     this.persist();

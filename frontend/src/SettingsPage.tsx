@@ -24,7 +24,6 @@ import DestinationCatalogPanel from './DestinationCatalogPanel';
 import ActivityRetentionPanel from './ActivityRetentionPanel';
 import StripeIntegrationPanel from './StripeIntegrationPanel';
 import AccountNamingPanel from './AccountNamingPanel';
-import OnboardingRolesPanel from './OnboardingRolesPanel';
 import { validateAccountNaming, type AccountNaming } from '../../server/account-naming';
 import BotMessagesSettings from './BotMessagesSettings';
 import SubscriptionMessageFormats from './SubscriptionMessageFormats';
@@ -315,7 +314,7 @@ export default function SettingsPage({
   const [serverTab, setServerTab] = useRouteTab('settings', 'media');
   const [accountTab, setAccountTab] = useRouteTab('settings', 'accounts');
   const [discordTab, setDiscordTab] = useRouteTab('settings', 'discord');
-  const [automationTab, setAutomationTab] = useRouteTab('settings', 'automation');
+  const [automationRoute, setAutomationTab] = useRouteTab('settings', 'automation');
   const [automaticProvisioning, setAutomaticProvisioning] = useState(s.auto_provision);
   const [source, setSource] = useWorkspaceDraftState<
     NonNullable<Settings['new_subscriber_source']>
@@ -325,6 +324,7 @@ export default function SettingsPage({
     s.onboarding_roles,
   );
   const mee6 = source === 'mee6_roles';
+  const automationTab = mee6 ? 'tiers' : automationRoute;
   const [selectedTier, setSelectedTier] = useState(0);
   const [historyTab, setHistoryTab] = useRouteTab('settings', 'history');
   const [dirty, setDirtyDraft] = useWorkspaceDraftState('settings.dirty', false);
@@ -552,6 +552,15 @@ export default function SettingsPage({
       const base = draftBase ?? s;
       if (mee6) {
         const enabled = data.mee6_delivery === 'on';
+        if (
+          enabled &&
+          !data.jellyfin_public_url &&
+          !base.auto_create_new_subscribers &&
+          !base.discord_bot_token_set
+        ) {
+          selectTab('discord', 'connection');
+          throw new Error('Enter the Jellyfin sign-in address members use.');
+        }
         // Preserve independent flags on unrelated saves, including configurations set by API.
         const untouched =
           base.new_subscriber_source === 'mee6_roles' &&
@@ -565,11 +574,11 @@ export default function SettingsPage({
           membershipTiers.some((tier) => tier.id === row.tier_id),
         );
         if (onboarding.guild_id !== data.discord_guild_id) {
-          selectTab('automation', 'rules');
+          selectTab('discord', 'connection');
           throw new Error('Clear role choices and pause delivery before changing Discord servers.');
         }
         if (!onboarding.verified_role_id || !onboarding.tos_role_id || !tiers.length) {
-          selectTab('automation', 'rules');
+          selectTab('discord', 'connection');
           throw new Error('Choose both required Discord roles and at least one paid tier role.');
         }
         data.onboarding_roles = { ...onboarding, tiers };
@@ -577,7 +586,7 @@ export default function SettingsPage({
         mee6 &&
         (data.auto_provision || data.auto_create_new_subscribers || data.auto_disable)
       ) {
-        selectTab('automation', 'rules');
+        selectTab('discord', 'connection');
         throw new Error('Choose both required Discord roles and at least one paid tier role.');
       } else if (!onboarding && base.onboarding_roles) {
         data.onboarding_roles = null;
@@ -1079,15 +1088,17 @@ export default function SettingsPage({
                             />
                           )}
                         </div>
-                        <Field
-                          name="jellyfin_public_url"
-                          label="Public sign-in URL"
-                          value={s.jellyfin_public_url}
-                          type="url"
-                          optional
-                          placeholder="https://jellyfin.example.com"
-                          hint="Include this address in the user’s credential message."
-                        />
+                        {s.jellyfin_public_url && (
+                          <Field
+                            name="jellyfin_public_url"
+                            label="Public sign-in URL"
+                            value={s.jellyfin_public_url}
+                            type="url"
+                            optional
+                            placeholder="https://jellyfin.example.com"
+                            hint="The address members use to sign in."
+                          />
+                        )}
                       </div>
                     </Section>
                   </section>
@@ -1442,7 +1453,7 @@ export default function SettingsPage({
                     <Section
                       icon="discord"
                       title="Discord · optional"
-                      description="Create accounts by command and deliver credentials privately."
+                      description="Choose the server and roles for private account delivery."
                     >
                       <div className="form-stack">
                         <Toggle
@@ -1451,7 +1462,84 @@ export default function SettingsPage({
                           description="The bot needs a token, a server, and an authorized admin role."
                           checked={s.discord_enabled}
                         />
-                        <DiscordConnectionFields api={api} settings={s} dirty={dirty} />
+                        <div className="field">
+                          <label htmlFor="setting-new_subscriber_source">
+                            Subscription authority
+                          </label>
+                          <select
+                            id="setting-new_subscriber_source"
+                            name="new_subscriber_source"
+                            value={source}
+                            onChange={(event) => setSource(event.target.value as typeof source)}
+                          >
+                            {Object.entries(subscriberSources).map(([value, label]) => (
+                              <option key={value} value={value}>
+                                {label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <DiscordConnectionFields
+                          api={api}
+                          settings={s}
+                          dirty={dirty}
+                          setup={{
+                            active: activeTab === 'discord' && discordTab === 'connection',
+                            mee6,
+                            tiers: membershipTiers,
+                            roles: onboarding,
+                            change: (value) => {
+                              setDirty(true);
+                              setOnboarding(value);
+                            },
+                            suggest: (value) => {
+                              if (
+                                !s.discord_bot_token_set &&
+                                !s.discord_enabled &&
+                                !s.auto_provision &&
+                                !s.auto_disable &&
+                                !s.discord_message_events &&
+                                !s.discord_role_events &&
+                                source === 'trusted_messages' &&
+                                value.verified_role_id &&
+                                value.tos_role_id &&
+                                value.tiers.length
+                              ) {
+                                setSource('mee6_roles');
+                                setOnboarding(value);
+                              } else if (mee6) setOnboarding(value);
+                            },
+                          }}
+                        />
+                        <div className="form-stack" hidden={!mee6}>
+                          <Toggle
+                            name="mee6_delivery"
+                            label="Create Jellyfin accounts and DM login details"
+                            description="Jellyport creates accounts for new paid members and privately sends each new password."
+                            checked={
+                              s.new_subscriber_source === 'mee6_roles' &&
+                              s.auto_provision &&
+                              !!s.auto_create_new_subscribers
+                            }
+                          />
+                        </div>
+                        <Toggle
+                          name="auto_disable"
+                          label="Automatically disable expired memberships"
+                          description="Disable all linked accounts when paid access expires. Also required for automatic tier downgrades. Accounts and their data are retained."
+                          checked={s.auto_disable}
+                        />
+
+                        {!s.jellyfin_public_url && (
+                          <Field
+                            name="jellyfin_public_url"
+                            label="Member sign-in URL"
+                            type="url"
+                            value=""
+                            optional
+                            placeholder="https://jellyfin.example.com"
+                          />
+                        )}
                         <details className="help-disclosure">
                           <summary>Bot setup instructions</summary>
                           <div className="support-note">
@@ -1553,7 +1641,7 @@ export default function SettingsPage({
                   label="Membership automation settings"
                   tabs={[
                     { id: 'tiers', label: 'Membership tiers' },
-                    { id: 'rules', label: 'Automation rules' },
+                    ...(mee6 ? [] : [{ id: 'rules', label: 'Automation rules' }]),
                   ]}
                   value={automationTab}
                   onChange={setAutomationTab}
@@ -1626,7 +1714,7 @@ export default function SettingsPage({
                                   value={tier.id}
                                   required
                                   maxLength={64}
-                                  pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,63}"
+                                  pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}"
                                   autoComplete="off"
                                   onChange={(event) =>
                                     setMembershipTiers((rows) =>
@@ -1736,54 +1824,6 @@ export default function SettingsPage({
                       description="Opt in to automatic changes, or keep membership events in your review queue."
                     >
                       <div className="form-stack">
-                        <div className="field">
-                          <label htmlFor="setting-new_subscriber_source">
-                            Subscription authority
-                          </label>
-                          <select
-                            id="setting-new_subscriber_source"
-                            name="new_subscriber_source"
-                            value={source}
-                            onChange={(event) => setSource(event.target.value as typeof source)}
-                          >
-                            {Object.entries(subscriberSources).map(([value, label]) => (
-                              <option key={value} value={value}>
-                                {label}
-                              </option>
-                            ))}
-                          </select>
-                          {!mee6 && (
-                            <small>
-                              Stripe requires an approved customer-to-Discord link, mapped prices
-                              and billing automation enabled in Settings → Stripe. Discord messages
-                              are optional when Stripe is selected.
-                            </small>
-                          )}
-                        </div>
-                        <div className="form-stack" hidden={!mee6}>
-                          {mee6 && activeTab === 'automation' && automationTab === 'rules' && (
-                            <OnboardingRolesPanel
-                              api={api}
-                              settings={s}
-                              tiers={membershipTiers}
-                              value={onboarding}
-                              onChange={(value) => {
-                                setDirty(true);
-                                setOnboarding(value);
-                              }}
-                            />
-                          )}
-                          <Toggle
-                            name="mee6_delivery"
-                            label="Create Jellyfin accounts and DM login details"
-                            description="Jellyport creates accounts for new paid members and privately sends each new password."
-                            checked={
-                              s.new_subscriber_source === 'mee6_roles' &&
-                              s.auto_provision &&
-                              !!s.auto_create_new_subscribers
-                            }
-                          />
-                        </div>
                         <div className="form-stack" hidden={mee6}>
                           <Toggle
                             name="discord_role_events"
@@ -1827,18 +1867,14 @@ export default function SettingsPage({
                               : 'Automatic provisioning is paused. Enable “Automatically provision subscribed members” as well as the new-subscriber policy for unattended account creation and DMs.'}
                           </p>
                         </div>
-                        <Toggle
-                          name="auto_disable"
-                          label="Automatically disable expired memberships"
-                          description="Disable all linked accounts when paid access expires. Also required for automatic tier downgrades. Accounts and their data are retained."
-                          checked={s.auto_disable}
-                        />
-                        <Toggle
-                          name="disable_on_cancel"
-                          label="Disable access when a subscription is canceled"
-                          description="Enable only if access should end at cancellation rather than at the end of the paid period."
-                          checked={s.disable_on_cancel}
-                        />
+                        <div hidden={mee6}>
+                          <Toggle
+                            name="disable_on_cancel"
+                            label="Disable access when a subscription is canceled"
+                            description="Enable only if access should end at cancellation rather than at the end of the paid period."
+                            checked={s.disable_on_cancel}
+                          />
+                        </div>
                         {!mee6 && (
                           <Callout warning title="Start with the review queue." className="mb-0">
                             Keep automatic creation and disabling off until your membership events

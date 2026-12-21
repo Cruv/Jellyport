@@ -284,13 +284,7 @@ export default function WorkflowRequirements({
         </button>
       </Callout>
     );
-  if (readiness.ready)
-    return compact ? null : (
-      <div className="workflow-check good">
-        <span>Ready to continue</span>
-        <small>Confirmed identities are reused. Optional links can be added within the task.</small>
-      </div>
-    );
+  if (readiness.ready) return null;
   return (
     <section className="workflow-requirements" aria-label="Requirements for this task">
       <div>

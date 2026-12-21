@@ -34,7 +34,7 @@ describe('administrator bot message history', () => {
     );
     expect(api).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'View bot messages' }));
-    await screen.findByText('household.owner_2 · Slot 2');
+    await screen.findByText('household.owner_2 · Account 2');
     expect(
       screen.getByRole('article', { name: 'Message for household.owner_2' }).querySelector('pre'),
     ).toBeNull();
@@ -52,6 +52,16 @@ describe('administrator bot message history', () => {
     ).toBe(true);
     expect(sessionStorage.length).toBe(0);
     expect(localStorage.length).toBe(0);
+  });
+  it('keeps the account name without exposing recipient IDs when the name was not saved', async () => {
+    const api = vi.fn(async () => ({
+      messages: [{ ...message, recipient_username: null }],
+    })) as Api;
+    render(<BotMessageHistoryPanel jobId="job_1" api={api} />);
+    fireEvent.click(screen.getByRole('button', { name: 'View bot messages' }));
+    const row = await screen.findByRole('article', { name: 'Message for household.owner_2' });
+    expect(row.textContent).not.toContain(message.recipient_id);
+    expect(row.textContent).toContain('DM sent');
   });
   it.each([
     ['sent', undefined, 'DM sent'],

@@ -2,12 +2,14 @@ import { DiscordRolePicker, useDiscordRoles } from './DiscordRolePicker';
 import type { Api, MembershipTier, OnboardingRoles, Settings } from './types';
 
 export default function OnboardingRolesPanel({
+  choices,
   api,
   settings,
   tiers,
   value,
   onChange,
 }: {
+  choices?: { id: string; name: string }[];
   api: Api;
   settings: Settings;
   tiers: MembershipTier[];
@@ -15,7 +17,8 @@ export default function OnboardingRolesPanel({
   onChange: (value: OnboardingRoles | undefined) => void;
 }) {
   const guild = settings.discord_enabled ? settings.discord_guild_id : '';
-  const { roles, error, refresh } = useDiscordRoles(api, guild);
+  const { roles: saved, error, refresh } = useDiscordRoles(api, choices ? '' : guild);
+  const roles = choices ?? saved;
   const selected =
     value?.guild_id === guild
       ? value
@@ -91,7 +94,7 @@ export default function OnboardingRolesPanel({
         </>
       )}
       <div className="button-row">
-        {guild && (error || available) && (
+        {!choices && guild && (error || available) && (
           <button className="btn btn-quiet" type="button" onClick={refresh}>
             Refresh roles
           </button>

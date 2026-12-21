@@ -1,3 +1,4 @@
+import { discordAuthority } from '../server/discord-authority';
 import { completeMigrationWizard } from './fixtures';
 import type { Page, Response } from '@playwright/test';
 import {
@@ -135,7 +136,6 @@ test('saving an exact destination mapping is reflected in migration review witho
     target_username: 'river',
   });
   await page.reload();
-  await page.getByRole('checkbox', { name: 'Use saved Emby snapshot', exact: true }).uncheck();
   await page.getByRole('checkbox', { name: 'Select alex', exact: true }).check();
   await page.getByRole('button', { name: 'Preview migration (1)', exact: true }).click();
   const review = page.getByRole('dialog', { name: 'Review your migration', exact: true });
@@ -282,10 +282,10 @@ test('complimentary policy saves without media writes and paid slots downgrade a
   await page.goto('/#/memberships/accounts/list');
   await page.getByRole('button', { name: 'Add member', exact: true }).click();
   await page
-    .getByRole('combobox', { name: 'Access policy', exact: true })
+    .getByRole('combobox', { name: 'Membership type', exact: true })
     .selectOption('complimentary');
   await chooseMember(page, 'family_guest');
-  await page.getByRole('button', { name: 'Save access policy', exact: true }).click();
+  await page.getByRole('button', { name: 'Save membership only', exact: true }).click();
   await expect
     .poll(
       async () =>
@@ -297,12 +297,12 @@ test('complimentary policy saves without media writes and paid slots downgrade a
   expect(admin.writes).toEqual([]);
   await expect(page.locator('.toast-region')).toHaveCount(1);
   await expect(page.locator('.toast-region')).toContainText(
-    'Access policy saved. Media accounts have not been changed.',
+    'Membership saved. Accounts unchanged.',
   );
   await page.getByRole('tab', { name: /^Managed memberships(?: \d+)?$/ }).click();
   await page.getByRole('button', { name: 'Add member', exact: true }).click();
   await chooseMember(page, 'crew_owner');
-  await page.getByRole('checkbox', { name: 'Enable Jellyfin account provisioning' }).check();
+  await page.getByRole('checkbox', { name: 'Create missing Jellyfin accounts' }).check();
   expect((await queueMembership(page, admin, 'galleon')).status).toBe('completed');
   const slots = [1, 2, 3].map((slot) => admin.app.jellyport.store.link(paidOwner, slot)!);
   expect(slots.map((slot) => slot.username)).toEqual([
@@ -321,7 +321,7 @@ test('complimentary policy saves without media writes and paid slots downgrade a
   ).toEqual([false, true, true]);
   await page.getByRole('button', { name: 'Open household timeline', exact: true }).click();
   const timeline = page.getByRole('dialog', { name: 'Household timeline for crew_owner' });
-  await expect(timeline).toContainText('Sloop · Active · 1 slot');
+  await expect(timeline).toContainText('Sloop · Active · 1 account');
   await expect(timeline).toContainText('crew_owner_2');
   await expect(timeline).toContainText('Disabled by Jellyport');
   await expect(timeline).toContainText('Membership account operation');
@@ -345,7 +345,7 @@ test('complimentary policy saves without media writes and paid slots downgrade a
   await expect(notice).toContainText(
     'Membership update queued. Follow account changes in Activity.',
   );
-  await expect(notice).not.toContainText('Access policy saved.');
+  await expect(notice).not.toContainText('Membership saved.');
   expect(await notice.evaluate((element) => getComputedStyle(element).position)).toBe('fixed');
   const action = page.getByRole('button', { name: 'Review membership update', exact: true });
   // Nearest-edge scrolling can leave a fractional pixel below the viewport
@@ -395,7 +395,7 @@ test('Activity retains exact pending submissions across a report failure, later 
   await page.goto('/#/memberships/accounts/list');
   await page.getByRole('button', { name: 'Add member', exact: true }).click();
   await chooseMember(page, 'crew_owner');
-  await page.getByRole('checkbox', { name: 'Enable Jellyfin account provisioning' }).check();
+  await page.getByRole('checkbox', { name: 'Create missing Jellyfin accounts' }).check();
   await page.getByRole('combobox', { name: 'Membership tier', exact: true }).selectOption('sloop');
   await page.getByRole('button', { name: 'Review membership update', exact: true }).click();
 
@@ -767,7 +767,7 @@ test('an existing one-account owner can keep a three-slot allowance without prov
   await page.goto('/#/memberships/accounts/list');
   await page.getByRole('button', { name: 'Manage membership for crew_owner', exact: true }).click();
   await expect(
-    page.getByRole('checkbox', { name: 'Enable Jellyfin account provisioning' }),
+    page.getByRole('checkbox', { name: 'Create missing Jellyfin accounts' }),
   ).not.toBeChecked();
   const submitted = page.waitForRequest(
     (request) =>
@@ -784,4 +784,63 @@ test('an existing one-account owner can keep a three-slot allowance without prov
   expect(admin.writes).toEqual([]);
   expect(admin.stateWrites).toEqual([]);
   expect(admin.createdCredentials).toEqual([]);
+});
+
+test('both the proposed and an edited username explain a missing MEE6 tier before any account starts', async ({
+  page,
+  admin,
+}) => {
+  const { service, store } = admin.app.jellyport;
+  const guild = '900000000000000001',
+    tier = '900000000000000002',
+    verified = '900000000000000003',
+    tos = '900000000000000004';
+  store.saveSettings({
+    ...store.settings(),
+    discord_enabled: true,
+    discord_guild_id: guild,
+    new_subscriber_source: 'mee6_roles',
+    auto_create_new_subscribers: true,
+    auto_provision: true,
+    onboarding_roles: {
+      guild_id: guild,
+      verified_role_id: verified,
+      tos_role_id: tos,
+      tiers: [{ role_id: tier, tier_id: 'sloop' }],
+    },
+  });
+  const authority = discordAuthority(store.settings());
+  service.bot!.authority = () => authority;
+  service.bot!.onboardingMember = async (id) => ({
+    id,
+    username: 'family_guest',
+    roles: [verified, tos],
+  });
+  await page.goto('/#/accounts');
+  const recipient = page.getByRole('searchbox', { name: 'Discord member (optional)' });
+  await recipient.fill('family_guest');
+  const review = () =>
+    page.waitForResponse(
+      (r) =>
+        r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/accounts/review',
+    );
+  const pending = review();
+  await page.getByRole('button', { name: 'Select @family_guest' }).click();
+  const username = page.getByRole('textbox', { name: 'Username', exact: true });
+  await expect(username).toHaveValue('family_guest');
+  const submit = page
+    .getByRole('main')
+    .getByRole('button', { name: 'Create account', exact: true });
+  const denied = async (response: Response) => {
+    expect(response.status()).toBe(400);
+    await expect(page.getByText(/Verify @family_guest’s paid tier/)).toBeVisible();
+    await expect(submit).toBeDisabled();
+  };
+  await denied(await pending);
+  const edited = review();
+  await username.fill('alternate_guest');
+  await denied(await edited);
+  expect(store.jobs()).toEqual([]);
+  expect(admin.createdCredentials).toEqual([]);
+  expect(admin.writes).toEqual([]);
 });

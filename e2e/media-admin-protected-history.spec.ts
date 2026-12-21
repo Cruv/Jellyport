@@ -413,13 +413,11 @@ test('a legacy blocked history report shows skipped changes and matching coverag
   expect((await warning.boundingBox())!.y).toBeLessThan((await coverage.boundingBox())!.y);
   const technical = details.getByText('Technical details', { exact: true });
   const writes = details.getByText('write requests: 0 attempted', { exact: false });
-  await expect(technical).toBeVisible();
-  await expect(writes).toBeHidden();
+  await expect(technical).toHaveCount(0);
+  await expect(writes).toHaveCount(0);
   await warning.scrollIntoViewIfNeeded();
   await expectContainedLayout(page);
   await page.screenshot({ path: info.outputPath('blocked-history-report.png'), fullPage: true });
-  await technical.click();
-  await expect(writes).toBeVisible();
   expect(imports.userDataWrites).toEqual([]);
   expect(imports.accountWrites).toEqual([]);
 });

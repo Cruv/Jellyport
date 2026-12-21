@@ -478,6 +478,68 @@ describe('Workspace navigation and migration controls', () => {
     expect(openJob).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['refresh', 'Refresh members'],
+    ['member', 'Review member'],
+  ] as const)(
+    'uses the server-directed role repair action %s despite account names and error text',
+    (action, label) => {
+      const review = vi.fn();
+      const event: SubscriptionEvent = {
+        id: 'synthetic',
+        source: 'mee6_roles',
+        action: 'subscribe',
+        status: 'failed',
+        created_at: job.created_at,
+        username: 'storm',
+        discord_user_id: '123456789012345678',
+        role_review_action: action,
+        error: 'Emby storm_2. Refresh the household.',
+      };
+      render(
+        <SubscriptionsPage
+          events={[event]}
+          navigate={vi.fn()}
+          openJob={vi.fn()}
+          refresh={vi.fn()}
+          review={review}
+          ignore={vi.fn()}
+          busy={false}
+        />,
+      );
+      fireEvent.click(screen.getByRole('button', { name: label }));
+      expect(review).toHaveBeenCalledWith(event);
+    },
+  );
+  it.each(['mee6_roles', 'role_reconciliation', 'discord_role'])(
+    'displays a named role event for %s without an internal ID or source key',
+    (source) => {
+      const event = {
+        id: 'sample-event',
+        discord_user_id: '123456789012345678',
+        username: 'storm',
+        action: 'subscribe',
+        source,
+        status: 'failed',
+        created_at: job.created_at,
+      };
+      render(
+        <SubscriptionsPage
+          events={[event]}
+          navigate={vi.fn()}
+          openJob={vi.fn()}
+          refresh={vi.fn()}
+          review={vi.fn()}
+          ignore={vi.fn()}
+          busy={false}
+        />,
+      );
+      expect(screen.getByText('storm')).toBeTruthy();
+      expect(screen.getByText('Discord roles')).toBeTruthy();
+      expect(document.body.textContent).not.toContain(event.discord_user_id);
+      expect(document.body.textContent).not.toContain(source);
+    },
+  );
   it('shows cleared subscription reports without offering a broken operation link', () => {
     const openJob = vi.fn();
     const events: SubscriptionEvent[] = [

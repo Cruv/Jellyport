@@ -52,7 +52,12 @@ export default function MigrationPreviewDialog({
   busy,
   templateUserId,
 }: {
-  review: { preview: Preview; previewId: string; draft?: SavedMigration;replaceDraftRevision?:string };
+  review: {
+    preview: Preview;
+    previewId: string;
+    draft?: SavedMigration;
+    replaceDraftRevision?: string;
+  };
   api: Api;
   close: () => void;
   startMigration: (event: FormEvent<HTMLFormElement>) => void;
@@ -313,8 +318,7 @@ export default function MigrationPreviewDialog({
                       <strong>{user.source_username || user.username}</strong>
                       <small>
                         {choice.owner_id
-                          ? '@' +
-                            (choice.username || choice.owner_id) +
+                          ? (choice.username ? '@' + choice.username : 'Linked Discord member') +
                             (user.suggested_owner?.id === choice.owner_id ? ' · Suggested' : '')
                           : 'No Discord owner'}
                       </small>
@@ -429,7 +433,9 @@ export default function MigrationPreviewDialog({
                     <>
                       <p>
                         {locked ? 'Confirmed owner · ' : ''}
-                        <strong>@{choice.username || owner}</strong>
+                        <strong>
+                          {choice.username ? '@' + choice.username : 'Linked Discord member'}
+                        </strong>
                         {locked ? ' · Account ' + choice.slot : ''}
                       </p>
                       {!locked && (

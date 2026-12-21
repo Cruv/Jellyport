@@ -65,7 +65,7 @@ export function AuthorityCutoverDialog({
       description={
         disconnectsAuthority
           ? 'Saving this Discord server or role change preserves account access and holds automation for these linked households until you review them.'
-          : 'Review the current accounts and paid slots before saving changes to billing authority or membership tiers.'
+          : 'Review each account and its new limit before saving billing or tier changes.'
       }
       close={() => finish(false)}
       footer={
@@ -95,17 +95,21 @@ export function AuthorityCutoverDialog({
       <ul className="authority-households">
         {review.affected.map((row) => (
           <li key={row.discord_user_id}>
-            <strong>{row.username}</strong> <span className="subtle">{row.discord_user_id}</span>
+            <strong>{row.username}</strong>
             <p>
-              {row.tier_id ?? 'No saved tier'} · {row.slots} current slots
-              {row.proposed_slots !== null ? ` · ${row.proposed_slots} proposed slots` : ''}
+              {row.tier_id === 'complimentary'
+                ? 'Complimentary'
+                : (review.current.membership_tiers?.find((tier) => tier.id === row.tier_id)?.name ??
+                  'No saved tier')}{' '}
+              · Current limit {row.slots}
+              {row.proposed_slots !== null ? ` · New limit ${row.proposed_slots}` : ''}
               {row.customers ? ` · ${row.customers} linked Stripe customers` : ''}
             </p>
             {row.accounts.length > 0 && (
               <ul>
                 {row.accounts.map((account) => (
                   <li key={`${account.kind}:${account.id ?? account.username}`}>
-                    {account.kind === 'emby' ? 'Emby' : 'Jellyfin'} {account.username} · Slot{' '}
+                    {account.kind === 'emby' ? 'Emby' : 'Jellyfin'} {account.username} · Account{' '}
                     {account.slot}
                   </li>
                 ))}
@@ -188,10 +192,10 @@ export default function DiscordAuthorityPanel({ api, notify }: { api: Api; notif
         <ul className="authority-households">
           {households.map((row) => (
             <li key={row.discord_user_id}>
-              <strong>{row.username}</strong> <span className="subtle">{row.discord_user_id}</span>
+              <strong>{row.username}</strong>
               <p>
                 {row.authority_state === 'legacy' ? 'Unknown origin' : 'Previous Discord authority'}{' '}
-                · {row.slots} saved slots
+                · Account limit {row.slots}
               </p>
               <button
                 type="button"
@@ -235,19 +239,16 @@ export default function DiscordAuthorityPanel({ api, notify }: { api: Api; notif
           }
         >
           <p>
-            Discord member {review.discord_user_id} · Server {review.guild_id}
-          </p>
-          <p>
             {review.role_id
-              ? `Subscriber role ${review.role_id} ${review.has_role ? 'is present' : 'is absent'}`
+              ? `Subscriber role ${review.has_role ? 'is present' : 'is absent'}`
               : 'No subscriber role configured'}{' '}
-            · {review.slots} saved slots
+            · Account limit {review.slots}
           </p>
           {!!review.accounts.length && (
             <ul>
               {review.accounts.map((account) => (
                 <li key={account.id}>
-                  Jellyfin {account.username} · Slot {account.slot} ·{' '}
+                  Jellyfin {account.username} · Account {account.slot} ·{' '}
                   {account.disabled ? 'Disabled' : 'Enabled'}
                   {account.pending ? ' · Pending access recovery' : ''}
                 </li>

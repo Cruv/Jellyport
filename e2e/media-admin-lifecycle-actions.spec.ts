@@ -50,15 +50,16 @@ test('daily sync, final live cutover and restore stay on the reviewed account', 
   };
 
   await page.goto('/#/migrate');
-  await page.getByRole('checkbox', { name: 'Use saved Emby snapshot', exact: true }).uncheck();
   await selected('river').check();
   await button('Preview migration (1)').click();
   const review = page.getByRole('dialog', { name: 'Review your migration' });
   await completeMigrationWizard(review);
   await review.getByRole('button', { name: 'Start migration' }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).click();
-  await expect(row).toContainText('Daily sync paused', { timeout: 12000 });
+  await expect(row).toContainText('Daily sync on', { timeout: 12000 });
   expect(servers.played['j-river']).toEqual(new Set(['1', '2']));
+  await action('Pause daily sync', 'pause');
+  await expect(row).toContainText('Daily sync paused');
   await action('Enable daily sync', 'enable');
   await expect(row).toContainText('Daily sync on');
   await page.reload();
@@ -78,6 +79,7 @@ test('daily sync, final live cutover and restore stay on the reviewed account', 
   expect(servers.played['j-river']).toEqual(new Set(['1', '2', '3']));
   expect(river.Policy).toEqual({ ...originalPolicy, IsDisabled: true });
   await expect(row).not.toContainText('Blocked');
+  await expect(row).toContainText('Done');
   await expect(button('Undo for river')).toBeVisible();
   await action('Re-enable Emby', 'undo');
   await expect(row).toContainText('Migrated');

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
 import { afterEach, expect, it, vi } from 'vitest';
+import { DemoClient } from '../server/demo.js';
 import { startCommunity, type Community } from './fixtures/community.js';
 
 let fixture: Community;
@@ -9,6 +10,7 @@ afterEach(async () => {
     await fixture?.close();
   } finally {
     vi.useRealTimers();
+    vi.restoreAllMocks();
   }
 });
 const waitFor = (check: () => void | Promise<void>, timeout = 7000) =>
@@ -107,8 +109,156 @@ async function install() {
     for (let i = 0; !gateway.traffic.lists && i < 40; i++) await pause(50);
     expect.soft(gateway.traffic.lists).toBeGreaterThan(0);
   }
-  return { ...f, request, enable, ids, positive: [ids.verified, ids.tos, ids.sloop] };
+  const connect = (active = true) => ({
+    discord_enabled: true,
+    discord_guild_id: ids.guild,
+    discord_bot_token: gateway.token,
+    discord_admin_role_id: ids.admin,
+    discord_application_id: ids.bot,
+    jellyfin_public_url: 'https://members.example.test/watch',
+    new_subscriber_source: 'mee6_roles',
+    auto_create_new_subscribers: active,
+    auto_provision: active,
+    auto_disable: active,
+    onboarding_roles: {
+      guild_id: ids.guild,
+      verified_role_id: ids.verified,
+      tos_role_id: ids.tos,
+      tiers: [
+        { tier_id: 'sloop', role_id: ids.sloop },
+        { tier_id: 'brigantine', role_id: ids.brigantine },
+        { tier_id: 'galleon', role_id: ids.galleon },
+      ],
+    },
+  });
+  return {
+    ...f,
+    request,
+    save,
+    connect,
+    enable,
+    ids,
+    positive: [ids.verified, ids.tos, ids.sloop],
+  };
 }
+it('atomically validates the proposed Discord connection and roles and delivers a working sign-in at the public URL', async () => {
+  const f = await install();
+  const draft = f.connect();
+  const original = await f.request('/api/settings');
+  await expect(f.save({ ...draft, discord_bot_token: randomUUID() })).rejects.toThrow(/token/i);
+  await expect(f.save({ ...draft, discord_application_id: f.ids.captain })).rejects.toThrow(
+    /Discord/i,
+  );
+  await expect(
+    f.save({
+      ...draft,
+      onboarding_roles: { ...draft.onboarding_roles, tos_role_id: f.ids.captain },
+    }),
+  ).rejects.toThrow(/role/i);
+  f.gateway.faults.administratorRole = f.ids.sloop;
+  await expect(f.save(draft)).rejects.toThrow(/non-administrator roles/);
+  f.gateway.faults.administratorRole = '';
+  expect(await f.request('/api/settings')).toEqual(original);
+  expect(f.gateway.traffic.connections).toBe(0);
+  await f.save(draft);
+  await waitFor(() => expect(f.gateway.traffic.lists).toBeGreaterThan(0));
+  const owner = f.gateway.join('firstmate', []);
+  f.gateway.update(owner, f.positive);
+  await waitFor(() => expect(f.gateway.messages).toHaveLength(1));
+  const message = f.gateway.messages[0]!;
+  expect(message.recipient).toBe(owner);
+  expect(message.content.includes(draft.jellyfin_public_url)).toBe(true);
+  expect(message.content.includes(f.jellyfinUrl)).toBe(false);
+  expect(await f.signIn(message)).toBe('firstmate');
+});
+
+it('delivers credentials without an internal or fabricated URL for a legacy setup and directs only the administrator to fix it', async () => {
+  const f = await install();
+  const draft = f.connect();
+  await f.save({ ...draft, jellyfin_public_url: '' });
+  await waitFor(() => expect(f.gateway.traffic.lists).toBeGreaterThan(0));
+  const owner = f.gateway.join('legacy', []);
+  f.gateway.update(owner, f.positive);
+  await waitFor(() => expect(f.gateway.messages).toHaveLength(1));
+  const message = f.gateway.messages[0]!;
+  expect(await f.signIn(message)).toBe('legacy');
+  expect(message.content.includes(f.jellyfinUrl)).toBe(false);
+  expect(/https?:|example\.|Settings/.test(message.content)).toBe(false);
+  const session = await (await fetch(f.url + '/api/session')).text();
+  expect(session).not.toContain(f.jellyfinUrl);
+  expect(session).not.toContain('example.');
+  const inbox = async () => (await f.request('/api/overview/inbox')).inbox;
+  const missing = expect.objectContaining({
+    id: 'member-address',
+    repair: 'discord',
+    attention: true,
+  });
+  expect(await inbox()).toContainEqual(missing);
+  await f.save({ jellyfin_public_url: draft.jellyfin_public_url });
+  expect(await inbox()).not.toContainEqual(missing);
+});
+
+it.each([true, false])(
+  'F-12 refuses an unpaid Discord member at review and submission for either name (automation %s)',
+  async (active) => {
+    const f = await install();
+    const owner = f.gateway.join('basicname', [f.ids.verified, f.ids.tos], { silent: true });
+    if (active) await f.enable();
+    else {
+      await f.save(f.connect(false));
+      await waitFor(() => expect(f.app.jellyport.bot.status().connected).toBe(true));
+    }
+    for (const body of [
+      { username: 'customname', discord_user_id: owner, expected_discord_username: 'basicname' },
+      { username: 'basicname', discord_user_id: owner },
+      { username: 'basicname', discord_user_id: owner, expected_discord_username: 'basicname' },
+    ])
+      for (const route of ['/api/accounts/review', '/api/accounts']) {
+        await expect(f.request(route, body)).rejects.toThrow(/400 .*@basicname.*paid tier/i);
+      }
+    expect(f.creates).toEqual([]);
+    expect(f.gateway.messages).toEqual([]);
+  },
+);
+
+it('F-12 refuses a member who cannot be verified again after review', async () => {
+  const f = await install();
+  await f.save(f.connect(false));
+  await waitFor(() => expect(f.app.jellyport.bot.status().connected).toBe(true));
+  const owner = f.gateway.join('mate', f.positive, { silent: true });
+  const fields = { username: 'mate', discord_user_id: owner };
+  expect((await f.request('/api/accounts/review', fields)).ready).toBe(true);
+  f.gateway.faults.unverifiable.add(owner);
+  await expect(f.request('/api/accounts', fields)).rejects.toThrow(/400 .*@mate/);
+  expect(f.creates).toEqual([]);
+  expect(f.gateway.messages).toEqual([]);
+});
+
+it('F-12 permits both names for eligible members with automatic onboarding turned off', async () => {
+  const f = await install();
+  const draft = f.connect(false);
+  await f.save(draft);
+  await waitFor(() => expect(f.app.jellyport.bot.status().connected).toBe(true));
+  for (const [member, username] of [
+    ['north', 'north'],
+    ['south', 'customname'],
+  ]) {
+    const owner = f.gateway.join(member, f.positive, { silent: true });
+    const fields = {
+      username,
+      discord_user_id: owner,
+      ...(member === username ? {} : { expected_discord_username: member }),
+    };
+    expect((await f.request('/api/accounts/review', fields)).ready).toBe(true);
+    const job = await f.request('/api/accounts', fields);
+    await waitFor(async () =>
+      expect((await f.request('/api/jobs/' + job.id)).status).toBe('completed'),
+    );
+    const message = f.gateway.messages.find((m) => m.recipient === owner)!;
+    expect(message.content.includes(draft.jellyfin_public_url)).toBe(true);
+    expect(await f.signIn(message)).toBe(username);
+  }
+});
 it('F-1 completes private sign-in for uncached members in any role order and ignores duplicates', async () => {
   const { gateway, enable, signIn, ids, positive, creates } = await install();
   const people = positive.map((missing, index) =>
@@ -202,6 +352,9 @@ it('F-2 bulk migration, disable and enable honor all six accounts of a Galleon h
       account_limit: 3,
     }),
   );
+  gateway.update(owner, [ids.sloop, ids.verified, ids.tos], true);
+  await request('/api/discord/role-review', { action: 'refresh', revision: '' });
+  expect(status()).toEqual([false, true, true, false, true, true]);
 });
 it('F-11 identifies a member with conflicting paid roles without creating or sending', async () => {
   const { gateway, enable, request, ids, positive, creates } = await install();
@@ -430,6 +583,11 @@ it('F-8 keeps verified history synced when Discord refuses a message and retries
     ),
   ).toMatchObject({ decision: 'accepted' });
   expect((await request(url + '/summary')).outcome_status).toBe('completed');
+  const users = await request('/api/users');
+  for (const name of ['sent1', 'refused1'])
+    expect(
+      users.emby.find((user: { Name: string }) => user.Name === name)?.migration,
+    ).toMatchObject({ state: 'migrated', catch_up: true });
   expect(gateway.messages).toHaveLength(2);
   gateway.refused.clear();
   const resend = () => request(url + '/resend', { username: row.username });
@@ -437,6 +595,9 @@ it('F-8 keeps verified history synced when Discord refuses a message and retries
     (await Promise.allSettled([resend(), resend()])).filter((r) => r.status === 'fulfilled'),
   ).toHaveLength(1);
   expect(gateway.messages).toHaveLength(3);
+  expect(
+    gateway.messages.every((message) => message.content.includes('https://watch.example.test')),
+  ).toBe(true);
   expect(await signIn(gateway.messages.at(-1)!)).toBe('refused1');
   expect(fixture.app.jellyport.store.credentialDeliveryIssues(6)).toHaveLength(0);
   expect((await request(url)).credential_availability.available).toBe(0);
@@ -475,3 +636,244 @@ it.each(['lost', 'claimed', 'changed', 'expired'] as const)(
     expect(gateway.messages).toHaveLength(1);
   },
 );
+
+const roleReview = '/api/discord/role-review';
+type Installation = Awaited<ReturnType<typeof install>>;
+const refreshRoles = (f: Installation) =>
+  f.request(roleReview, { action: 'refresh', revision: '' });
+async function activeHousehold(f: Installation, name: string) {
+  const id = f.gateway.join(name, []);
+  f.gateway.update(id, [f.ids.verified, f.ids.tos, f.ids.galleon]);
+  await waitFor(async () =>
+    expect((await f.request('/api/subscriptions')).events).toContainEqual(
+      expect.objectContaining({ discord_user_id: id, action: 'subscribe', status: 'applied' }),
+    ),
+  );
+  return id;
+}
+
+it('F-3 retries a failed read before expiry after a complete, verified refresh', async () => {
+  const f = await install();
+  await f.enable();
+  const id = await activeHousehold(f, 'beforefail');
+  const signIns = () => Promise.all(f.gateway.messages.map(f.signIn));
+  f.gateway.faults.unverifiable.add(id);
+  f.gateway.update(id, [], true);
+  await refreshRoles(f);
+  expect(await signIns()).toEqual(['beforefail', 'beforefail_2', 'beforefail_3']);
+  expect((await f.request('/api/subscriptions')).events).toContainEqual(
+    expect.objectContaining({
+      username: 'beforefail',
+      status: 'failed',
+      action: 'expire',
+      role_review_action: 'refresh',
+    }),
+  );
+  f.gateway.faults.unverifiable.clear();
+  await refreshRoles(f);
+  await refreshRoles(f);
+  expect(await signIns()).toEqual([null, null, null]);
+  expect((await f.request('/api/subscriptions')).events).toContainEqual(
+    expect.objectContaining({ username: 'beforefail', status: 'applied', action: 'expire' }),
+  );
+});
+
+it('F-3 never automatically retries an attempted but unconfirmed change', async () => {
+  const f = await install();
+  await f.enable();
+  const id = await activeHousehold(f, 'uncertain');
+  const write = vi
+    .spyOn(DemoClient.prototype, 'setPolicy')
+    .mockRejectedValueOnce(new Error('Response lost'));
+  f.gateway.update(id, f.positive, true);
+  await refreshRoles(f);
+  await refreshRoles(f);
+  expect(write).toHaveBeenCalledOnce();
+  expect((await f.request('/api/subscriptions')).events).toContainEqual(
+    expect.objectContaining({
+      username: 'uncertain',
+      status: 'failed',
+      error: expect.stringMatching(/uncertain_2.*review/i),
+      role_review_action: 'member',
+    }),
+  );
+  const member = (await f.request('/api/memberships')).memberships[0];
+  expect(member.links[1].pending_disabled).toBe(1);
+});
+
+it('F-3 rechecks the current tier at the write boundary after media reads', async () => {
+  const f = await install();
+  await f.enable();
+  const id = await activeHousehold(f, 'renewed');
+  const read = DemoClient.prototype.user;
+  const write = vi.spyOn(DemoClient.prototype, 'setPolicy');
+  vi.spyOn(DemoClient.prototype, 'user').mockImplementationOnce(async function (
+    this: DemoClient,
+    user: string,
+  ) {
+    f.gateway.update(id, [f.ids.galleon, f.ids.verified, f.ids.tos], true);
+    return read.call(this, user);
+  });
+  f.gateway.update(id, f.positive, true);
+  await refreshRoles(f);
+  expect(write).not.toHaveBeenCalled();
+  expect(await Promise.all(f.gateway.messages.map(f.signIn))).toEqual([
+    'renewed',
+    'renewed_2',
+    'renewed_3',
+  ]);
+  expect((await f.request('/api/memberships')).memberships[0].tier_id).toBe('galleon');
+});
+
+it('F-3 honors explicit Discord exceptions on a downgrade and expiry', async () => {
+  const f = await install();
+  await f.enable();
+  const id = await activeHousehold(f, 'excepted');
+  const snapshot = await f.request('/api/identity-review');
+  await f.request('/api/identity-review/apply', {
+    revision: snapshot.revision,
+    selections: [
+      {
+        row_id: 'discord:' + id,
+        discord_user_id: id,
+        stripe_customer_ids: [],
+        accounts: [],
+        exception: { kind: 'approved', note: 'Synthetic exception' },
+      },
+    ],
+  });
+  for (const roles of [f.positive, []]) {
+    f.gateway.update(id, roles, true);
+    await refreshRoles(f);
+    expect(await Promise.all(f.gateway.messages.map(f.signIn))).toEqual([
+      'excepted',
+      'excepted_2',
+      'excepted_3',
+    ]);
+  }
+});
+
+it('F-2 and F-3 disable only the slots excluded by a verified downgrade, naming both', async () => {
+  const f = await install();
+  await f.enable();
+  const id = await activeHousehold(f, 'downgraded');
+  f.gateway.update(id, f.positive, true);
+  await refreshRoles(f);
+  await refreshRoles(f);
+  expect(await Promise.all(f.gateway.messages.map(f.signIn))).toEqual(['downgraded', null, null]);
+  expect((await f.request('/api/memberships')).memberships).toContainEqual(
+    expect.objectContaining({
+      discord_user_id: id,
+      active: true,
+      tier_id: 'sloop',
+      account_limit: 1,
+    }),
+  );
+  expect((await f.request('/api/subscriptions')).events).toContainEqual(
+    expect.objectContaining({
+      username: 'downgraded',
+      status: 'applied',
+      result: expect.stringMatching(/downgraded_2.*downgraded_3/),
+    }),
+  );
+});
+
+it('F-3 holds correlated tier losses, then excludes Family and already disabled accounts', async () => {
+  const f = await install();
+  await f.enable();
+  const a = await activeHousehold(f, 'north');
+  const b = await activeHousehold(f, 'south');
+  const family = f.media.users.jellyfin.find((row) => row.Name === 'north_2')!;
+  const manual = f.media.users.jellyfin.find((row) => row.Name === 'south_3')!;
+  await f.request('/api/account-profiles', {
+    kind: 'jellyfin',
+    user_id: family.Id,
+    family: true,
+    owner_name: '',
+    notes: '',
+    expected_revision: '',
+  });
+  manual.Policy!.IsDisabled = true;
+  f.gateway.update(a, f.positive, true);
+  f.gateway.update(b, f.positive, true);
+  const { disable } = await refreshRoles(f);
+  expect(disable.members.map((m: { username: string }) => m.username).sort()).toEqual([
+    'north',
+    'south',
+  ]);
+  const signIns = () => Promise.all(f.gateway.messages.map(f.signIn));
+  expect(await signIns()).toEqual(['north', 'north_2', 'north_3', 'south', 'south_2', null]);
+  f.gateway.update(b, [f.ids.brigantine, f.ids.verified, f.ids.tos], true);
+  await expect(
+    f.request(roleReview, { action: 'disable', revision: disable.revision }),
+  ).rejects.toThrow(/changed|refresh/i);
+  expect(await signIns()).toEqual(['north', 'north_2', 'north_3', 'south', 'south_2', null]);
+  f.gateway.update(b, f.positive, true);
+  const current = await refreshRoles(f);
+  await f.request(roleReview, { action: 'disable', revision: current.disable.revision });
+  expect(await signIns()).toEqual(['north', 'north_2', null, 'south', null, null]);
+  const households = (await f.request('/api/memberships')).memberships;
+  for (const [id, disabled] of [
+    [a, [0, 0, 1]],
+    [b, [0, 1, 0]],
+  ]) {
+    const member = households.find((m: { discord_user_id: string }) => m.discord_user_id === id);
+    expect(
+      member.links.map((item: { disabled_by_jellyport: number }) => item.disabled_by_jellyport),
+    ).toEqual(disabled);
+  }
+});
+
+it('F-9 never assigns an exact Discord username to another household suffix on an incomplete roster', async () => {
+  const f = await install();
+  const first = f.gateway.join('home', [f.ids.verified, f.ids.tos, f.ids.galleon], {
+    silent: true,
+  });
+  const second = f.gateway.join('home_2', f.positive, { silent: true });
+  const Name = 'home_2',
+    Id = 'e-home_2';
+  f.media.users.emby.push({
+    Id,
+    Name,
+    Policy: { IsAdministrator: false, IsDisabled: false, EnableAllFolders: true },
+  });
+  f.media.played[Id] = new Set(['1', '2']);
+  await f.enable();
+  const path = '/api/migrations/plan';
+  const full = await f.request(path);
+  const row = (plan: typeof full) =>
+    plan.rows.find((item: { source_username: string }) => item.source_username === Name);
+  expect(row(full).owner).toMatchObject({ id: second, slot: 1 });
+  f.gateway.faults.incompleteRoster = true;
+  const partial = await f.request(path);
+  expect(row(partial).owner?.id).not.toBe(first);
+  await expect(f.request(path, { action: 'bulk', revision: full.revision })).rejects.toThrow(
+    /changed|refresh|incomplete/i,
+  );
+  expect(f.gateway.messages).toHaveLength(0);
+  expect(f.creates).toHaveLength(0);
+});
+
+it('F-11 protects a second paid member’s exact name from another household’s numbered slot', async () => {
+  const f = await install();
+  await f.enable();
+  const a = f.gateway.join('party', []);
+  const b = f.gateway.join('party_2', []);
+  f.gateway.update(a, [f.ids.verified, f.ids.tos, f.ids.galleon]);
+  f.gateway.update(b, f.positive);
+  await waitFor(async () =>
+    expect((await f.request('/api/subscriptions')).events).toContainEqual(
+      expect.objectContaining({
+        username: 'party',
+        status: 'failed',
+        error: expect.stringContaining('party_2'),
+      }),
+    ),
+  );
+  await waitFor(() => expect(f.gateway.messages.some((m) => m.recipient === b)).toBe(true));
+  const messages = await Promise.all(
+    f.gateway.messages.map(async (m) => ({ id: m.recipient, name: await f.signIn(m) })),
+  );
+  expect(messages.filter(({ name }) => name === 'party_2')).toEqual([{ id: b, name: 'party_2' }]);
+  expect(f.creates.filter((name) => name === 'party_2')).toHaveLength(1);
+});

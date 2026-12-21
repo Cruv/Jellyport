@@ -1,3 +1,4 @@
+import { DEFAULT_MEMBERSHIP_TIERS } from './memberships.js';
 import type { Service } from './service.js';
 import type { MediaKind } from './media.js';
 import type { StripeIntegration } from './stripe-integration.js';
@@ -20,6 +21,7 @@ export interface HouseholdAccount {
 export function household(service: Service, stripe: StripeIntegration, discordId: string) {
   const { store, memberships, mappings, mediaOwnerships } = service;
   const settings = store.settings();
+  const tiers = settings.membership_tiers ?? DEFAULT_MEMBERSHIP_TIERS;
   const membership = memberships.get(discordId, settings);
   const approved = mediaOwnerships.forOwner(discordId, settings);
   const accountMappings = mappings.getAllForDiscord(discordId, settings);
@@ -164,9 +166,7 @@ export function household(service: Service, stripe: StripeIntegration, discordId
       ? {
           access_mode: membership.access_mode,
           active: membership.active !== false,
-          tier:
-            settings.membership_tiers?.find((tier) => tier.id === membership.tier_id)?.name ??
-            membership.tier_id,
+          tier: tiers.find((tier) => tier.id === membership.tier_id)?.name ?? 'Subscription',
           account_limit: membership.account_limit,
           provision_jellyfin: membership.provision_jellyfin !== false,
         }
@@ -178,7 +178,10 @@ export function household(service: Service, stripe: StripeIntegration, discordId
       customer_count: billing.customer_count,
       last_sync: billing.last_sync,
       complete: billing.complete,
-      subscriptions: billing.subscriptions,
+      subscriptions: billing.subscriptions.map((subscription) => ({
+        ...subscription,
+        tier_name: tiers.find((tier) => tier.id === subscription.tier_id)?.name ?? null,
+      })),
       invoice: authority === 'current' ? billing.invoice : null,
     },
   };

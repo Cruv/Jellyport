@@ -36,7 +36,6 @@ test('migration state follows the exact source through progress, reload and the 
   await expect(alex).toContainText('Never synced');
   await expect(row('river')).toContainText('Username match');
   await expect(row('river')).toContainText('Never synced');
-  await page.getByRole('checkbox', { name: 'Use saved Emby snapshot', exact: true }).uncheck();
   await alex.getByRole('checkbox').check();
   await page.getByRole('button', { name: 'Preview migration (1)' }).click();
   const review = page.getByRole('dialog', { name: 'Review your migration' });
@@ -83,7 +82,7 @@ test('migration state follows the exact source through progress, reload and the 
   await page.goto('/#/memberships/accounts/list');
   await page.getByRole('button', { name: 'Open household timeline for crew_owner' }).click();
   const timeline = page.getByRole('dialog', { name: 'Household timeline for crew_owner' });
-  const slot = timeline.getByRole('region', { name: 'Slot 1' });
+  const slot = timeline.getByRole('region', { name: 'Account 1' });
   await expect(slot).toContainText('Family');
   await expect(slot).toContainText('Emby · alex');
   await expect(slot).toContainText('Jellyfin · alex');

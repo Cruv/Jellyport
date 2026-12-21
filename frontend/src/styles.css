@@ -3864,6 +3864,32 @@ progress.progress-track::-moz-progress-bar {
 .migration-table :is(.plan-proposal, .plan-decision) small {
   grid-column: 1;
 }
+@media (max-width: 700px), (max-width: 1100px) and (pointer: coarse) {
+  .migration-table:has(.plan-decision) tr {
+    padding: 10px 12px;
+  }
+  .migration-table:has(.plan-decision) td[data-label]:not(.check-col) {
+    padding: 3px 0;
+    gap: 4px;
+  }
+  .migration-table:has(.plan-decision) td[data-label]:not([data-label='Username']) {
+    grid-template-columns: 70px minmax(0, 1fr);
+  }
+  .migration-table .plan-proposal,
+  .migration-table .plan-decision {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 8px;
+  }
+  .migration-table .plan-proposal span,
+  .migration-table .plan-decision .button-row {
+    flex-basis: 100%;
+  }
+  .migration-table .plan-decision .button-row {
+    justify-content: flex-start;
+  }
+}
 @media (max-width: 700px), (pointer: coarse) {
   .plan-decision .button-row {
     gap: 4px;

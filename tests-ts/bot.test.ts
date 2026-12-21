@@ -123,6 +123,7 @@ async function fixture(extra: Partial<Settings> = {}) {
   const admin = member('11', 'server_admin', { roles: ['99'] });
   const recipient = member();
   const guild = {
+    memberCount: 1,
     id: '123',
     ownerId: '777',
     available: true,
@@ -1185,6 +1186,7 @@ describe('Explicit complete Discord identity roster', () => {
 
   it('includes human members regardless of subscription roles and exposes only review fields', async () => {
     const { manager, guild, recipient } = await fixture({ discord_role_events: true });
+    guild.memberCount = 3;
     const free = member('23', 'non_media_member', {
       roles: [],
       displayName: 'Social only',
@@ -1227,8 +1229,21 @@ describe('Explicit complete Discord identity roster', () => {
     expect(guild.members.fetch).not.toHaveBeenCalled();
   });
 
+  it('rejects a shortened list and guild count drift while resolving owner names', async () => {
+    const { manager, guild, recipient } = await fixture({ discord_role_events: true });
+    guild.memberCount = 2;
+    await expect(manager.listIdentityMembers()).rejects.toThrow('No complete roster was adopted');
+    guild.memberCount = 1;
+    guild.members.list.mockImplementationOnce(async () => {
+      guild.memberCount = 2;
+      return new Collection([['22', recipient]]);
+    });
+    await expect(manager.listIdentityMembers()).rejects.toThrow('No complete roster was adopted');
+  });
+
   it('shares a concurrent refresh and serially advances the documented highest-ID cursor', async () => {
     const { manager, guild } = await fixture({ discord_role_events: true });
+    guild.memberCount = 1001;
     const page = new Collection(
       Array.from({ length: 1000 }, (_, index) => {
         const item = member(String(index + 1000), `user${index}`, { roles: [] });
@@ -1259,6 +1274,7 @@ describe('Explicit complete Discord identity roster', () => {
     'caps retained rows and requests and reports completeness at exactly 10,000 members (%s)',
     async (more) => {
       const { manager, guild } = await fixture({ discord_role_events: true });
+      guild.memberCount = more ? 10001 : 10000;
       for (let pageIndex = 0; pageIndex < 10; pageIndex++) {
         guild.members.list.mockResolvedValueOnce(
           new Collection(

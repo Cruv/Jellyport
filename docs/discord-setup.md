@@ -16,13 +16,18 @@ For paid signups, see [private onboarding with MEE6 tier roles](discord-onboardi
    installation in Discord and then select **Refresh Discord choices** in
    Jellyport. An installation through the Developer Portal uses **Guild Install**
    with the `bot` and `applications.commands` scopes.
-4. Choose the **Discord server**. The **Authorized admin role** and **Active
-   membership role** are optional. If using announcements, expand **Trusted
-   subscription announcements** to select the channel and bot.
-5. On the checklist, select **Connect Discord**. In Settings, enable Discord
-   and save changes. Jellyport registers commands in the selected server.
-   When changing the server or subscriber role, review the affected members
-   and accounts before confirming the change.
+4. Choose the **Discord server**. For MEE6, review **Verified Crewmember**,
+   **Blackbeard ToS** and each paid tier on this screen. Jellyport preselects
+   matching role names. Select any missing roles and enter the member-facing
+   Jellyfin address if prompted.
+5. Enable **Create Jellyfin accounts and DM login details** for automatic
+   onboarding. Enable **Automatically disable expired memberships** if you
+   also want role loss to disable household access. On the first migration
+   checklist, choose **Connect Discord**. In Settings, save changes.
+6. In **Memberships**, approve any members who already qualify together.
+   New qualifying members then receive their login details automatically.
+   When changing servers, review the affected members and accounts before
+   confirming the change.
 
 The picker reads server details without saving the draft token or changing
 roles. If two choices share a name, use their displayed IDs to tell them apart.
@@ -34,7 +39,7 @@ The generated invite requests View Channels, Send Messages, and Read Message His
 
 Every command checks the configured server and requires either the invoking member's Administrator guild permission or the configured admin role. Commands in DMs and other servers are rejected. Default Discord command visibility is Administrator-only. If you configure a separate admin role, also grant it command access through Discord's server Integrations settings; this UI grant does not bypass Jellyport's runtime authorization.
 
-Choose the optional membership role to require subscription-managed recipients to hold your MEE6-managed active subscriber role. Membership is fetched afresh before provisioning and before sending credentials. Saved complimentary members do not need the subscriber role. Bot accounts cannot receive credentials. Recipients must currently belong to the configured server for bot commands and credential delivery, including complimentary recipients.
+MEE6 onboarding uses the paid tier, Verified Crewmember and Blackbeard ToS roles. A separate active membership role is optional for legacy setups. Jellyport checks membership before creating accounts and before sending credentials. Complimentary members are exempt from paid role checks. Recipients must be human members of the configured server.
 
 ```text
 /jellyport create user:@jlogan35
@@ -157,10 +162,10 @@ Jellyport does not query MEE6 billing, determine paid-through dates, or recover 
 
 ## New-subscriber Jellyfin onboarding
 
-This optional policy supports a gradual cutover: future subscribers start on Jellyfin while legacy Emby users choose when to migrate. It defaults off, including when upgrading.
+For MEE6 paid roles, follow the [connection steps](#create-and-invite-the-bot) above. The following instructions apply to the optional trusted-message and Stripe workflows.
 
 1. Configure the default Jellyfin account role or legacy template, public Jellyfin sign-in URL, naming formats and welcome message. Check the membership tiers. For the trusted-message source, also check exact announced plan names.
-2. Under **Settings → Automation → Membership automation**, choose the subscription authority. For trusted messages, enable **Watch trusted subscription messages** and choose the announcing bot and channel. For Stripe, complete [billing automation setup](stripe-automation.md); announcement messages and MEE6 are optional.
+2. Under **Settings → Discord → Connection**, choose the subscription authority. For trusted messages, open **Settings → Automation → Automation rules** and enable **Watch trusted subscription messages** and choose the announcing bot and channel. For Stripe, complete [billing automation setup](stripe-automation.md); announcement messages and MEE6 are optional.
 3. Enable **Create Jellyfin accounts for new subscribers** and **Automatically provision subscribed members**, then save. The two switches are independent; leaving automatic provisioning off pauses account creation.
 
 Saving the new-subscriber switch establishes a private activation cutoff. With the trusted-message authority, only a human who joined this Discord server after that cutoff and receives a fresh trusted MEE6 subscribe message with an exact configured tier can be enrolled automatically. The message must be no older than ten minutes and must have been emitted after activation; missing timestamps, old messages, unknown plans, role-only changes and startup reconciliation do not authorize first-time account creation. This intentionally leaves people already in Discord on the manual path, including legacy Emby owners whose simplified usernames have not yet been linked. For someone already in Discord who is now ready for Jellyfin, enable their provisioning policy under **Memberships → Accounts & access** and review the account changes.
@@ -179,9 +184,9 @@ Discord IDs are the durable link; usernames can change. Lifecycle actions keep u
 
 ## Complimentary members and accounts without Discord
 
-Use **Memberships → Accounts & access → Access policy → Complimentary · admin managed** for non-paying Discord members. Select them using the server member search and choose an allowance of 1–3 accounts. They do not need the configured active subscriber role. Complimentary media access is never revoked by MEE6 cancellation, subscription expiry, a missing paid role, or departure from Discord; only administrator-controlled account actions change it. A current guild membership is still required to deliver credentials or perform bot commands for that recipient.
+Use **Memberships → Accounts & access → Membership type → Complimentary · admin managed** for non-paying Discord members. Select them using the server member search and choose an allowance of 1–3 accounts. They do not need the configured active subscriber role. Complimentary media access is never revoked by MEE6 cancellation, subscription expiry, a missing paid role, or departure from Discord. Only an administrator can change it. A current guild membership is still required to deliver credentials or perform bot commands for that recipient.
 
-**Save access policy** records the billing exemption and allowance without making media account changes. New memberships default to **Enable Jellyfin account provisioning** off; leave it off for Emby-only or non-media members. Enable it explicitly and review account changes when the member is ready for Jellyfin. This policy covers the Discord owner's whole allowance; use the separate per-account Family flag when only one account should be exempt. **Review membership update** separately reviews account names, migrations or creations, restored slots, and eligible extras to disable. Confirmation saves the selected policy and queues the reviewed account changes. Do not use a paid tier to represent a complimentary member.
+**Save membership only** records the billing exemption and allowance without making media account changes. New memberships default to **Create missing Jellyfin accounts** off. Leave it off for Emby-only members. Enable it explicitly and review account changes when the member is ready for Jellyfin. This setting applies to the whole household. Select **Family** on an individual account for an exception. **Review membership update** separately reviews account names, migrations or creations, restored accounts, and eligible extras to disable. Confirmation saves the selected policy and queues the reviewed account changes. Do not use a paid tier to represent a complimentary member.
 
 Open **Memberships → Accounts & access → Timeline** on a saved membership to see its owner, entitlement, confirmed Emby and Jellyfin accounts, linked Stripe inventory, and recent operations. The member editor also opens the timeline for the selected owner. Invoice-backed paid-through dates show when the evidence was observed. Confirmed manual access changes are recorded from this release forward. Job links open the saved Activity report while it remains available.
 

@@ -1,6 +1,11 @@
 import { currentRoleReview, scanRoles } from './role-reconciliation.js';
 import type { CreateAccountInput as AccountRequest } from './account-creation.js';
-import { registerLifecycle, reconcileLifecycle, cutoverProgress, finalizingCutover } from './lifecycle-actions.js';
+import {
+  registerLifecycle,
+  reconcileLifecycle,
+  cutoverProgress,
+  finalizingCutover,
+} from './lifecycle-actions.js';
 import { scheduleCatchUp } from './catch-up.js';
 import { verifyEmbyEdit } from './media-server-identity.js';
 import { migrationActions, remainingMigrationIds } from './job-outcome.js';
@@ -14,7 +19,7 @@ import cookie from '@fastify/cookie';
 import staticFiles from '@fastify/static';
 import { registerUserMappingRoutes } from './user-mappings.js';
 import { registerDiscordMemberRoutes } from './discord-members.js';
-import { registerDiscordSetup } from './setup-discord.js';
+import { registerDiscordSetup, verifyProposedDiscord } from './setup-discord.js';
 import { registerAccountRoleRoutes } from './account-roles.js';
 import { registerStripeRoutes } from './stripe-routes.js';
 import {
@@ -90,8 +95,9 @@ const buildRevision = (() => {
     return undefined;
   }
 })();
+// WebKit injects "text-overflow:inherit" on native selects. Allow just that declaration.
 const CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+  "default-src 'self'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-hashes' 'sha256-3oFxofzq3N//6J8H86e9ul4WT2OkJrtonB66gn/TLJw='; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 interface Session {
   address: string;
   authenticated: boolean;
@@ -391,6 +397,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     if (value.authenticated) store.discardSessionCredentialReceipts(sid);
     previews.cancelOwner(sid);
     cloneReviews.cancelOwner(sid);
+    organization.cancelOwner(sid);
     workflowReviews.cancelOwner(sid);
     householdAccessReviews.cancelOwner(sid);
     priceReviews.cancelOwner(sid);
@@ -1240,9 +1247,17 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
       let verifiedEmbyId: string | undefined;
       const verifyEmby =
         previous.emby_url !== settings.emby_url || previous.emby_api_key !== settings.emby_api_key;
+      const proposedDiscord =
+        !service.demo &&
+        settings.discord_enabled &&
+        (!previous.discord_enabled ||
+          previous.discord_guild_id !== settings.discord_guild_id ||
+          previous.discord_bot_token !== settings.discord_bot_token ||
+          previous.discord_application_id !== settings.discord_application_id);
       const verifyRoles =
         settings.onboarding_roles &&
-        (!isDeepStrictEqual(previous.onboarding_roles, settings.onboarding_roles) ||
+        (proposedDiscord ||
+          !isDeepStrictEqual(previous.onboarding_roles, settings.onboarding_roles) ||
           (settings.new_subscriber_source === 'mee6_roles' &&
             (previous.new_subscriber_source !== 'mee6_roles' ||
               (!previous.auto_provision && settings.auto_provision) ||
@@ -1258,6 +1273,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
         if (verifyRoles) {
           dependencies.push(
             'discord_enabled',
+            'discord_application_id',
             'discord_guild_id',
             'discord_bot_token',
             'discord_member_role_id',
@@ -1269,7 +1285,20 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
             'membership_tiers',
             'new_subscriber_source',
           );
-          const options = await readOnboardingRoles(service, AbortSignal.timeout(20_000));
+          const signal = AbortSignal.timeout(20_000);
+          const options = proposedDiscord
+            ? await verifyProposedDiscord(settings, {
+                signal,
+                guard: () => {
+                  if (
+                    !original ||
+                    session(request) !== original ||
+                    !isDeepStrictEqual(binding, store.authState())
+                  )
+                    throw new JellyfinAuthError('Session ended. Reload the page.', 401);
+                },
+              })
+            : await readOnboardingRoles(service, signal);
           if (
             options.guild_id !== settings.discord_guild_id ||
             onboardingRoleIds(settings).some((id) => !options.roles.some((role) => role.id === id))
@@ -1392,15 +1421,19 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     });
     return {
       emby: users.emby.map((user) => {
-        const record=roster?.get(user.Id);
-        const migration={
-          ...publicLifecycle(record,user.Name),
-          ...(record?.source.username===user.Name && record.last_job_id?{last_job_id:record.last_job_id}:{}),
+        const record = roster?.get(user.Id);
+        const migration = {
+          ...publicLifecycle(record, user.Name),
+          ...(record?.source.username === user.Name && record.last_job_id
+            ? { last_job_id: record.last_job_id }
+            : {}),
         };
         return {
           ...summary(user),
-          migration: record?.source.username===user.Name && finalizingCutover(service,record.last_job_id)
-            ? {...migration,pending_cutover_sync:true} : migration,
+          migration:
+            record?.source.username === user.Name && finalizingCutover(service, record.last_job_id)
+              ? { ...migration, pending_cutover_sync: true }
+              : migration,
         };
       }),
       jellyfin: users.jellyfin.map(summary),
@@ -2456,7 +2489,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     }),
   );
   app.get('/api/jobs/live', async () => ({
-    cutover:cutoverProgress(service),
+    cutover: cutoverProgress(service),
     active: store.jobSummaries({ status: 'active', limit: 12 }).jobs,
     active_count: store.activeJobCount(),
     recent: store.jobSummaries({ limit: 6 }).jobs,
@@ -2627,8 +2660,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
       stripe_price_review_revision: _privateReviewRevision,
       discord_authority: _authority,
       role_expiry_revision: _roleExpiry,
+      role_access_attempted: attempted,
       ...summary
     } = event;
+    if (event.source === 'mee6_roles' && event.status === 'failed' && attempted !== undefined)
+      return { ...summary, role_review_action: attempted ? 'member' : 'refresh' };
     return summary;
   };
   app.get('/api/subscriptions', async () => ({
@@ -2878,7 +2914,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
   );
   app.get('/api/user-directory', async () => organization.directory());
   app.get('/api/discord/tag-roles', async () => organization.listTagRoles());
-  app.post('/api/discord/tags/preview', async () => organization.preview());
+  app.post('/api/discord/tags/preview', async (request) =>
+    organization.preview(request.cookies[COOKIE]!, workflowGuard(request, previewContext())),
+  );
   app.post<{ Body: { token: string } }>(
     '/api/discord/tags/apply',
     {
@@ -2891,7 +2929,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
         },
       },
     },
-    async (request) => organization.apply(request.body.token),
+    async (request) =>
+      organization.apply(
+        request.body.token,
+        request.cookies[COOKIE]!,
+        workflowGuard(request, previewContext()),
+      ),
   );
   app.post<{
     Body: { discord_user_id: string; jellyfin_user_id: string; membership_slot?: number };

@@ -281,13 +281,18 @@ export async function scheduleCatchUp(service: Service): Promise<void> {
     // since the page was read, and reserve the retry interval before any reads.
     if (!isDeepStrictEqual(readLifecycle(store, record.source), record)) continue;
     const attempt = { ...record, last_attempt_at: new Date().toISOString() };
-    saveLifecycle(store, attempt);
+    let current = false;
     try {
-      if (attempt.catch_up_owner === catchUpProof(service, attempt))
-        await catchUp(service, [attempt], () => {});
+      current = attempt.catch_up_owner === catchUpProof(service, attempt);
     } catch (error) {
       if (!(error instanceof ServiceError)) throw error;
     }
+    // Keep the original proof for retries. Never silently replace it with a
+    // different account pair, even when both owners changed together.
+    if (current) delete attempt.catch_up_blocked;
+    else attempt.catch_up_blocked = true;
+    saveLifecycle(store, attempt);
+    if (current) await catchUp(service, [attempt], () => {});
     if (++attempts === admissionLimit) return;
   }
   if (rows.length < scanLimit) cursors.delete(service);

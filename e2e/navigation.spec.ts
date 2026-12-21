@@ -245,7 +245,7 @@ test('legacy subscription bookmarks join the membership workspace and keep Jelly
   await page.getByRole('tab', { name: 'Accounts & access', exact: true }).click();
   await page.getByRole('tab', { name: 'Add member', exact: true }).click();
   await expect(
-    page.getByRole('checkbox', { name: 'Enable Jellyfin account provisioning' }),
+    page.getByRole('checkbox', { name: 'Create missing Jellyfin accounts' }),
   ).not.toBeChecked();
   await expect(
     page.getByRole('button', { name: 'Review membership update', exact: true }),

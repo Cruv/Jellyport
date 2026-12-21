@@ -70,11 +70,12 @@ export const test = base.extend<{
   },
 });
 
-export async function pairAndSignIn(page: Page) {
+export async function pairAndSignIn(page: Page, memberAddress?: string) {
   await page.goto('/');
   await page.getByLabel('Jellyfin server URL').fill('http://jellyfin.example.invalid');
   await page.getByLabel('Jellyfin API key').fill('synthetic-jellyfin-key');
   await page.getByRole('button', { name: 'Connect Jellyfin' }).click();
+  if (memberAddress) await page.getByLabel(/Public sign-in URL/).fill(memberAddress);
   await page.getByRole('button', { name: 'Continue to sign-in' }).click();
   await page.getByLabel('Jellyfin username').fill('admin');
   await page.getByLabel('Jellyfin password').fill('synthetic-password');

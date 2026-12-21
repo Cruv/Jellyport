@@ -99,7 +99,7 @@ function HouseholdAccessWarning({
             <strong>
               {serverName(account.kind)}: {account.username}
             </strong>{' '}
-            · Slot {account.slot}
+            · Account {account.slot}
             {account.exclusion && ` · ${exclusionReasons[account.exclusion]}`}
           </li>
         ))}
@@ -109,15 +109,17 @@ function HouseholdAccessWarning({
   return (
     <Modal
       title={
-        limited
-          ? 'Subscription account limit'
-          : inactive
-            ? 'Subscription inactive'
-            : 'Protected accounts'
+        plan.disabled
+          ? 'Disable household access?'
+          : limited
+            ? 'Subscription account limit'
+            : inactive
+              ? 'Subscription inactive'
+              : 'Protected accounts'
       }
       description={
         limited
-          ? `The current tier includes ${plan.account_limit} ${plan.account_limit === 1 ? 'slot' : 'slots'}.`
+          ? `The current tier includes ${plan.account_limit} ${plan.account_limit === 1 ? 'account' : 'accounts'}.`
           : undefined
       }
       close={close}
@@ -129,7 +131,7 @@ function HouseholdAccessWarning({
           </button>
           {eligible.length > 0 && (
             <button className="btn btn-primary" type="button" disabled={busy} onClick={apply}>
-              {busy ? 'Updating…' : `${plan.disabled ? 'Disable' : 'Enable'} eligible accounts`}
+              {busy ? 'Updating…' : plan.disabled ? 'Confirm disable' : 'Enable eligible accounts'}
             </button>
           )}
         </>
@@ -457,7 +459,11 @@ export default function UserDirectoryPage({
           clearWorkspace();
           return;
         }
-        if (!plan.accounts.length || plan.accounts.some((account) => !account.eligible)) {
+        if (
+          plan.disabled ||
+          !plan.accounts.length ||
+          plan.accounts.some((account) => !account.eligible)
+        ) {
           setHouseholdAccessPlan(plan);
           return;
         }
@@ -813,7 +819,7 @@ export default function UserDirectoryPage({
               hidden={!advanced}
             >
               <div className="field">
-                <label htmlFor="directory-access">Access policy</label>
+                <label htmlFor="directory-access">Membership type</label>
                 <select
                   id="directory-access"
                   value={access}

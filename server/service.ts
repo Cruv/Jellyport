@@ -26,7 +26,7 @@ import {
 import { migrationAccess } from './migration-entitlement.js';
 import { initialMigrationMembers } from './migration-plan.js';
 import { readPaidOwner, recordPaidTier } from './mee6-membership.js';
-import { assertCatchUpOwner } from './catch-up.js';
+import { assertCatchUpOwner, catchUpProof } from './catch-up.js';
 import {
   carryMigrationFamily,
   confirmMigrationSuggestions,
@@ -413,6 +413,7 @@ export interface Job {
 }
 export interface SubscriptionEvent {
   role_expiry_revision?: string;
+  role_access_attempted?: boolean;
   stripe_entitlement?: StripeEntitlementFact;
   stripe_expiry_deferred?: true;
   stripe_price_review_required?: true;
@@ -1026,7 +1027,11 @@ export class Service {
           });
         } catch (error) {
           if (!(error instanceof MediaError || error instanceof ServiceError)) throw error;
-          result.error = `Unable to authenticate to ${kind === 'emby' ? 'Emby' : 'Jellyfin'}. Check URL, API key and network access.`;
+          const name = kind === 'emby' ? 'Emby' : 'Jellyfin';
+          result.error =
+            error instanceof MediaError && [401, 403].includes(error.statusCode ?? 0)
+              ? name + ' rejected the API key. Update it in Settings.'
+              : 'Could not reach ' + name + '. Check the server connection in Settings.';
         }
       return { connection: result, count };
     };
@@ -2005,11 +2010,10 @@ export class Service {
     };
     validateCloneInput(input);
     if (
-      Date.parse(reviewed.review.expires_at) <= Date.now() ||
       reviewed.source.source_user_id !== input.source_user_id ||
       reviewed.source.source_username !== input.expected_source_username
     )
-      throw new ServiceError('This account clone review expired. Prepare a new review.');
+      throw new ServiceError('The source account changed. Prepare a new review.');
     const settings = this.store.settings();
     await this.withClient(settings, 'jellyfin', async (client) => {
       const fresh = await this.reviewedCloneSource(client, reviewed.source, settings);
@@ -2499,12 +2503,14 @@ export class Service {
       ...(paid !== undefined ? { paid_owner: paid } : {}),
     };
   }
-  async expireRoleHousehold(
-    owner: string,
-    context: string,
-    guard: () => void,
-    verify: () => Promise<void>,
-  ) {
+  roleAccessExempt(owner: string, kind: MediaKind, id: string, settings: Settings) {
+    return (
+      this.profiles.get(kind, id, settings)?.family === true ||
+      this.mediaOwnerships.hasException('discord:' + owner, settings) ||
+      this.mediaOwnerships.hasException(`account:${kind}:${id}`, settings)
+    );
+  }
+  async reviewRoleLoss(owner: string, context: string, guard: () => void) {
     const settings = this.store.settings();
     const member =
       this.memberships.get(owner, settings) ??
@@ -2545,20 +2551,14 @@ export class Service {
       );
       if (reviewed.context !== context)
         throw new ServiceError('The household changed. Refresh members.');
-      await this.applyHouseholdAccess(reviewed, guard, undefined, verify);
+      return reviewed;
     }
-    guard();
-    return this.memberships.save(
-      { ...member, active: false, inactive_reason: 'expire' },
-      settings,
-      member.revision || undefined,
-    );
   }
   async applyHouseholdAccess(
     reviewed: ReviewedHouseholdAccess,
     authorize: () => void = () => {},
     signal?: AbortSignal,
-    verifyLoss?: () => Promise<void>,
+    loss?: { verify: () => Promise<void>; begin: () => void; covered: number },
   ) {
     const { input } = reviewed;
     const preflight = this.reviewHouseholdAccess(input, authorize, signal);
@@ -2567,19 +2567,21 @@ export class Service {
       throw new ServiceError(
         'Account access or the subscription changed. Review the household again.',
       );
-    const exceptions = verifyLoss
-      ? this.mediaOwnerships.exceptions(this.store.settings())
-      : undefined;
     const targets = current.summary.accounts.filter(
       (account) =>
         account.eligible &&
-        (!verifyLoss ||
+        (!loss ||
           (input.disabled &&
             !account.disabled &&
-            !exceptions?.has('account:' + account.kind + ':' + account.user_id) &&
-            !this.profiles.get(account.kind, account.user_id, this.store.settings())?.family)),
+            account.slot > loss.covered &&
+            !this.roleAccessExempt(
+              input.expected_discord_user_id,
+              account.kind,
+              account.user_id,
+              this.store.settings(),
+            ))),
     );
-    if (verifyLoss && !targets.length) return { disabled: true, changed: 0 };
+    if (loss && !targets.length) return { disabled: true, changed: 0 };
     if (!targets.length)
       throw new ServiceError('No linked accounts qualify for this access change.');
     return this.mutationMutex.run(async () => {
@@ -2658,14 +2660,12 @@ export class Service {
                   throw new ServiceError('The linked account access changed.');
                 authorize();
                 signal?.throwIfAborted();
-                if (verifyLoss) {
-                  await verifyLoss();
+                if (loss) {
+                  await loss.verify();
                   assertCurrent();
-                  if (
-                    this.profiles.get(kind, user_id, settings)?.family ||
-                    this.mediaOwnerships.exceptions(settings).has('account:' + kind + ':' + user_id)
-                  )
-                    throw new ServiceError('Family access or an account exception changed.');
+                  if (this.roleAccessExempt(owner, kind, user_id, settings))
+                    throw new ServiceError('An account exception changed.');
+                  loss.begin();
                   if (kind === 'jellyfin' && this.store.linkForRemote(user_id)) {
                     this.store.setLinkPending(owner, true, account.slot);
                     context = this.membershipWorkflowContext(owner);
@@ -2688,7 +2688,7 @@ export class Service {
                 }
                 const link = kind === 'jellyfin' ? this.store.linkForRemote(user_id) : null;
                 if (link) {
-                  if (verifyLoss) this.store.saveLink(owner, username, user_id, true, account.slot);
+                  if (loss) this.store.saveLink(owner, username, user_id, true, account.slot);
                   else this.store.markLinkAccessManual(link);
                 }
                 if (account.disabled !== input.disabled)
@@ -3070,10 +3070,12 @@ export class Service {
           owners,
           mappings,
           links,
+          this.mediaOwnerships.hasException('discord:' + discordId, settings),
           [...profileKeys.values()].map(({ kind, id }) => [
             kind,
             id,
             this.profiles.get(kind, id, settings),
+            this.mediaOwnerships.hasException(`account:${kind}:${id}`, settings),
           ]),
         ]),
       )
@@ -3962,7 +3964,11 @@ export class Service {
     newSubscriber?: NewSubscriberGuard,
     stripeEntitlement?: StripeEntitlementFact,
     automaticSource?: string,
-    delivery?: { authorize: () => void; submission?: MigrationSubmission },
+    delivery?: {
+      authorize: () => void;
+      submission?: MigrationSubmission;
+      checkNames?: (requests: JobRequest[]) => void;
+    },
   ): Promise<Job> {
     if (this.demo) throw new ServiceError('Demo memberships are read-only.');
     return this.membershipMutex.run(() =>
@@ -3987,6 +3993,7 @@ export class Service {
             1,
             delivery?.authorize,
           );
+        delivery?.checkNames?.(plan.requests);
         const result = this.commitMembershipProvision(
           plan,
           discordId,
@@ -6033,7 +6040,7 @@ export class Service {
         created_at: now(),
         delivery_issue: undefined,
       };
-      const publicUrl = settings.jellyfin_public_url || settings.jellyfin_url;
+      const publicUrl = settings.jellyfin_public_url;
       const body = accountCredentialMessage(settings, username, secret.password);
       this.store.beginRedelivery(id, previous.id, pending);
       let receipt: BotMessageReceipt | void;
@@ -6203,7 +6210,7 @@ export class Service {
   }
   private save(job: Job): void {
     job.updated_at = now();
-    this.store.saveJob(job);
+    this.store.saveJob(job, (record) => catchUpProof(this, record));
   }
   private async provision(
     jellyfin: MediaAPI,
@@ -6593,7 +6600,7 @@ export class Service {
       result.target_user_id = target.Id;
       if (!created || !password)
         throw new ServiceError('The clone did not create an independent account.');
-      const publicUrl = settings.jellyfin_public_url || settings.jellyfin_url;
+      const publicUrl = settings.jellyfin_public_url;
       if (!request.clone_profile)
         throw new ServiceError('The reviewed account profile is unavailable.');
       await targetGuard();
@@ -7591,7 +7598,7 @@ export class Service {
               );
         Object.assign(result, { created, target_user_id: target.Id });
         destinationId = target.Id;
-        const publicUrl = settings.jellyfin_public_url || settings.jellyfin_url;
+        const publicUrl = settings.jellyfin_public_url;
         const message = password
           ? accountCredentialMessage(settings, username, password)
           : undefined;

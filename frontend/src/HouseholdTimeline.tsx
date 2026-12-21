@@ -51,7 +51,10 @@ export function AccountMigration({ migration }: { migration?: MigrationLifecycle
       ) : (
         state === 'migrated' &&
         migration.revision && (
-          <small className="section-note">Daily sync {migration.catch_up ? 'on' : 'paused'}</small>
+          <small className="section-note">
+            {migration.catch_up_error ??
+              (migration.catch_up ? 'Daily sync on' : 'Daily sync paused')}
+          </small>
         )
       )}
       {migration.cutover_error && <small className="section-note">{migration.cutover_error}</small>}
@@ -75,9 +78,9 @@ function Accounts({ timeline }: { timeline: Timeline }) {
     .map(([slot, accounts]) => {
       const pair = slots.get(slot);
       return (
-        <section key={slot} className="inline-panel account-cell" aria-label={`Slot ${slot}`}>
+        <section key={slot} className="inline-panel account-cell" aria-label={`Account ${slot}`}>
           <strong>
-            Slot {slot}
+            Account {slot}
             {pair?.family && ' · Family'}
             {pair?.role_name && ` · ${pair.role_name}`}
           </strong>
@@ -164,10 +167,7 @@ export default function HouseholdTimeline({
         <div className="form-stack">
           <section className="summary-card form-stack" aria-label="Owner and membership">
             <h3>Owner and membership</h3>
-            <p>
-              Discord owner {timeline.username ?? owner.username}{' '}
-              <span className="section-note">{timeline.discord_user_id}</span>
-            </p>
+            <p>Discord owner {timeline.username ?? owner.username}</p>
             {timeline.membership ? (
               <>
                 <p>
@@ -178,11 +178,11 @@ export default function HouseholdTimeline({
                   {timeline.membership.active ? 'Active' : 'Inactive'}
                   {' · '}
                   {timeline.membership.account_limit}{' '}
-                  {timeline.membership.account_limit === 1 ? 'slot' : 'slots'}
+                  {timeline.membership.account_limit === 1 ? 'account' : 'accounts'}
                   {' · '}
                   {timeline.membership.provision_jellyfin
-                    ? 'Jellyfin provisioning enabled'
-                    : 'Jellyfin provisioning off'}
+                    ? 'Creates missing Jellyfin accounts'
+                    : 'Existing accounts only'}
                 </p>
               </>
             ) : (
@@ -232,7 +232,7 @@ export default function HouseholdTimeline({
               <ul className="account-slot-list">
                 {timeline.stripe.subscriptions.map((subscription) => (
                   <li key={subscription.id}>
-                    <strong>{subscription.tier_id ?? 'Tier needs review'}</strong>
+                    <strong>{subscription.tier_name ?? 'Tier needs review'}</strong>
                     <span className="section-note">
                       {subscription.status.replaceAll('_', ' ')}
                       {subscription.cancel_at_period_end && ' · Ends after the current period'}

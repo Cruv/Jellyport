@@ -136,6 +136,17 @@ export class MediaOwnerships {
       );
     }
   }
+  hasException(rowId: string, settings: Settings): boolean {
+    const scope = this.scope(settings);
+    const row = this.store.db
+      .prepare('SELECT encrypted FROM identity_review_exceptions WHERE id=?')
+      .get(hash([scope, rowId]));
+    if (!row) return false;
+    const value = this.store.decrypt<ExceptionRecord>(row.encrypted as Uint8Array);
+    if (value.scope !== scope || value.row_id !== rowId)
+      throw new ServiceError('Review the saved account exception.');
+    return true;
+  }
   exceptions(settings: Settings): Map<string, IdentityException> {
     const scope = this.scope(settings);
     const result = new Map<string, IdentityException>();

@@ -1412,7 +1412,9 @@ export class BotManager {
     const seen = new Set<string>();
     let after: string | undefined;
     let count = 0;
+    const expected = guild.memberCount;
     try {
+      if (!Number.isSafeInteger(expected) || expected < 1) throw new Error('Unverified guild size');
       for (;;) {
         // Discord documents limit <=1000 and an `after` cursor containing the
         // highest prior user ID. cache:false bounds client memory independently
@@ -1426,9 +1428,12 @@ export class BotManager {
         );
         this.checkActive();
         if (client !== this.client || settings !== this.settings) throw new Stopped();
-        if (page.size > limit) throw new Error('Invalid roster page');
-        if (count === 10_000)
+        if (guild.memberCount !== expected || page.size > limit || count + page.size > expected)
+          throw new Error('Invalid roster page');
+        if (count === 10_000) {
+          if (!page.size && expected !== count) throw new Error('Incomplete roster');
           return { members, complete: page.size === 0, fetched_at: new Date().toISOString() };
+        }
         let last = after ?? '0';
         for (const [key, member] of page) {
           const id = snowflake(member.id);
@@ -1475,8 +1480,10 @@ export class BotManager {
             roles: roles as string[],
           });
         }
-        if (page.size < limit)
+        if (page.size < limit) {
+          if (count !== expected) throw new Error('Incomplete roster');
           return { members, complete: true, fetched_at: new Date().toISOString() };
+        }
         if (last === after) throw new Error('Invalid roster cursor');
         after = last;
       }
@@ -1904,7 +1911,7 @@ export class BotManager {
           identity.id,
           this.message('admin_test', {
             username: identity.username,
-            server_url: settings.jellyfin_public_url || settings.jellyfin_url || '',
+            server_url: settings.jellyfin_public_url || '',
           }),
           current,
         );

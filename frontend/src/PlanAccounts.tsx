@@ -104,6 +104,7 @@ export function PlanAccounts({
     list.filter((item) => item.name.toLowerCase().includes(query.trim().toLowerCase())),
     25,
     query,
+    10,
   );
   async function saveException(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();

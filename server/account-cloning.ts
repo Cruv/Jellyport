@@ -30,7 +30,6 @@ export interface CloneAccountsReview {
   source_username: string;
   accounts: CloneAccountInput[];
   warnings: string[];
-  expires_at: string;
 }
 export interface StoredCloneReview {
   source: ReviewedCloneSource;
@@ -131,34 +130,26 @@ export function newCloneReview(
       source_username: source.source_username,
       accounts: structuredClone(input.accounts),
       warnings: [...source.warnings],
-      expires_at: new Date(Date.now() + 10 * 60_000).toISOString(),
     },
   };
 }
 
-/** One short-lived private review per administrator session; no playback state is retained. */
+/** One private review per administrator session. No playback state is retained. */
 export class CloneReviews {
   private readonly reviews = new Map<
     string,
     { owner: string; context: string; value: StoredCloneReview }
   >();
-  private prune() {
-    for (const [id, entry] of this.reviews)
-      if (Date.parse(entry.value.review.expires_at) <= Date.now()) this.reviews.delete(id);
-  }
   save(owner: string, context: string, value: StoredCloneReview): CloneAccountsReview {
-    this.prune();
     this.cancelOwner(owner);
-    if (this.reviews.size >= 16)
-      throw new ServiceError('Too many account reviews. Wait and try again.');
+    if (this.reviews.size >= 16) this.reviews.delete(this.reviews.keys().next().value!);
     this.reviews.set(value.review.id, { owner, context, value: structuredClone(value) });
     return structuredClone(value.review);
   }
   take(owner: string, context: string, id: string): StoredCloneReview {
-    this.prune();
     const entry = this.reviews.get(id);
     if (!entry || entry.owner !== owner || entry.context !== context)
-      throw new ServiceError('This account clone review expired or changed. Prepare a new review.');
+      throw new ServiceError('This account clone review changed. Prepare a new review.');
     this.reviews.delete(id);
     return structuredClone(entry.value);
   }

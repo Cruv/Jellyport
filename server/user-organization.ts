@@ -51,7 +51,7 @@ interface TagPlan {
 }
 interface Review {
   plan: TagPlan;
-  expires: number;
+  owner: string;
 }
 const fingerprint = (value: unknown) =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -378,18 +378,22 @@ export class UserOrganization {
         : {}),
     };
   }
-  async preview() {
+  cancelOwner(owner: string) {
+    for (const [token, review] of this.reviews)
+      if (review.owner === owner) this.reviews.delete(token);
+  }
+  async preview(owner = '', guard?: () => void) {
     if (this.service.demo) throw new ServiceError('Demo organization is read-only.');
     const plan = await this.plan();
-    for (const [key, review] of this.reviews)
-      if (review.expires <= Date.now()) this.reviews.delete(key);
+    guard?.();
+    this.cancelOwner(owner);
     if (this.reviews.size >= 20) this.reviews.delete(this.reviews.keys().next().value!);
     const token = randomUUID();
-    this.reviews.set(token, { plan, expires: Date.now() + 300_000 });
+    this.reviews.set(token, { plan, owner });
     const { fingerprint: _, ...result } = plan;
     return { token, ...result };
   }
-  private async write(plan: TagPlan, settings: Settings) {
+  private async write(plan: TagPlan, settings: Settings, guard?: () => void) {
     let updated = 0,
       failed = 0;
     const bot = this.bot();
@@ -404,22 +408,26 @@ export class UserOrganization {
         throw new ServiceError(
           'Accounts or identity mappings changed. Preview remaining organization changes again.',
         );
+      guard?.();
       try {
-        await bot.updateTagRoles!(change.discord_user_id, change.add, change.remove);
+        if (guard)
+          await bot.updateTagRoles!(change.discord_user_id, change.add, change.remove, guard);
+        else await bot.updateTagRoles!(change.discord_user_id, change.add, change.remove);
         updated++;
       } catch {
+        guard?.();
         failed++;
       }
     }
     return { updated, failed };
   }
-  async apply(token: string) {
+  async apply(token: string, owner = '', guard?: () => void) {
     if (this.service.demo) throw new ServiceError('Demo organization is read-only.');
     if (this.applying) throw new ServiceError('Wait for the current role update to finish.');
     const review = this.reviews.get(token);
+    if (!review || review.owner !== owner)
+      throw new ServiceError('This role review is unavailable. Preview changes again.');
     this.reviews.delete(token);
-    if (!review || review.expires <= Date.now())
-      throw new ServiceError('The role review expired. Preview changes again.');
     this.applying = true;
     try {
       const settings = this.service.store.settings();
@@ -428,7 +436,7 @@ export class UserOrganization {
         throw new ServiceError(
           'Accounts, mappings, or Discord roles changed. Preview the current changes again.',
         );
-      return await this.write(current, settings);
+      return await this.write(current, settings, guard);
     } finally {
       this.applying = false;
     }

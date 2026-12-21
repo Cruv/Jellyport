@@ -61,6 +61,7 @@ export async function startGateway() {
   const messages: PrivateMessage[] = [];
   const refused = new Set<string>();
   const faults = {
+    administratorRole: '',
     incompleteRoster: false,
     failedRoster: false,
     dropMessageResponse: false,
@@ -222,7 +223,12 @@ export async function startGateway() {
     const prefix = '/guilds/' + ids.guild;
     if (path === prefix) return json({ ...guild(), approximate_member_count: members.size });
     if (path === prefix + '/channels') return json([]);
-    if (path === prefix + '/roles') return json(roles);
+    if (path === prefix + '/roles')
+      return json(
+        roles.map((role) =>
+          role.id === faults.administratorRole ? { ...role, permissions: '8' } : role,
+        ),
+      );
     const limit = Number(url.searchParams.get('limit') ?? 1);
     if (path === prefix + '/members/search') {
       const query = url.searchParams.get('query')!.toLowerCase();

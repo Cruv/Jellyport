@@ -1196,10 +1196,7 @@ export default function StripeIntegrationPanel({
           }
         >
           <div className="form-stack">
-            <p>
-              Verified billing can apply the new allowance. Review which accounts use slots above
-              it.
-            </p>
+            <p>Review which accounts exceed the new limit before applying these prices.</p>
             <ul className="account-slot-list">
               {priceReview.mappings.map(
                 ({ price_id, previous_tier_id, tier_id, account_limit }) => (
@@ -1210,7 +1207,7 @@ export default function StripeIntegrationPanel({
                     <span>
                       {tierLabel(previous_tier_id)} → {tierLabel(tier_id)}
                       {account_limit !== null &&
-                        ` · ${account_limit} ${account_limit === 1 ? 'slot' : 'slots'}`}
+                        ` · ${account_limit} ${account_limit === 1 ? 'account' : 'accounts'}`}
                     </span>
                   </li>
                 ),
@@ -1220,7 +1217,7 @@ export default function StripeIntegrationPanel({
             {priceReview.affected.map((household) => (
               <section key={household.discord_user_id} className="summary-card form-stack">
                 <h3>{household.username}</h3>
-                <p className="section-note text-break">{household.slots} saved slots</p>
+                <p className="section-note text-break">Current limit {household.slots}</p>
                 {household.price_ids.map((id) => {
                   const change = priceReview.mappings.find(({ price_id }) => price_id === id);
                   if (!change) return null;
@@ -1228,7 +1225,7 @@ export default function StripeIntegrationPanel({
                     <p key={id} className="text-break">
                       {tierLabel(change.tier_id)}{' '}
                       {change.account_limit !== null &&
-                        `· ${change.account_limit} proposed ${change.account_limit === 1 ? 'slot' : 'slots'}`}
+                        `· ${change.account_limit} proposed ${change.account_limit === 1 ? 'account' : 'accounts'}`}
                     </p>
                   );
                 })}
@@ -1245,7 +1242,8 @@ export default function StripeIntegrationPanel({
                     >
                       <strong>{account.username}</strong>
                       <span>
-                        {account.kind === 'emby' ? 'Emby' : 'Jellyfin'} · Slot {account.slot}{' '}
+                        {account.kind === 'emby' ? 'Emby' : 'Jellyfin'} · Account{' '}
+                        {account.slot}{' '}
                       </span>
                     </li>
                   ))}

@@ -82,7 +82,7 @@ export function assertOnboarding(service: Service, request: JobRequest, settings
     !owner ||
     !enabled(settings) ||
     !enabled(service.store.settings()) ||
-    service.mediaOwnerships.exceptions(settings).has('discord:' + owner)
+    service.mediaOwnerships.hasException('discord:' + owner, settings)
   )
     throw failed();
   service.newSubscriberPolicy.assertActive(settings, binding.revision);
@@ -244,7 +244,11 @@ export function finishOnboarding(store: Store, job: Job) {
 }
 
 const busy = new WeakMap<Service, Set<string>>();
-async function attempt(service: Service, event: SubscriptionEvent) {
+async function attempt(
+  service: Service,
+  event: SubscriptionEvent,
+  exactNames?: Map<string, string>,
+) {
   const settings = service.store.settings();
   const active = service.newSubscriberPolicy.activation(settings);
   const { discord_user_id: owner, tier_id: tier } = event;
@@ -266,7 +270,7 @@ async function attempt(service: Service, event: SubscriptionEvent) {
       if (
         service.memberships.get(owner, settings) ||
         service.memberships.hasOtherScope(owner, settings) ||
-        service.mediaOwnerships.exceptions(settings).has('discord:' + owner) ||
+        service.mediaOwnerships.hasException('discord:' + owner, settings) ||
         service.store.linksForMember(owner).length ||
         service.mediaOwnerships.forOwner(owner, settings).some((a) => a.kind === 'jellyfin')
       )
@@ -274,6 +278,12 @@ async function attempt(service: Service, event: SubscriptionEvent) {
     };
     try {
       await requireOnboardingRoles(service, owner, settings, tier, 1, guard);
+      if (!exactNames && service.bot?.roleRoster) {
+        const roster = await service.bot.roleRoster();
+        exactNames = new Map(roster.map((m) => [m.username.toLowerCase(), m.id]));
+      }
+      if (exactNames && event.username && exactNames.get(event.username.toLowerCase()) !== owner)
+        throw failed();
     } catch {
       const current = service.store.subscription(event.id);
       if (current?.status === 'pending' && !current.job_id && event.username)
@@ -293,7 +303,21 @@ async function attempt(service: Service, event: SubscriptionEvent) {
         undefined,
         undefined,
         source,
-        { authorize: guard },
+        {
+          authorize: guard,
+          checkNames: (requests) => {
+            for (const request of requests) {
+              const name = request.username;
+              const assigned = name && exactNames?.get(name.toLowerCase());
+              if (assigned && assigned !== owner)
+                throw new ServiceError(
+                  '@' +
+                    name +
+                    ' is a different Discord member. Edit the household account name in Migrate.',
+                );
+            }
+          },
+        },
       );
     } catch (error) {
       const latest = service.store.subscription(event.id);
@@ -317,6 +341,7 @@ export async function onboardingRoleChange(
   after: string[],
   guild: string,
   username?: string,
+  exactNames?: Map<string, string>,
 ) {
   const settings = service.store.settings();
   if (
@@ -353,7 +378,7 @@ export async function onboardingRoleChange(
     result: 'Waiting for the paid tier, Verified Crewmember and Blackbeard ToS.',
   };
   if (!previous) service.store.saveSubscription(event);
-  await attempt(service, event);
+  await attempt(service, event, exactNames);
 }
 
 const cursors = new WeakMap<Service, number>();

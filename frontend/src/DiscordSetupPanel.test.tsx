@@ -116,3 +116,42 @@ it('retains selected roles on a failed save and submits only changes against the
     discord_application_id: '0',
   });
 });
+it('lets the operator select differently named MEE6 roles before the first save', async () => {
+  const api = vi
+    .fn()
+    .mockResolvedValueOnce(opts)
+    .mockResolvedValueOnce({
+      ...opts,
+      guild_id: guild,
+      roles: [
+        { id: '301001', name: 'Crew' },
+        { id: '301002', name: 'Terms' },
+        { id: '301003', name: 'Paid' },
+      ],
+    })
+    .mockResolvedValueOnce({ affected: [] })
+    .mockResolvedValueOnce({});
+  mount(api, { ...settings, jellyfin_public_url: 'https://watch.example.invalid' });
+  token('synthetic-token');
+  click('Find Discord servers');
+  await screen.findByRole('option', { name: 'Harbor' });
+  choose();
+  await screen.findAllByRole('option', { name: 'Crew' });
+  for (const [name, value] of [
+    ['Verified Crewmember', '301001'],
+    ['Blackbeard ToS', '301002'],
+    ['Sloop · 1 account', '301003'],
+  ] as const) {
+    fireEvent.change(screen.getByLabelText(name), { target: { value } });
+  }
+  fireEvent.click(screen.getByLabelText('Create Jellyfin accounts and DM login details'));
+  click('Connect Discord');
+  await waitFor(() => expect(api).toHaveBeenCalledTimes(4));
+  expect(api.mock.calls[2]![1].body).toMatchObject({ new_subscriber_source: 'mee6_roles' });
+  expect(api.mock.calls[3]![1].body.changes.onboarding_roles).toEqual({
+    guild_id: guild,
+    verified_role_id: '301001',
+    tos_role_id: '301002',
+    tiers: [{ tier_id: 'sloop', role_id: '301003' }],
+  });
+});

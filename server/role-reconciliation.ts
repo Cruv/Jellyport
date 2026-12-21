@@ -4,18 +4,28 @@ import { ServiceError } from './errors.js';
 import { discordAuthority } from './discord-authority.js';
 import { onboardingRoleScope } from './onboarding-role-settings.js';
 import { onboardingRoleChange, selectedPaidTier } from './role-onboarding.js';
-import { recordPaidTier } from './mee6-membership.js';
+import { paidRoleTier, recordPaidTier } from './mee6-membership.js';
 import type { IdentityDiscordMember as Person } from './identity-review-types.js';
 import type { Service, SubscriptionEvent } from './service.js';
 import type { Settings } from './types.js';
 
-type Candidate = { id: string; username: string; tier?: string; context: string };
+type Candidate = {
+  id: string;
+  username: string;
+  tier?: string;
+  context: string;
+  covered?: number;
+  excluded?: string[];
+};
 type Action = 'welcome' | 'disable';
 type Review = { members: Candidate[]; revision: string };
 interface State {
   scope: string;
   welcome: Review;
   disable: Review;
+  // Per-tier hashes of the exact owner, slots, links and exceptions after a
+  // successful reduction. A new approval or account invalidates that decision.
+  settled?: string[];
 }
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const stale = () => new ServiceError('Discord membership changed. Refresh members and try again.');
@@ -60,8 +70,29 @@ function qualified(settings: Settings, member: Person) {
     ? selectedPaidTier(settings, member.roles)
     : undefined;
 }
-function expiryKey(id: string, scope: string, revision: string) {
-  return 'role-loss-' + hash([id, scope, revision]);
+function expiryKey(id: string, scope: string, revision: string, tier?: string) {
+  return tier
+    ? 'role-reduction-' + hash([id, scope, revision, tier])
+    : 'role-loss-' + hash([id, scope, revision]);
+}
+// Only confirmed IDs are allowed to put an account into a role-loss review.
+// The access workflow verifies them against both servers before each change.
+function excessAccounts(service: Service, settings: Settings, id: string, covered: number) {
+  const names = new Map<string, string>();
+  const add = (kind: 'emby' | 'jellyfin', account: string, username: string, slot: number) => {
+    if (slot > covered && !service.roleAccessExempt(id, kind, account, settings))
+      names.set(kind + ':' + account, (kind === 'emby' ? 'Emby ' : 'Jellyfin ') + username);
+  };
+  for (const row of service.store.linksForMember(id))
+    add('jellyfin', row.remote_id, row.username, row.membership_slot);
+  for (const row of service.mediaOwnerships.forOwner(id, settings))
+    add(row.kind, row.account_id, row.username, row.slot);
+  for (const row of service.mappings.getAllForDiscord(id, settings)) {
+    add('emby', row.source_user_id, row.source_username, row.membership_slot ?? 1);
+    if (row.target_user_id)
+      add('jellyfin', row.target_user_id, row.target_username, row.membership_slot ?? 1);
+  }
+  return [...names.values()].sort();
 }
 function report(service: Service, settings: Settings, id: string, username: string, error: string) {
   const key = 'role-review-' + hash([discordAuthority(settings), id, error]);
@@ -148,6 +179,10 @@ async function pass(service: Service, changed: Map<string, string>, approval?: A
   guard();
   const held = new Set(previous?.welcome.members.map((m) => m.id));
   const exceptions = service.mediaOwnerships.exceptions(settings);
+  const settled = new Set(previous?.settled);
+  const stillSettled: string[] = [];
+  const settlement = (id: string, tier: string) =>
+    hash([id, tier, service.membershipWorkflowContext(id)]);
   const households = service.listMemberships();
   const managed = new Map(
     households
@@ -222,6 +257,30 @@ async function pass(service: Service, changed: Map<string, string>, approval?: A
           report(service, settings, id, username, 'Paid roles restored. Review household access.');
         }
       }
+      const paid = paidRoleTier(settings, person.roles);
+      if (paid && managed.has(id)) {
+        const excluded = excessAccounts(service, settings, id, paid.account_limit);
+        if (excluded.length) {
+          if (settings.auto_disable) {
+            const key = settlement(id, tier);
+            if (settled.has(key)) stillSettled.push(key);
+            else
+              losses.push({
+                ...candidate(id, username, tier),
+                covered: paid.account_limit,
+                excluded,
+              });
+            continue;
+          }
+          report(
+            service,
+            settings,
+            id,
+            username,
+            `Outside ${paid.name}: ${excluded.join(', ')}. Review household access.`,
+          );
+        }
+      }
       try {
         recordPaidTier(service, settings, id, username, tier);
       } catch {
@@ -253,6 +312,7 @@ async function pass(service: Service, changed: Map<string, string>, approval?: A
         );
         continue;
       }
+      if (service.mediaOwnerships.hasException('discord:' + id, settings)) continue;
       losses.push(candidate(id, person?.username ?? member.base_username));
     }
   }
@@ -264,6 +324,7 @@ async function pass(service: Service, changed: Map<string, string>, approval?: A
     scope,
     welcome: review(scope, 'welcome', welcome),
     disable: review(scope, 'disable', hold ? losses : []),
+    settled: stillSettled,
   };
   const save = () =>
     service.store.db
@@ -279,6 +340,7 @@ async function pass(service: Service, changed: Map<string, string>, approval?: A
   if (approval?.action === 'welcome') {
     for (const member of welcome) newlyQualified.push(byId.get(member.id)!);
   }
+  const exactNames = new Map(members.map((m) => [m.username.toLowerCase(), m.id]));
   for (const person of newlyQualified) {
     guard();
     try {
@@ -289,6 +351,7 @@ async function pass(service: Service, changed: Map<string, string>, approval?: A
         person.roles,
         rules.guild_id,
         person.username,
+        exactNames,
       );
     } catch {
       report(
@@ -307,10 +370,14 @@ async function pass(service: Service, changed: Map<string, string>, approval?: A
   if (hold && approval?.action !== 'disable') return;
   for (const entry of losses) {
     guard();
-    const { id, username } = entry;
-    const key = expiryKey(id, scope, managed.get(id)!.revision);
+    const { id, username, tier, covered = 0, excluded } = entry;
+    const household = managed.get(id)!;
+    const key = expiryKey(id, scope, household.revision, tier);
     const prior = service.store.subscription(key);
-    if (prior?.status === 'processing' || prior?.status === 'failed') {
+    if (
+      prior?.status === 'processing' ||
+      (prior?.status === 'failed' && prior.role_access_attempted !== false)
+    ) {
       if (prior.status === 'processing')
         service.store.saveSubscription({
           ...prior,
@@ -321,7 +388,8 @@ async function pass(service: Service, changed: Map<string, string>, approval?: A
     }
     const event: SubscriptionEvent = {
       id: key,
-      action: 'expire',
+      action: tier ? 'subscribe' : 'expire',
+      ...(tier ? { tier_id: tier, account_limit: covered } : {}),
       source: 'mee6_roles',
       discord_authority: discordAuthority(settings),
       discord_user_id: id,
@@ -329,38 +397,70 @@ async function pass(service: Service, changed: Map<string, string>, approval?: A
       status: 'processing',
       created_at: new Date().toISOString(),
     };
+    // Record intent at the first write boundary. A failed read before this
+    // point may be retried on a fresh scan. Old or interrupted writes may not.
+    let attempted = false;
+    const begin = () => {
+      if (attempted) return;
+      event.role_access_attempted = true;
+      service.store.saveSubscription(event);
+      attempted = true;
+    };
     const verify = async () => {
       if (!bot.verifyRoleLoss) throw stale();
       const member = await bot.verifyRoleLoss(id);
-      if (service.mediaOwnerships.exceptions(settings).has('discord:' + id)) throw stale();
+      if (service.mediaOwnerships.hasException('discord:' + id, settings)) throw stale();
       guard();
       if (
         member
           ? member.id !== id ||
             member.username !== username ||
             conflict(member) ||
-            qualified(settings, member)
-          : byId.has(id)
+            qualified(settings, member) !== tier
+          : !!tier || byId.has(id)
       )
         throw stale();
     };
     try {
       if (entry.context !== service.membershipWorkflowContext(id)) throw stale();
       await verify();
-      service.store.saveSubscription(event);
-      const saved = await service.expireRoleHousehold(id, entry.context, guard, verify);
-      event.role_expiry_revision = saved.revision;
+      const reviewed = await service.reviewRoleLoss(id, entry.context, guard);
+      if (reviewed)
+        await service.applyHouseholdAccess(reviewed, guard, undefined, { verify, begin, covered });
+      guard();
+      if (!attempted) {
+        await verify();
+        if (entry.context !== service.membershipWorkflowContext(id)) throw stale();
+      }
+      if (tier) {
+        if (!recordPaidTier(service, settings, id, username, tier)) throw stale();
+        stillSettled.push(settlement(id, tier));
+        event.result = `Tier changed to ${covered} account${covered === 1 ? '' : 's'}. Outside the allowance: ${excluded!.join(', ')}.`;
+      } else {
+        const saved = service.memberships.save(
+          { ...household, active: false, inactive_reason: 'expire' },
+          settings,
+          household.revision || undefined,
+        );
+        event.role_expiry_revision = saved.revision;
+        event.result = 'Membership ended. Eligible accounts disabled.';
+      }
       event.status = 'applied';
-      event.result = 'Membership ended. Eligible accounts disabled.';
     } catch (error) {
       event.status = 'failed';
+      event.role_access_attempted = attempted;
       event.error =
-        error instanceof ServiceError ? error.message : 'Could not verify access. Refresh members.';
+        (excluded?.length ? `Outside the allowance: ${excluded.join(', ')}. ` : '') +
+        (attempted
+          ? 'Access could not be confirmed. Review this member before trying again.'
+          : error instanceof ServiceError
+            ? error.message
+            : 'Could not verify access. Refresh members.');
     }
     service.store.saveSubscription(event);
   }
   if (approval?.action === 'disable') {
     next.disable = review(scope, 'disable', []);
-    save();
   }
+  save();
 }

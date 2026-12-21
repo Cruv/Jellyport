@@ -20,6 +20,7 @@ interface Operation {
 export interface AccountLifecycle {
   catch_up?: boolean;
   catch_up_owner?: string;
+  catch_up_blocked?: boolean;
   verified_job_id?: string;
   cutover_error?: string;
   last_attempt_at?: string;
@@ -129,7 +130,11 @@ function begin(store: Store, jobId: string, request: Operation) {
   saveLifecycle(store, { ...previous, state: 'migrating' });
 }
 
-export function finishLifecycle(store: Store, job: Job) {
+export function finishLifecycle(
+  store: Store,
+  job: Job,
+  proveDailySync?: (record: AccountLifecycle) => string,
+) {
   if (job.status === 'running' || job.status === 'queued') return;
   const work = store.db
     .prepare('SELECT account,encrypted FROM household_migrations WHERE job_id=?')
@@ -163,6 +168,23 @@ export function finishLifecycle(store: Store, job: Job) {
       next.history_only = request.history_only;
       next.use_snapshots = prior.pendingCutover?.use_snapshots ?? request.use_snapshots;
       next.coverage = matchingCoverage(result)?.ratio ?? null;
+      if (
+        prior.catch_up === undefined &&
+        !prior.pendingCutover &&
+        proveDailySync &&
+        job.kind === 'migrate'
+      ) {
+        try {
+          next.catch_up_owner = proveDailySync(next);
+          next.catch_up = true;
+          delete next.catch_up_blocked;
+        } catch (error) {
+          // A verified one-time transfer can lack the exact ownership required
+          // for unattended work. Never trust a changed pair or an ongoing recovery.
+          if (!(error instanceof ServiceError)) throw error;
+          next.catch_up_blocked = true;
+        }
+      }
     }
     if (
       prior.pendingCutover?.job_id === job.id &&
@@ -247,7 +269,12 @@ export function publicLifecycle(record: AccountLifecycle | undefined, username: 
   return {
     ...basic,
     revision: lifecycleRevision(record),
-    catch_up: !!record.catch_up,
+    catch_up: !!record.catch_up && !record.catch_up_blocked,
+    ...(record.catch_up_blocked
+      ? {
+          catch_up_error: `Daily sync paused. Review the account links for ${username} in Migrate.`,
+        }
+      : {}),
     ...(pending === 'disabling' || pending === 'enabling' ? { cutover_pending: pending } : {}),
     ...(record.pendingCutover ? { pending_cutover_sync: true } : {}),
     cutover_error:

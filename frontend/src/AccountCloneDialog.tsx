@@ -13,7 +13,6 @@ export interface AccountCloneReview {
   source_username: string;
   accounts: { username: string; family: boolean }[];
   warnings: string[];
-  expires_at: string;
 }
 export interface AccountRenameRecovery {
   user_id: string;
@@ -26,7 +25,11 @@ export interface AccountRenameRecovery {
 }
 
 const normalized = (value: string) => value.trim().toLowerCase();
-const accountLabel = (account: DirectoryAccount) => `${account.name} · ${account.id}`;
+function accountLabel(name: string, id: string, accounts: DirectoryAccount[]) {
+  return accounts.some((other) => other.id !== id && normalized(other.name) === normalized(name))
+    ? `${name} · ${id}`
+    : name;
+}
 
 export default function AccountCloneDialog({
   accounts,
@@ -124,9 +127,7 @@ export default function AccountCloneDialog({
           <div className="summary-card">
             <dl>
               <dt>Existing Jellyfin account</dt>
-              <dd>{review.source_username}</dd>
-              <dt>Account ID</dt>
-              <dd>{review.source_user_id}</dd>
+              <dd>{accountLabel(review.source_username, review.source_user_id, accounts)}</dd>
               <dt>New independent accounts</dt>
               <dd>
                 {review.accounts
@@ -180,7 +181,7 @@ export default function AccountCloneDialog({
             >
               {accounts.map((account) => (
                 <option key={account.id} value={account.id}>
-                  {accountLabel(account)}
+                  {accountLabel(account.name, account.id, accounts)}
                 </option>
               ))}
             </select>
@@ -341,7 +342,7 @@ export function AccountRenameDialog({
           >
             {accounts.map((account) => (
               <option key={account.id} value={account.id}>
-                {accountLabel(account)}
+                {accountLabel(account.name, account.id, accounts)}
               </option>
             ))}
           </select>
@@ -376,8 +377,6 @@ export function AccountRenameDialog({
             </Callout>
             <div className="summary-card">
               <dl>
-                <dt>Account ID</dt>
-                <dd>{pending.user_id}</dd>
                 <dt>Previously reviewed username</dt>
                 <dd>{pending.expected_username}</dd>
                 <dt>Reviewed new username</dt>

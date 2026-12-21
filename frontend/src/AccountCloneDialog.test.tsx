@@ -46,7 +46,6 @@ function serverReview(p: ReturnType<typeof clone>) {
     source_username: request.expected_source_username,
     accounts: request.accounts,
     warnings: [],
-    expires_at: '2026-10-20T16:00:00Z',
   };
   p.rerender(<AccountCloneDialog {...p.props} review={review} />);
   return review;
@@ -57,6 +56,19 @@ function names(first = 'ChildOne', second = 'ChildTwo') {
 }
 
 describe('Account cloning review', () => {
+  it('distinguishes identical names by account ID only when necessary', () => {
+    const p = clone();
+    p.rerender(
+      <AccountCloneDialog
+        {...p.props}
+        accounts={[...accounts, { ...accounts[0]!, id: 'other-kids-id' }]}
+      />,
+    );
+    expect(screen.getByRole('option', { name: 'Kids · kids-id' })).toBeTruthy();
+    expect(screen.getByRole('option', { name: 'Kids · other-kids-id' })).toBeTruthy();
+    expect(screen.getByRole('option', { name: 'Second' })).toBeTruthy();
+  });
+
   it('requires an explicit review and copies only the chosen new account intent', () => {
     const p = clone();
     expect(screen.getByLabelText('Mark the new accounts as family')).toHaveProperty(
@@ -82,7 +94,8 @@ describe('Account cloning review', () => {
     p.rerender(<AccountCloneDialog {...p.props} review={review} />);
     expect(body.scrollTop).toBe(120);
     expect(screen.getByRole('heading', { name: 'Review account clones' })).toBeTruthy();
-    expect(screen.getByText('kids-id')).toBeTruthy();
+    expect(screen.getByText('Kids', { selector: 'dd' })).toBeTruthy();
+    expect(document.body.textContent).not.toContain('kids-id');
     expect(screen.getByText('FirstChild · Family, SecondChild · Family')).toBeTruthy();
     expect(screen.queryByText('Private owner')).toBeNull();
     expect(screen.queryByText('Private notes')).toBeNull();
@@ -307,6 +320,7 @@ describe('Rename an existing Jellyfin account', () => {
       expect(screen.queryByLabelText('New sign-in username')).toBeNull();
       expect(screen.getByText('Kids', { selector: 'dd' })).toBeTruthy();
       expect(screen.getByText('FirstChild', { selector: 'dd' })).toBeTruthy();
+      expect(document.body.textContent).not.toContain(pending.user_id);
       const confirm = screen.getByRole('button', { name: 'Confirm previous rename' });
       expect(confirm).toHaveProperty('disabled', !canConfirm);
       fireEvent.click(confirm);

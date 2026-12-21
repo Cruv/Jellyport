@@ -1,11 +1,12 @@
-import { ChannelType, DefaultUserAgent, Routes } from 'discord.js';
+import { ChannelType, DefaultUserAgent, PermissionFlagsBits, Routes } from 'discord.js';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { snowflake } from './bot.js';
 import { ServiceError } from './errors.js';
 import type { JellyportApp } from './main.js';
 import { abortable, isObject, type JsonObject } from './media.js';
 import { WindowLimiter } from './security.js';
-import { DEMO_COMMUNITY_SETTINGS } from './types.js';
+import { onboardingRoleIds } from './onboarding-role-settings.js';
+import { DEMO_COMMUNITY_SETTINGS, type Settings } from './types.js';
 
 type Input = { token?: string; guild_id?: string };
 type Choice = { id: string; name: string };
@@ -86,7 +87,12 @@ async function body(response: Response, signal: AbortSignal): Promise<unknown> {
 }
 
 /** Discover options without starting the gateway, changing settings or retaining a draft token. */
-async function discover(token: string, guild: string | undefined, read: Read): Promise<Options> {
+async function discover(
+  token: string,
+  guild: string | undefined,
+  read: Pick<Read, 'signal' | 'guard'>,
+  selectedRoles?: readonly string[],
+): Promise<Options> {
   if (!/^[A-Za-z0-9._-]{1,4096}$/.test(token))
     throw new ServiceError('Enter the Discord bot token.');
   if (guild !== undefined && !validId(guild)) throw guildError();
@@ -150,6 +156,13 @@ async function discover(token: string, guild: string | undefined, read: Read): P
     const bots = new Set<string>();
     for (const role of rows(await get(Routes.guildRoles(guild)), 500, guild)) {
       if (role.id === guild) continue;
+      if (
+        selectedRoles?.includes(String(role.id)) &&
+        (typeof role.permissions !== 'string' ||
+          !/^[0-9]{1,20}$/.test(role.permissions) ||
+          (BigInt(role.permissions) & PermissionFlagsBits.Administrator) !== 0n)
+      )
+        throw new ServiceError('Choose ordinary, non-administrator roles for onboarding.');
       if (role.managed === false) result.roles.push(choice(role));
       // Managed bot roles carry an immutable bot ID. Never search all members
       // or identify a trusted message author by display name.
@@ -161,17 +174,40 @@ async function discover(token: string, guild: string | undefined, read: Read): P
         }
       }
     }
-    for (const channel of rows(await get(Routes.guildChannels(guild)), 1000, guild))
-      if (
-        channel.guild_id === guild &&
-        (channel.type === ChannelType.GuildText || channel.type === ChannelType.GuildAnnouncement)
-      )
-        result.channels.push(choice(channel));
+    if (!selectedRoles)
+      for (const channel of rows(await get(Routes.guildChannels(guild)), 1000, guild))
+        if (
+          channel.guild_id === guild &&
+          (channel.type === ChannelType.GuildText || channel.type === ChannelType.GuildAnnouncement)
+        )
+          result.channels.push(choice(channel));
   }
   for (const options of [result.guilds, result.roles, result.channels, result.bots])
     options.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   if (JSON.stringify(result).includes(token)) throw invalid();
   return result;
+}
+
+// The active gateway is still serving the saved connection. Re-read the
+// proposed roles using the proposed token before committing either change.
+export async function verifyProposedDiscord(
+  settings: Settings,
+  read: Pick<Read, 'signal' | 'guard'>,
+) {
+  const options = await discover(
+    settings.discord_bot_token,
+    settings.discord_guild_id,
+    read,
+    onboardingRoleIds(settings),
+  );
+  if (
+    (settings.discord_application_id &&
+      settings.discord_application_id !== options.application_id) ||
+    (settings.discord_admin_role_id &&
+      !options.roles.some((role) => role.id === settings.discord_admin_role_id))
+  )
+    throw new ServiceError('Refresh Discord and select this bot and its administrator role.');
+  return options;
 }
 
 function demo(guild?: string): Options {

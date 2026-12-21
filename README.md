@@ -2,6 +2,8 @@
 
 Jellyport is a self-hosted web app for moving one or several users from Emby to Jellyfin, creating accounts with saved permission and preference roles, and optionally delivering new credentials through Discord. One Discord owner can manage paid or complimentary access with Emby-only, Jellyfin-only, or both kinds of accounts. Jellyfin provisioning is optional, with up to three account slots. Independent accounts do not require Discord or a subscription. It also provides an administrator review queue for MEE6 membership announcements and Discord membership role changes, with optional automatic provisioning and access removal.
 
+For paid signups, see [private onboarding with MEE6 tier roles](docs/discord-onboarding.md). The paid tier, Verified Crewmember and Blackbeard ToS must all be present in the same Discord server.
+
 The app uses TypeScript throughout: React/Vite for the web interface, Fastify on Node.js for the API, discord.js for the optional bot, and SQLite for encrypted settings, account links, audit records, and queued jobs. Docker packages the built interface and API together.
 
 Automated tests and isolated demos cover the implemented workflows. The source API was verified with isolated Emby 4.10.1.0, and plugin history imports with private copies of Emby 4.10.1.0 / Backup & Restore 1.8.7.0 backups. A completed 4.10.2.0 backup was used to check the schema, and synthetic end-to-end imports cover newer plugin labels and compatible backups from before a server upgrade. Backup imports and live captures validate the data layout they read. See [capabilities](docs/migration-capabilities.md) and the dated [performance evidence](docs/performance-safety.md) for the specific environments tested.

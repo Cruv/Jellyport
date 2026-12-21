@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Store } from './store.js';
 import type { Settings } from './types.js';
 import { ServiceError } from './errors.js';
+import { onboardingRoleScope } from './onboarding-role-settings.js';
 
 export interface NewSubscriberActivation {
   enabled_at: string;
@@ -25,6 +26,10 @@ export class NewSubscriberPolicy {
           this.store.relationshipUrl('jellyfin', settings),
           auth?.kind === 'configured' ? auth.serverId : null,
           settings.new_subscriber_source ?? 'trusted_messages',
+          // Preserve the exact legacy scope for Stripe and trusted messages.
+          ...(settings.new_subscriber_source === 'mee6_roles'
+            ? [onboardingRoleScope(settings)]
+            : []),
         ]),
       )
       .digest('hex');

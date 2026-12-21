@@ -55,6 +55,7 @@ import { DemoBot, demoBillingClient, initializeDemoBilling } from './demo-commun
 import { ServiceError, MediaError } from './errors.js';
 import { DEFAULT_SETTINGS, DEMO_COMMUNITY_SETTINGS, type Settings } from './types.js';
 import { reviewSettings, SECRET_FIELDS, validateSettings } from './settings.js';
+import { onboardingRoleIds, readOnboardingRoles } from './onboarding-role-settings.js';
 import { DiscordAuthorityReviews } from './discord-authority-routes.js';
 import {
   hostPolicy,
@@ -289,7 +290,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
       listRoles: async () => {
         if (!service.bot?.listSubscriberRoles)
           throw new ServiceError('Connect the Discord bot before configuring role cleanup.');
-        return service.bot.listSubscriberRoles();
+        const options = await service.bot.listSubscriberRoles();
+        const protectedRoles = new Set(onboardingRoleIds(store.settings()));
+        return { ...options, roles: options.roles.filter((role) => !protectedRoles.has(role.id)) };
       },
       memberState: async (id) => {
         if (!service.bot?.memberTagState)
@@ -299,7 +302,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
       removeRole: async (id, roleId, roleIds, guard) => {
         if (!service.bot?.removeSubscriberRole)
           throw new ServiceError('Discord subscriber role cleanup is unavailable.');
-        return service.bot.removeSubscriberRole(id, roleId, roleIds, guard);
+        const check = () => {
+          guard();
+          if (onboardingRoleIds(store.settings()).includes(roleId))
+            throw new ServiceError('Stripe cleanup cannot remove onboarding roles.');
+        };
+        check();
+        return service.bot.removeSubscriberRole(id, roleId, roleIds, check);
       },
       isExempt: (id): boolean => {
         if (service.subscriberRoleCleanupExempt(id)) return true;
@@ -951,6 +960,18 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     return result;
   }
   app.get('/api/settings', async () => publicSettings());
+  app.get('/api/discord/onboarding-roles', async (request, reply) => {
+    const read = workflowRequest(request, reply);
+    try {
+      const options = await readOnboardingRoles(service, read.signal);
+      read.guard();
+      return options;
+    } catch (error) {
+      return read.fail(error);
+    } finally {
+      read.dispose();
+    }
+  });
   discordAuthorityReviews.register(app, (request) => {
     if (!session(request)?.authenticated || !request.cookies[COOKIE])
       throw new JellyfinAuthError('Sign in again to review Discord authority.', 401);
@@ -1123,6 +1144,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
         throw new ServiceError('Unknown setting supplied.');
       for (const key of SECRET_FIELDS) if (incoming[key] === '') delete incoming[key];
       if (incoming.emby_api_key === null) incoming.emby_api_key = '';
+      if (incoming.onboarding_roles === null) incoming.onboarding_roles = undefined;
       const fields = Object.keys(incoming);
       const expected = expectedRevisions as Record<string, unknown>;
       if (fields.some((key) => !Object.hasOwn(expected, key) || typeof expected[key] !== 'string'))
@@ -1171,19 +1193,61 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
       let previous = store.settings();
       let settings = prepare(previous);
       let verifiedEmbyId: string | undefined;
-      if (
-        previous.emby_url !== settings.emby_url ||
-        previous.emby_api_key !== settings.emby_api_key
-      ) {
+      const verifyEmby =
+        previous.emby_url !== settings.emby_url || previous.emby_api_key !== settings.emby_api_key;
+      const verifyRoles =
+        settings.onboarding_roles &&
+        (!isDeepStrictEqual(previous.onboarding_roles, settings.onboarding_roles) ||
+          (settings.new_subscriber_source === 'mee6_roles' &&
+            (previous.new_subscriber_source !== 'mee6_roles' ||
+              (!previous.auto_provision && settings.auto_provision) ||
+              (!previous.auto_disable && settings.auto_disable) ||
+              (!previous.auto_create_new_subscribers && settings.auto_create_new_subscribers))));
+      if (verifyEmby || verifyRoles) {
         const original = session(request);
-        verifiedEmbyId = await verifyEmbyEdit(store, service.clientFactory, previous, settings);
+        const dependencies: string[] = [];
+        if (verifyEmby) {
+          dependencies.push('emby_url', 'emby_api_key');
+          verifiedEmbyId = await verifyEmbyEdit(store, service.clientFactory, previous, settings);
+        }
+        if (verifyRoles) {
+          dependencies.push(
+            'discord_enabled',
+            'discord_guild_id',
+            'discord_bot_token',
+            'discord_member_role_id',
+            'discord_role_events',
+            'discord_admin_role_id',
+            'discord_emby_role_id',
+            'discord_jellyfin_role_id',
+            'onboarding_roles',
+            'membership_tiers',
+            'new_subscriber_source',
+          );
+          const options = await readOnboardingRoles(service, AbortSignal.timeout(20_000));
+          if (
+            options.guild_id !== settings.discord_guild_id ||
+            onboardingRoleIds(settings).some((id) => !options.roles.some((role) => role.id === id))
+          )
+            throw new ServiceError(
+              'A selected onboarding role is unavailable. Refresh Discord roles.',
+            );
+          const cleanup = stripe.status().role_cleanup;
+          if (
+            cleanup.enabled &&
+            onboardingRoleIds(settings).some((id) => cleanup.role_ids.includes(id))
+          )
+            throw new ServiceError(
+              'Remove the selected onboarding roles from Stripe cleanup first.',
+            );
+        }
         if (
           !original ||
           session(request) !== original ||
           !isDeepStrictEqual(binding, store.authState())
         )
           throw new JellyfinAuthError('Session ended. Reload the page.', 401);
-        if (conflictsSinceLoad(['emby_url', 'emby_api_key'])) return reply;
+        if (conflictsSinceLoad(dependencies)) return reply;
         previous = store.settings();
         settings = prepare(previous);
       }

@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { ServiceError } from './errors.js';
-import { DEFAULT_SETTINGS, type Settings } from './types.js';
+import { DEFAULT_SETTINGS, SUBSCRIBER_SOURCES, type Settings } from './types.js';
+import { validateOnboardingRoles } from './onboarding-role-settings.js';
 import { validateMembershipTiers } from './memberships.js';
 import { validateCredentialMessageTemplate } from './credential-message.js';
 import { validatePasswordOptions, validateCredentialMessageOptions } from './credentials.js';
@@ -122,6 +123,7 @@ export function validateSettings(input: unknown): asserts input is Settings {
     throw new ServiceError(
       'The complimentary tier ID is reserved for administrator-managed access.',
     );
+  validateOnboardingRoles(settings as unknown as Settings, tiers);
   if (!Array.isArray(mappings) || mappings.length > 20)
     throw new ServiceError('Provide at most 20 path mappings.');
   for (const item of mappings) {
@@ -154,7 +156,7 @@ export function validateSettings(input: unknown): asserts input is Settings {
   if (
     settings.auto_create_new_subscribers &&
     (!settings.discord_enabled ||
-      (settings.new_subscriber_source !== 'stripe' && !settings.discord_message_events))
+      (settings.new_subscriber_source === 'trusted_messages' && !settings.discord_message_events))
   )
     throw new ServiceError(
       'New-subscriber Jellyfin accounts require Discord and a configured Stripe or trusted subscription message source.',
@@ -165,18 +167,15 @@ export function validateSettings(input: unknown): asserts input is Settings {
       !(
         settings.discord_message_events ||
         settings.discord_role_events ||
-        settings.new_subscriber_source === 'stripe'
+        settings.new_subscriber_source === 'stripe' ||
+        settings.new_subscriber_source === 'mee6_roles'
       ))
   )
     throw new ServiceError(
       'Automation requires a connected Discord configuration and a message or role event source.',
     );
-  if (
-    !['trusted_messages', 'stripe'].includes(
-      String(settings.new_subscriber_source ?? 'trusted_messages'),
-    )
-  )
+  if (!SUBSCRIBER_SOURCES.some((source) => source === settings.new_subscriber_source))
     throw new ServiceError(
-      'Choose trusted subscription messages or Stripe as the subscriber source.',
+      'Choose MEE6 paid roles, trusted subscription messages or Stripe as the subscriber source.',
     );
 }

@@ -12,6 +12,13 @@ export interface MediaServerObservation {
   id: string;
   observed_at: number;
 }
+export interface OnboardingRoles {
+  guild_id: string;
+  verified_role_id: string;
+  tos_role_id: string;
+  tiers: Array<{ tier_id: string; role_id: string }>;
+}
+export const SUBSCRIBER_SOURCES = ['trusted_messages', 'stripe', 'mee6_roles'] as const;
 export interface Settings {
   emby_url: string;
   emby_api_key: string;
@@ -47,7 +54,8 @@ export interface Settings {
   auto_provision: boolean;
   /** Future verified subscribers only; existing membership choices stay unchanged. */
   auto_create_new_subscribers?: boolean;
-  new_subscriber_source?: 'trusted_messages' | 'stripe';
+  new_subscriber_source?: (typeof SUBSCRIBER_SOURCES)[number];
+  onboarding_roles?: OnboardingRoles;
   auto_disable: boolean;
   disable_on_cancel: boolean;
   membership_tiers?: MembershipTier[];
@@ -87,6 +95,7 @@ export const DEFAULT_SETTINGS: Settings = {
   auto_provision: false,
   auto_create_new_subscribers: false,
   new_subscriber_source: 'trusted_messages',
+  onboarding_roles: undefined,
   auto_disable: false,
   disable_on_cancel: false,
   membership_tiers: structuredClone(DEFAULT_MEMBERSHIP_TIERS),

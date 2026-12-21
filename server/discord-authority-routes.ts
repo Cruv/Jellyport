@@ -4,7 +4,7 @@ import { ServiceError } from './errors.js';
 import { DEFAULT_MEMBERSHIP_TIERS, validateMembershipTiers } from './memberships.js';
 import type { Service } from './service.js';
 import type { StripeIntegration } from './stripe-integration.js';
-import type { Settings } from './types.js';
+import { SUBSCRIBER_SOURCES, type Settings } from './types.js';
 import { WorkflowReviews } from './workflow-reviews.js';
 
 type Proposal = Pick<
@@ -197,9 +197,7 @@ export class DiscordAuthorityReviews {
         for (const id of [next.discord_guild_id, next.discord_member_role_id])
           if (typeof id !== 'string' || (id && !/^[0-9]{5,22}$/.test(id)))
             throw new ServiceError('Enter valid Discord server and subscriber role IDs.');
-        if (
-          !['stripe', 'trusted_messages'].includes(next.new_subscriber_source ?? 'trusted_messages')
-        )
+        if (!SUBSCRIBER_SOURCES.includes(next.new_subscriber_source ?? 'trusted_messages'))
           throw new ServiceError('Choose a supported billing source.');
         if (next.membership_tiers !== undefined) validateMembershipTiers(next.membership_tiers);
         const plan = this.plan(current, next);

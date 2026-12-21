@@ -1,3 +1,13 @@
+import { checkUnusedAccounts, subscriberGuard, type NewSubscriberGuard } from './signup-guard.js';
+import {
+  onboardingRoleChange,
+  requireOnboardingRoles,
+  bindOnboarding,
+  assertOnboarding,
+  reconcileOnboarding,
+  type OnboardingRequest,
+  type OnboardingDelivery,
+} from './role-onboarding.js';
 import {
   assertMigrationSource,
   migrationSourceScope,
@@ -156,6 +166,7 @@ export interface ReviewedHistoryTarget {
   template_user_id: string;
 }
 export interface JobRequest {
+  role_onboarding?: OnboardingRequest;
   stripe_entitlement?: StripeEntitlementFact;
   /** Exact exemptions approved in the event-bound membership review. */
   stripe_price_review?: { job_id: string; family: boolean | null };
@@ -434,6 +445,8 @@ export interface SubscriptionInput {
   emitted_at?: string | null;
 }
 export interface BotAdapter {
+  onboardingRoles?(): Promise<{ guild_id: string; roles: Array<{ id: string; name: string }> }>;
+  onboardingMember?(id: string): Promise<{ id: string; username: string; roles: string[] }>;
   status(): Record<string, unknown>;
   authority?(): string;
   recipientIdentity(
@@ -448,6 +461,7 @@ export interface BotAdapter {
     url: string,
     requireMembership?: boolean,
     message?: string,
+    onboarding?: OnboardingDelivery,
   ): Promise<BotMessageReceipt | void>;
   listTagRoles?(): Promise<{
     roles: Array<{ id: string; name: string; manageable: boolean }>;
@@ -567,13 +581,6 @@ class NewSubscriberOptInRequired extends ServiceError {}
 class SubscriptionSourceChanged extends ServiceError {}
 class DiscordAuthorityChanged extends ServiceError {}
 class AutomaticDisablePaused extends ServiceError {}
-interface NewSubscriberGuard {
-  stripe_entitlement?: StripeEntitlementFact;
-  revision: string;
-  emitted_at: string;
-  event_id: string;
-  enrolled_membership?: Membership;
-}
 export interface MigrationOwnerMembership {
   discord_user_id: string;
   status: 'active' | 'complimentary' | 'unlinked' | 'inactive' | 'unavailable' | 'held';
@@ -1801,7 +1808,7 @@ export class Service {
   }
   recipientRequiresMembershipRole(discordId: string): boolean {
     return (
-      this.store.settings().new_subscriber_source !== 'stripe' &&
+      !['stripe', 'mee6_roles'].includes(this.store.settings().new_subscriber_source ?? '') &&
       this.recipientRequiresSubscription(discordId)
     );
   }
@@ -2888,6 +2895,17 @@ export class Service {
       throw new DiscordAuthorityChanged(
         'Discord membership authority changed. Review the queued household work again.',
       );
+    if (
+      request.automatic_subscription_source !== undefined &&
+      request.automatic_subscription_source !== 'mee6_roles' &&
+      !request.access_disabled &&
+      this.store.settings().new_subscriber_source === 'mee6_roles'
+    )
+      throw new SubscriptionSourceChanged(
+        'The onboarding source changed. Review the account before retrying.',
+      );
+    if (request.automatic_subscription_source === 'mee6_roles')
+      assertOnboarding(this, request, settings);
     if (request.automatic_subscription_source !== undefined) {
       this.assertAutomaticSubscriptionSource(request.automatic_subscription_source);
       if (request.discord_user_id) this.assertDiscordAuthority(request.discord_user_id, settings);
@@ -2983,47 +3001,8 @@ export class Service {
       throw new ServiceError('The membership changed. Review its current tier before retrying.');
     return member;
   }
-  private newSubscriberGuard(
-    event: SubscriptionEvent,
-    settings: Settings,
-  ): NewSubscriberGuard | null {
-    const activation = this.newSubscriberPolicy.activation(settings);
-    const emitted = Date.parse(event.emitted_at ?? '');
-    const time = Date.now();
-    if (event.source === 'stripe') {
-      if (
-        settings.new_subscriber_source !== 'stripe' ||
-        !activation ||
-        !event.stripe_entitlement?.is_new
-      )
-        return null;
-      this.assertStripeEntitlement(event.stripe_entitlement);
-      if (
-        Date.parse(event.stripe_entitlement.created_at) < Date.parse(activation.enabled_at) ||
-        Date.parse(event.created_at) < Date.parse(activation.enabled_at)
-      )
-        return null;
-      return {
-        revision: activation.revision,
-        emitted_at: event.emitted_at!,
-        event_id: event.id,
-        stripe_entitlement: event.stripe_entitlement,
-      };
-    }
-    if (
-      !activation ||
-      settings.new_subscriber_source === 'stripe' ||
-      event.source !== 'mee6_message' ||
-      !event.detail?.trim() ||
-      !Number.isFinite(Date.parse(event.created_at)) ||
-      Date.parse(event.created_at) < Date.parse(activation.enabled_at) ||
-      !Number.isFinite(emitted) ||
-      emitted < Date.parse(activation.enabled_at) ||
-      emitted > time + 30_000 ||
-      time - emitted > 10 * 60_000
-    )
-      return null;
-    return { revision: activation.revision, emitted_at: event.emitted_at!, event_id: event.id };
+  private newSubscriberGuard(event: SubscriptionEvent, settings: Settings) {
+    return subscriberGuard(this, (fact) => this.assertStripeEntitlement(fact), event, settings);
   }
   /** Existing ownership and administrator opt-ins always outrank the cutover policy. */
   private assertNewSubscriberIdentity(
@@ -3927,6 +3906,8 @@ export class Service {
           plan.settings,
           plan.existing?.revision,
         );
+        if (automaticSource === 'mee6_roles')
+          bindOnboarding(this, plan.settings, discordId, plan.tier.id, queuedRequests, job);
         for (const link of plan.adoptedLinks)
           this.store.saveLink(
             discordId,
@@ -3984,6 +3965,15 @@ export class Service {
           undefined,
           delivery?.authorize,
         );
+        if (automaticSource === 'mee6_roles')
+          await requireOnboardingRoles(
+            this,
+            discordId,
+            this.store.settings(),
+            tierId,
+            1,
+            delivery?.authorize,
+          );
         const result = this.commitMembershipProvision(
           plan,
           discordId,
@@ -4489,6 +4479,7 @@ export class Service {
     } else if (member?.access_mode === 'complimentary') saved();
     else if (
       this.reviewStripeMigrationMembership &&
+      settings.new_subscriber_source !== 'mee6_roles' &&
       (settings.new_subscriber_source === 'stripe' || !member)
     ) {
       const billing = await this.reviewStripeMigrationMembership(discordId, signal, draft);
@@ -5861,6 +5852,7 @@ export class Service {
     beforeCreate?: () => Promise<void>,
     migrationPin?: MigrationDestination,
     confirmMigrationSource?: () => Promise<void>,
+    confirmPaidRoles?: () => Promise<unknown>,
   ): Promise<[MediaUser, boolean, string | null]> {
     const roleGuard = async () => {
       if (template.accountRole) await this.requireRoleServer(jellyfin, template.accountRole);
@@ -5984,6 +5976,7 @@ export class Service {
         await confirmMigrationSource();
         await validatePin(confirmedTarget, false);
       }
+      if (confirmPaidRoles) await confirmPaidRoles();
       guard();
       // Persist before the POST: a process exit between sending the request and receiving
       // its response must require inspection, rather than replaying account creation.
@@ -6821,64 +6814,26 @@ export class Service {
     guard();
     let newSubscriberDiscordUsername: string | undefined;
     const assertNewSourceBeforeCreate = async () => {
-      if (!request.new_subscriber_policy_revision) return;
+      if (
+        !request.new_subscriber_policy_revision &&
+        !(request.role_onboarding && !request.source_user_id)
+      )
+        return;
       const member = this.assertMembershipRequest(request, settings)!;
-      const names = new Set(
-        [
-          member.base_username,
-          ...(newSubscriberDiscordUsername ? [newSubscriberDiscordUsername] : []),
-        ]
-          .flatMap((base) => automaticAccountNameCandidates(base, settings))
-          .map(caseFold),
-      );
-      const isCreatedSibling = (id: string | null, name: string) => {
-        const link = id ? this.store.linkForRemote(id) : null;
-        return Boolean(
-          link &&
-          link.discord_user_id === request.discord_user_id &&
-          link.membership_slot !== request.membership_slot &&
-          link.username === name &&
-          membershipUsername(member.base_username, link.membership_slot, settings) === name &&
-          job.results.some(
-            (result) =>
-              result.created === true &&
-              ['completed', 'partial'].includes(result.status) &&
-              result.target_user_id === id &&
-              result.username === name,
+      await checkUnusedAccounts(
+        this,
+        member,
+        request,
+        job,
+        settings,
+        newSubscriberDiscordUsername,
+        jellyfin,
+        guard,
+        () =>
+          this.withClient(settings, 'emby', (client) =>
+            verifiedRoster(this.store, settings, 'emby', client),
           ),
-        );
-      };
-      if (
-        [...names].some((name) => {
-          const local = this.store.account(name);
-          return local && !isCreatedSibling(local.remote_id, local.username);
-        })
-      )
-        throw new ServiceError('An existing local account appeared. Review its identity manually.');
-      if (Boolean(settings.emby_url) !== Boolean(settings.emby_api_key))
-        throw new ServiceError(
-          'Verify the configured Emby connection before automatic onboarding.',
-        );
-      if (settings.emby_url && settings.emby_api_key) {
-        const sources = await this.withClient(settings, 'emby', (client) =>
-          verifiedRoster(this.store, settings, 'emby', client),
-        );
-        guard();
-        if (sources.some((source) => names.has(caseFold(source.Name))))
-          throw new ServiceError(
-            'An existing Emby account appeared. Review its Jellyfin opt-in manually.',
-          );
-      }
-      const targets = await jellyfin.users();
-      guard();
-      if (
-        targets.some(
-          (target) => names.has(caseFold(target.Name)) && !isCreatedSibling(target.Id, target.Name),
-        )
-      )
-        throw new ServiceError(
-          'An existing Jellyfin account appeared. Review its Jellyfin opt-in manually.',
-        );
+      );
     };
     const currentTarget = this.mappedTarget(
       await jellyfin.users(),
@@ -6895,7 +6850,7 @@ export class Service {
         currentTarget,
         username,
       );
-    if (request.new_subscriber_policy_revision && currentTarget)
+    if ((request.new_subscriber_policy_revision || request.role_onboarding) && currentTarget)
       throw new ServiceError(
         'An existing Jellyfin account appeared. Review its identity manually.',
       );
@@ -7006,7 +6961,8 @@ export class Service {
         throw new ServiceError(
           'Discord returned a different recipient identity. Review the mapping.',
         );
-      if (request.new_subscriber_policy_revision) newSubscriberDiscordUsername = identity.username;
+      if (request.new_subscriber_policy_revision || request.role_onboarding)
+        newSubscriberDiscordUsername = identity.username;
       const memberMapping = this.mappings.getForDiscord(recipient, settings, slot);
       if (memberMapping && memberMapping.id !== mapping?.id)
         throw new ServiceError(
@@ -7182,10 +7138,21 @@ export class Service {
               },
               pinCreatedTarget,
               false,
-              Boolean(request.new_subscriber_policy_revision),
+              Boolean(request.new_subscriber_policy_revision || request.role_onboarding),
               assertNewSourceBeforeCreate,
               migrationPin,
               source ? confirmSourceAtBoundary : undefined,
+              request.role_onboarding
+                ? () =>
+                    requireOnboardingRoles(
+                      this,
+                      request.discord_user_id!,
+                      settings,
+                      request.role_onboarding!.tier,
+                      slot,
+                      guard,
+                    )
+                : undefined,
             );
         Object.assign(result, { created, target_user_id: target.Id });
         destinationId = target.Id;
@@ -7684,6 +7651,19 @@ export class Service {
           const bot = this.requireBot();
           deliveryAccess?.assertCurrent();
           const requiresMembership = this.recipientRequiresMembershipRole(recipient);
+          const roles =
+            settings.new_subscriber_source === 'mee6_roles' ||
+            this.store.settings().new_subscriber_source === 'mee6_roles'
+              ? await requireOnboardingRoles(
+                  this,
+                  recipient,
+                  settings,
+                  request.role_onboarding?.tier,
+                  slot,
+                  guard,
+                )
+              : undefined;
+          guard();
           const pending: BotMessageHistory = {
             id: randomUUID(),
             kind: 'credentials',
@@ -7706,6 +7686,7 @@ export class Service {
               publicUrl,
               requiresMembership,
               message,
+              ...(roles ? ([roles] as const) : []),
             );
           } catch (error) {
             deliveryIssue = error instanceof DiscordDeliveryError ? error.issue : 'send_error';
@@ -8306,6 +8287,9 @@ export class Service {
     if (!['applied', 'ignored'].includes(event.status))
       throw new ServiceError('Stripe membership action requires administrator review.');
   }
+  async onboardingRoleChange(owner: string, before: string[], after: string[], guild: string) {
+    if (!this.stopping) await onboardingRoleChange(this, owner, before, after, guild);
+  }
   async recordSubscription(incoming: SubscriptionInput): Promise<SubscriptionEvent> {
     const settings = this.store.settings();
     if (incoming.guild_id !== undefined && incoming.guild_id !== settings.discord_guild_id)
@@ -8409,6 +8393,8 @@ export class Service {
         ? settings.auto_provision
         : settings.auto_disable && (event.action === 'expire' || settings.disable_on_cancel);
     if (settings.new_subscriber_source === 'stripe' && event.source !== 'stripe') automatic = false;
+    if (settings.new_subscriber_source === 'mee6_roles' && event.action === 'subscribe')
+      automatic = false;
     if (event.action === 'subscribe') {
       try {
         const tier = this.subscriptionTier(event, settings);
@@ -8417,6 +8403,7 @@ export class Service {
         if (
           settings.auto_create_new_subscribers &&
           settings.new_subscriber_source !== 'stripe' &&
+          settings.new_subscriber_source !== 'mee6_roles' &&
           settings.auto_provision &&
           event.source !== 'mee6_message' &&
           event.discord_user_id &&
@@ -8446,6 +8433,7 @@ export class Service {
       settings.auto_provision &&
       settings.auto_create_new_subscribers &&
       settings.new_subscriber_source !== 'stripe' &&
+      settings.new_subscriber_source !== 'mee6_roles' &&
       event.action === 'subscribe' &&
       event.discord_user_id &&
       ['discord_role', 'role_reconciliation'].includes(event.source ?? '') &&
@@ -8497,6 +8485,7 @@ export class Service {
     return this.subscriptionMutex.run(async () => {
       const event = this.store.subscription(id);
       if (!event) throw new ServiceError('Subscription event not found.');
+      if (event.source === 'mee6_roles') return event;
       if (['applied', 'ignored', 'canceled', 'processing'].includes(event.status)) return event;
       if (event.status === 'superseded' || event.stripe_price_review_accepted) return event;
       if (event.stripe_price_review_required) return event;
@@ -8505,6 +8494,12 @@ export class Service {
       const operationSettings = this.store.settings();
       let expiryMutationStarted = false;
       const assertSource = () => {
+        if (
+          automatic &&
+          event.action === 'subscribe' &&
+          this.store.settings().new_subscriber_source === 'mee6_roles'
+        )
+          throw new SubscriptionSourceChanged('Paid onboarding uses Discord tier roles.');
         if (automatic) this.assertAutomaticSubscriptionSource(event.source);
         if (event.discord_user_id) {
           if (automatic && !event.discord_authority && operationSettings.discord_guild_id)
@@ -9105,6 +9100,7 @@ export class Service {
   }
 
   private async reconcileMembershipPass(): Promise<void> {
+    if (!this.stopping && this.bot) await reconcileOnboarding(this);
     const settings = this.store.settings();
     const bot = this.bot;
     if (this.stopping || !settings.discord_role_events || !settings.discord_member_role_id || !bot)
@@ -9150,7 +9146,7 @@ export class Service {
         continue;
       const active = await bot.membershipActive(memberId);
       if (!stillCurrent()) return;
-      if (active === null) continue;
+      if (active === null || (active && settings.new_subscriber_source === 'mee6_roles')) continue;
       if (active && member?.active === false && member.inactive_reason === 'cancel') continue;
       const limit = member?.account_limit ?? 1;
       const needsRenewal =
@@ -9176,7 +9172,12 @@ export class Service {
         emitted_at: now(),
       });
     }
-    if (settings.auto_provision && bot.activeMemberPage && stillCurrent()) {
+    if (
+      settings.new_subscriber_source !== 'mee6_roles' &&
+      settings.auto_provision &&
+      bot.activeMemberPage &&
+      stillCurrent()
+    ) {
       const page = await bot.activeMemberPage(cursor.roster);
       if (!stillCurrent()) return;
       if (

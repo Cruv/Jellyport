@@ -1,5 +1,11 @@
 # Jellyport changelog
 
+## [0.38.0] - 2026-12-20
+
+- Welcome paid members automatically when MEE6 gives them a tier role and they hold Verified Crewmember and Blackbeard ToS.
+- Choose the roles by name in Settings. The bot sends each new password privately and imports history only for approved Emby owners.
+- See the original operation in Memberships if onboarding needs attention.
+
 ## [0.37.0] - 2026-12-20
 
 - Approve all ready Emby users in one action, including exact Discord usernames and covered household accounts such as `alex_2`.

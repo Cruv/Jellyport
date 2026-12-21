@@ -5,6 +5,8 @@ findings retain the dates and inputs of those checks; they are not current scan
 results. Current verification and publication procedures are in
 [development](development.md).
 
+For paid signups, see [private onboarding with MEE6 tier roles](discord-onboarding.md). The paid tier, Verified Crewmember and Blackbeard ToS must all be present in the same Discord server.
+
 The current migration scope is played and favorite flags only. It uses modern
 partial-field positive writes and independent flag readback, preserving unrelated
 destination values. Resume, counts, dates, ratings, playlists, Emby preferences and

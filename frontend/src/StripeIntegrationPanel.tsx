@@ -1,14 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Callout, Icon, Modal } from './components';
 import DiscordMemberPicker from './DiscordMemberPicker';
-import {
-  IdentityReviewResult,
-  StripeIdentityAccountReview,
-  useIdentityRolePolling,
-} from './IdentityReviewPanel';
-import type { IdentityReviewApplyResult } from '../../server/identity-review-types';
 import type { StripePriceReview } from '../../server/stripe-routes';
-import { Pagination, TabPanel, Tabs, usePagination } from './ui-layout';
+import { Pagination, usePagination } from './ui-layout';
 import { date, num, type Api, type DiscordMember, type MembershipTier, type Notify } from './types';
 
 // Only this fixed permission diagnostic may replace the generic sync failure.
@@ -95,11 +89,12 @@ export default function StripeIntegrationPanel({
   tiers: MembershipTier[];
   active?: boolean;
 }) {
-  const [tab, setTab] = useState('connection');
+  const [showCleanup, setShowCleanup] = useState(false);
   const [status, setStatus] = useState<StripeIntegrationStatus | null>(null);
   const [subscriptions, setSubscriptions] = useState<StripeSubscriptionReview[]>([]);
-  const [loadedRows, setLoadedRows] = useState(false);
-  const [rowsRevision, setRowsRevision] = useState('');
+  const [matches, setMatches] = useState<StripeMatches>();
+  const [matchError, setMatchError] = useState('');
+  const customerRead = useRef<AbortController | null>(null);
   const [syncEnabled, setSyncEnabled] = useState(false);
   const [automationEnabled, setAutomationEnabled] = useState(false);
   const [roleCleanupEnabled, setRoleCleanupEnabled] = useState(false);
@@ -112,21 +107,7 @@ export default function StripeIntegrationPanel({
   const [priceTiers, setPriceTiers] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
-  const [query, setQuery] = useState('');
-  const [scope, setScope] = useState('unlinked');
-  const [review, setReview] = useState<StripeSubscriptionReview | null>(null);
-  const [mediaReview, setMediaReview] = useState(false);
-  const [mediaBusy, setMediaBusy] = useState(false);
-  const [identityResult, setIdentityResult] = useState<IdentityReviewApplyResult | null>(null);
-  const [identityRoleRefresh, setIdentityRoleRefresh] = useState(0);
-  useIdentityRolePolling(
-    api,
-    notify,
-    active,
-    identityResult,
-    setIdentityResult,
-    identityRoleRefresh,
-  );
+  const [review, setReview] = useState<StripeSubscriptionReview>();
   const [reviewRevision, setReviewRevision] = useState('');
   const [disconnectRevision, setDisconnectRevision] = useState<string | null>(null);
   const [priceReview, setPriceReview] = useState<StripePriceReview | null>(null);
@@ -141,17 +122,10 @@ export default function StripeIntegrationPanel({
   const controller = useRef<AbortController | null>(null);
   const changing = useRef(false);
   const version = useRef(0);
-  const reviewEpoch = useRef(0);
-  const currentReview = useRef({ customer: '', revision: '', statusRevision: '', active: false });
-  currentReview.current = {
-    customer: review?.customer_id || '',
-    revision: reviewRevision,
-    statusRevision: status?.revision || '',
-    active: active && tab === 'review',
-  };
-
   const acceptStatus = useCallback((value: StripeIntegrationStatus) => {
-    setStatus(value);
+    setStatus({ ...value });
+    setMatches(undefined);
+    setMatchError('');
     if (!initialized.current || !configDirty.current) {
       initialized.current = true;
       draftRevision.current = value.revision;
@@ -166,9 +140,10 @@ export default function StripeIntegrationPanel({
   }, []);
 
   const read = useCallback(
-    async (manual = false, rows = false) => {
+    async (manual = false) => {
       if (changing.current) return;
-      if (manual) setIdentityRoleRefresh((value) => value + 1);
+      customerRead.current?.abort();
+      setMatches(undefined);
       controller.current?.abort();
       const abort = new AbortController();
       controller.current = abort;
@@ -176,27 +151,15 @@ export default function StripeIntegrationPanel({
       setBusy('load');
       setError('');
       try {
-        const [value, list] = await Promise.all([
-          api<StripeIntegrationStatus>('/api/stripe/status', { signal: abort.signal }),
-          rows
-            ? api<{ revision: string; subscriptions: StripeSubscriptionReview[] }>(
-                '/api/stripe/subscriptions',
-                {
-                  signal: abort.signal,
-                },
-              )
-            : Promise.resolve(null),
-        ]);
+        const value = await api<StripeIntegrationStatus>('/api/stripe/status', {
+          signal: abort.signal,
+        });
         if (!mounted.current || abort.signal.aborted || current !== version.current) return;
         acceptStatus(value);
-        if (list) {
-          setSubscriptions(list.subscriptions);
-          setRowsRevision(list.revision);
-          setLoadedRows(true);
-        }
         if (manual) notify('Stripe status refreshed.');
       } catch {
         if (!mounted.current || abort.signal.aborted || current !== version.current) return;
+        setMatches(undefined);
         const detail = 'Stripe data could not be loaded. Refresh to retry.';
         setError(detail);
         if (manual) notify(detail, true);
@@ -208,14 +171,22 @@ export default function StripeIntegrationPanel({
   );
 
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      setStatus(null);
+      setSubscriptions([]);
+      setMatches(undefined);
+      setReview(undefined);
+      setDisconnectRevision(null);
+      return;
+    }
     mounted.current = true;
     setPriceReview(null);
+    setReview(undefined);
+    setMember(null);
     void read();
     const field = key.current;
     return () => {
       mounted.current = false;
-      reviewEpoch.current++;
       version.current++;
       controller.current?.abort();
       changing.current = false;
@@ -226,12 +197,50 @@ export default function StripeIntegrationPanel({
   }, [active, read]);
 
   useEffect(() => {
-    if (active && tab === 'review' && !loadedRows && status?.configured && !status.running)
-      void read(false, true);
-  }, [active, tab, status?.revision, status?.running, read]);
+    if (
+      !active ||
+      !status?.configured ||
+      status.running ||
+      status.last_error ||
+      !status.last_sync ||
+      status.role_cleanup?.running
+    )
+      return;
+    const controller = new AbortController();
+    customerRead.current = controller;
+    const { signal } = controller;
+    void Promise.all([
+      api<{ revision: string; subscriptions: StripeSubscriptionReview[] }>(
+        '/api/stripe/subscriptions',
+        { signal },
+      ),
+      api<StripeMatches>('/api/stripe/matches', { signal }),
+    ])
+      .then(([list, links]) => {
+        if (signal.aborted) return;
+        if (list.revision !== status.revision || links.status_revision !== status.revision) {
+          setMatchError('Billing data changed. Refresh status to reload the current customers.');
+          return;
+        }
+        if (
+          !Array.isArray(list.subscriptions) ||
+          !Array.isArray(links.matches) ||
+          !Array.isArray(links.manual) ||
+          !links.revision
+        )
+          throw Error();
+        setSubscriptions(list.subscriptions);
+        setMatches(links);
+      })
+      .catch(() => {
+        if (!signal.aborted)
+          setMatchError('Could not load Discord matches. Refresh status to retry.');
+      });
+    return () => controller.abort();
+  }, [api, active, status]);
 
   useEffect(() => {
-    if (!active || demo || tab !== 'cleanup' || !status?.configured) return;
+    if (!active || demo || !showCleanup || !status?.configured) return;
     const abort = new AbortController();
     const manual = cleanupRolesNotify.current;
     cleanupRolesNotify.current = false;
@@ -254,13 +263,22 @@ export default function StripeIntegrationPanel({
         if (!abort.signal.aborted) setCleanupRolesBusy(false);
       });
     return () => abort.abort();
-  }, [api, notify, active, demo, tab, status?.configured, status?.revision, cleanupRolesRefresh]);
+  }, [
+    api,
+    notify,
+    active,
+    demo,
+    showCleanup,
+    status?.configured,
+    status?.revision,
+    cleanupRolesRefresh,
+  ]);
 
   useEffect(() => {
     if (!active || demo || !(status?.running || status?.role_cleanup?.running) || busy) return;
-    const timer = setTimeout(() => void read(false, tab === 'review'), 2500);
+    const timer = setTimeout(() => void read(), 2500);
     return () => clearTimeout(timer);
-  }, [active, demo, status?.running, status?.role_cleanup?.running, busy, read, tab]);
+  }, [active, demo, status?.running, status?.role_cleanup?.running, busy, read]);
 
   async function mutate(
     kind: string,
@@ -312,89 +330,36 @@ export default function StripeIntegrationPanel({
       acceptStatus(value);
       if ((kind === 'save' && body.api_key) || kind === 'disconnect') {
         setSubscriptions([]);
-        setRowsRevision('');
       }
       if (kind === 'disconnect') {
+        setShowCleanup(false);
         if (key.current) key.current.value = '';
         setDisconnectRevision(null);
-        setReview(null);
+        setReview(undefined);
         setMember(null);
         setCleanupRoles(null);
         setCleanupRolesError(false);
         setCleanupRolesBusy(false);
       }
-      setLoadedRows(false);
       if (kind === 'link' || kind === 'unlink') {
-        setReview(null);
+        setReview(undefined);
         setMember(null);
       }
       notify(message);
     } catch (reason: unknown) {
       if (!mounted.current || abort.signal.aborted || current !== version.current) return;
+      if (['matches', 'link', 'unlink'].includes(kind)) {
+        setMatches(undefined);
+        setMatchError('');
+      }
       const detail =
         kind === 'save'
           ? reviewingPrice && reason instanceof Error
             ? reason.message
             : 'Stripe settings could not be saved. Refresh to check the saved configuration, then re-enter the key if needed.'
-          : 'The Stripe action could not be completed. Refresh the latest data before retrying.';
-      setError(detail);
-      notify(detail, true);
-    } finally {
-      if (current === version.current) {
-        changing.current = false;
-        if (mounted.current && !abort.signal.aborted) setBusy('');
-      }
-    }
-  }
-
-  async function resolveCandidate() {
-    if (
-      !active ||
-      tab !== 'review' ||
-      demo ||
-      changing.current ||
-      busy ||
-      !review?.proposed_discord_id ||
-      !status ||
-      status.running ||
-      status.revision !== reviewRevision
-    )
-      return;
-    changing.current = true;
-    controller.current?.abort();
-    const abort = new AbortController();
-    controller.current = abort;
-    const current = ++version.current;
-    const epoch = reviewEpoch.current;
-    const customer = review.customer_id;
-    const revision = reviewRevision;
-    const proposedId = review.proposed_discord_id;
-    const stillCurrent = () =>
-      mounted.current &&
-      !abort.signal.aborted &&
-      current === version.current &&
-      epoch === reviewEpoch.current &&
-      currentReview.current.active &&
-      currentReview.current.customer === customer &&
-      currentReview.current.revision === revision &&
-      currentReview.current.statusRevision === revision;
-    setBusy('resolve');
-    setError('');
-    try {
-      const result = await api<{ member: DiscordMember }>('/api/stripe/resolve-candidate', {
-        method: 'POST',
-        body: { customer_id: customer, expected_revision: revision },
-        signal: abort.signal,
-      });
-      if (!stillCurrent()) return;
-      if (result.member.id !== proposedId || !result.member.username)
-        throw new Error('Unexpected candidate.');
-      setMember(result.member);
-      notify('Suggested Discord member found. Confirm ownership before approving the link.');
-    } catch {
-      if (!stillCurrent()) return;
-      const detail =
-        'The suggested Discord member could not be resolved. Search the server members below or refresh this review.';
+          : kind === 'link' || kind === 'unlink' || kind === 'matches'
+            ? 'Could not confirm the link change. Refresh status to see the saved links.'
+            : 'The Stripe action could not be completed. Refresh the latest data before retrying.';
       setError(detail);
       notify(detail, true);
     } finally {
@@ -431,7 +396,7 @@ export default function StripeIntegrationPanel({
             ))))
     ) {
       const detail =
-        'Role cleanup needs a synced live Stripe key, periodic billing refresh, and at least one removable subscriber role. Check the Role cleanup tab.';
+        'Role cleanup needs a synced live Stripe key, periodic billing refresh, and at least one removable subscriber role. Open Subscriber role cleanup.';
       setError(detail);
       notify(detail, true);
       return;
@@ -454,35 +419,43 @@ export default function StripeIntegrationPanel({
         ? 'Subscriber role cleanup settings saved.'
         : automationEnabled
           ? 'Stripe membership automation settings saved. Existing subscribers remain protected by the activation baseline.'
-          : 'Stripe settings saved. Account changes remain under review.',
+          : 'Stripe settings saved.',
     );
   }
 
   const prices = useMemo(() => {
     const values = new Map<string, string>();
     for (const row of subscriptions)
-      for (const price of row.prices) values.set(price.id, price.name || price.id);
-    for (const id of Object.keys(priceTiers)) if (!values.has(id)) values.set(id, id);
+      for (const price of row.prices)
+        if (!values.has(price.id)) values.set(price.id, price.name || 'Price ' + (values.size + 1));
+    for (const id of Object.keys(priceTiers))
+      if (!values.has(id)) values.set(id, 'Price ' + (values.size + 1));
     return [...values];
   }, [subscriptions, priceTiers]);
-  const filtered = subscriptions.filter((row) => {
-    if (scope === 'unlinked' && row.linked_discord_id) return false;
-    if (scope === 'linked' && !row.linked_discord_id) return false;
-    const term = query.trim().toLowerCase();
-    return [
-      row.customer_name,
-      row.customer_email,
-      row.customer_id,
-      row.subscription_id,
-      row.linked_discord_username,
-      ...row.prices.map((price) => price.name),
-    ].some((value) => value?.toLowerCase().includes(term));
-  });
-  const pagination = usePagination(filtered, 5, `${scope}:${query}`);
+  const byCustomer = new Map(subscriptions.map((row) => [row.customer_id, row]));
+  const linked = Array.from(byCustomer.values()).filter((row) => row.linked_discord_id);
+  const names = new Map(linked.map((row) => [row.linked_discord_id, row.linked_discord_username]));
+  const reviewName = review ? customerName(review) : '';
+  const staleReview =
+    !!review && (!matches || reviewRevision !== status?.revision || status?.running);
+  const closeReview = () => {
+    if (changing.current) return;
+    setReview(undefined);
+    setMember(null);
+    if (matches) setError('');
+  };
+  function editLink(row: StripeSubscriptionReview) {
+    if (!matches || busy || demo || changing.current) return;
+    setReview(row);
+    setReviewRevision(matches.status_revision);
+    setMember(null);
+    setError('');
+  }
   const cleanupPagination = usePagination(status?.role_cleanup?.reports || [], 5);
-  const selectedCleanupRoles = cleanupRoleIds.map((id) => ({
+  const selectedCleanupRoles = cleanupRoleIds.map((id, index) => ({
     id,
-    name: cleanupRoles?.roles.find((role) => role.id === id)?.name || `Unavailable role (${id})`,
+    name:
+      cleanupRoles?.roles.find((role) => role.id === id)?.name || `Unavailable role ${index + 1}`,
     manageable: cleanupRoles?.roles.some((role) => role.id === id && role.manageable) || false,
   }));
   const availableCleanupRoles = cleanupRoles
@@ -500,9 +473,8 @@ export default function StripeIntegrationPanel({
     10,
     cleanupRoleQuery,
   );
-  const suggested = status?.hints.find((hint) => hint.id === review?.proposed_discord_id);
   const tierLabel = (id: string | null) =>
-    tiers.find((tier) => tier.id === id)?.name ?? id ?? 'Unassigned';
+    tiers.find((tier) => tier.id === id)?.name ?? 'Unassigned';
   function closePriceReview() {
     pendingPriceSave.current = null;
     setPriceReview(null);
@@ -510,39 +482,6 @@ export default function StripeIntegrationPanel({
 
   return (
     <div className="settings-group" aria-label="Stripe billing integration">
-      <Callout
-        title={
-          status?.automation_enabled
-            ? 'Verified billing management'
-            : status?.role_cleanup?.enabled
-              ? 'Verified subscriber role cleanup'
-              : 'Billing review only'
-        }
-        icon="info"
-      >
-        {status?.role_cleanup?.enabled && !status.automation_enabled
-          ? 'Stripe subscription verification can remove only your selected subscriber roles. MEE6 continues initial role assignment and its normal cancellation cleanup. Media account automation remains separate.'
-          : status?.automation_enabled
-            ? 'Stripe access remains read-only. Verified paid periods can drive the Jellyport account actions you enabled; uncertain billing preserves existing access. Family and complimentary access remain admin-managed.'
-            : 'Stripe reads subscription status. Syncing and approving identity links do not create, disable, or change media accounts. Family and complimentary access remain admin-managed.'}
-      </Callout>
-      <IdentityReviewResult result={identityResult} />
-      <Tabs
-        id="settings-stripe"
-        label="Stripe integration sections"
-        tabs={[
-          { id: 'connection', label: 'Connection' },
-          { id: 'review', label: 'Review links' },
-          { id: 'cleanup', label: 'Role cleanup' },
-          { id: 'mee6', label: 'MEE6 identity hints' },
-        ]}
-        value={tab}
-        onChange={(value) => {
-          if (value !== tab) reviewEpoch.current++;
-          if (key.current) key.current.value = '';
-          setTab(value);
-        }}
-      />
       <section className="panel">
         <div className="panel-header">
           <div>
@@ -561,39 +500,65 @@ export default function StripeIntegrationPanel({
             className="btn btn-small btn-quiet"
             type="button"
             disabled={!!busy}
-            onClick={() => void read(true, tab === 'review')}
+            onClick={() => void read(true)}
           >
             <Icon name="refresh" /> Refresh status
           </button>
         </div>
         <div className="panel-body form-stack">
-          {error && !(review && active && tab === 'review') && (
+          {error && !review && (
             <p className="error-block" role="alert">
               {error}
             </p>
+          )}
+          {status && configDirty.current && draftRevision.current !== status.revision && (
+            <button
+              type="button"
+              className="btn btn-quiet"
+              disabled={!!busy}
+              onClick={() => {
+                configDirty.current = false;
+                if (key.current) key.current.value = '';
+                acceptStatus(status);
+                setError('');
+              }}
+            >
+              Reset draft to saved Stripe settings
+            </button>
           )}
           {!status && !error && <p role="status">Loading Stripe connection…</p>}
           {status && (
             <>
               <div className="job-meta">
+                <span>
+                  {status.automation_enabled
+                    ? 'Verified billing management'
+                    : status.role_cleanup?.enabled
+                      ? 'Verified subscriber role cleanup'
+                      : 'Billing review only'}
+                </span>
                 <span>{num(status.subscription_count)} subscriptions</span>
                 <span>{num(status.linked_customer_count)} customers linked</span>
                 <span>
                   Last successful sync: {status.last_sync ? date(status.last_sync) : 'Not run yet'}
                 </span>
               </div>
-              {status.verification && (
+              {!!status.verification?.owners_waiting && (
                 <p className="subtle">
-                  Last billing pass checked {num(status.verification.owners_checked)} households
-                  with {num(status.verification.invoice_reads)} invoice reads in{' '}
-                  {num(status.verification.verification_ms)} ms. Applying access decisions took{' '}
-                  {num(status.verification.action_ms)} ms.
-                  {status.verification.owners_waiting > 0 &&
-                    ` ${num(status.verification.owners_waiting)} households remain for a later pass.`}
-                  {status.verification.oversized_owners > 0 &&
-                    ` ${num(status.verification.oversized_owners)} households exceed the invoice verification limit and require review.`}
-                  {!!status.verification.failed_owners &&
-                    ` ${num(status.verification.failed_owners)} households kept their access after an incomplete invoice read.`}
+                  {num(status.verification.owners_waiting)} households remain for the next billing
+                  pass.
+                </p>
+              )}
+              {!!status.verification?.oversized_owners && (
+                <p role="alert">
+                  {num(status.verification.oversized_owners)} households exceed the invoice limit.
+                  Review their subscriptions in Stripe.
+                </p>
+              )}
+              {!!status.verification?.failed_owners && (
+                <p role="alert">
+                  Invoice reads failed for {num(status.verification.failed_owners)} households.
+                  Retry the sync.
                 </p>
               )}
               {status.running && (
@@ -608,16 +573,6 @@ export default function StripeIntegrationPanel({
                     : 'The last Stripe sync could not finish. Check the restricted key permissions and retry.'}
                 </p>
               )}
-              {status.automation_enabled && (
-                <Callout title="Verified Stripe membership automation enabled">
-                  Only approved Discord identities and mapped prices can drive access actions. New
-                  account creation and disabling also require the corresponding Jellyport automation
-                  switches. Existing Emby users remain opt-in.
-                  {status.automation_enabled_at && (
-                    <p>Activation baseline: {date(status.automation_enabled_at)}</p>
-                  )}
-                </Callout>
-              )}
               {status.automation_error && (
                 <p className="error-block" role="alert">
                   {status.automation_error}
@@ -626,7 +581,7 @@ export default function StripeIntegrationPanel({
               {!!status.automation_review_count && (
                 <p className="section-note">
                   {num(status.automation_review_count)} billing actions require review under
-                  Memberships → Events. Uncertain account creation is never retried automatically.
+                  Memberships → Events.
                 </p>
               )}
               <button
@@ -652,250 +607,218 @@ export default function StripeIntegrationPanel({
           )}
         </div>
       </section>
-      <TabPanel id="settings-stripe" tabId="connection" active={tab === 'connection'}>
-        <section className="panel">
-          <div className="panel-header">
-            <div>
-              <h3>Restricted key & sync</h3>
-              <p>Saves separately from other Jellyport settings.</p>
+      {matchError && (
+        <p className="error-block" role="alert">
+          {matchError}
+        </p>
+      )}
+      {status?.configured &&
+        status.last_sync &&
+        !status.running &&
+        !status.last_error &&
+        !error &&
+        !matches &&
+        !matchError && <p role="status">Matching customers to Discord…</p>}
+      {status && matches && (
+        <CustomerLinks
+          links={matches}
+          byCustomer={byCustomer}
+          linked={linked}
+          disabled={demo || !!busy || status.running}
+          edit={editLink}
+          confirm={() =>
+            void mutate(
+              'matches',
+              '/api/stripe/matches',
+              { revision: matches.revision },
+              'Discord matches confirmed.',
+            )
+          }
+        />
+      )}
+      <details
+        className="help-disclosure"
+        open={!status?.configured}
+        onToggle={(event) => {
+          if (!event.currentTarget.open && key.current) key.current.value = '';
+        }}
+      >
+        <summary>Stripe connection</summary>
+        <div className="panel-body form-stack">
+          <details className="help-disclosure">
+            <summary>Exact Stripe key permissions</summary>
+            <div className="support-note">
+              <p>
+                Create a restricted key in Stripe → Developers → API keys. Choose Read for
+                Customers, Products, Prices, Subscriptions, Checkout Sessions, and Invoices. Leave
+                every other permission at None. To grant invoice access, update the saved key in
+                Stripe and run Test &amp; sync Stripe.
+              </p>
             </div>
-          </div>
-          <div className="panel-body form-stack">
-            <details className="help-disclosure">
-              <summary>Exact Stripe key permissions</summary>
-              <div className="support-note">
-                <p>
-                  Create a restricted key in Stripe → Developers → API keys. Choose Read for
-                  Customers, Products, Prices, Subscriptions, Checkout Sessions, and Invoices. Leave
-                  every other permission at None. Invoices Read is required for migration membership
-                  checks, membership automation, and role cleanup. No write permissions are needed.
-                </p>
-                <p>
-                  Use a live key to inspect live subscriptions, including MEE6 subscriptions. Enter
-                  it only in the field below; Jellyport never returns the saved key. A blank field
-                  keeps the saved key.
+          </details>
+          <form
+            className="form-stack"
+            onSubmit={save}
+            aria-label="Stripe connection"
+            autoComplete="off"
+          >
+            <div className="field">
+              <label htmlFor="stripe-restricted-key">
+                Restricted Stripe API key{' '}
+                {status?.configured && <span className="optional mint">saved</span>}
+              </label>
+              <input
+                ref={key}
+                id="stripe-restricted-key"
+                type="password"
+                autoComplete="new-password"
+                spellCheck={false}
+                onChange={() => {
+                  configDirty.current = true;
+                }}
+                placeholder={status?.configured ? 'Saved · leave blank to keep' : 'rk_live_…'}
+                disabled={demo || !!busy || status?.running || !status}
+              />
+              <small>
+                Stored encrypted on the Jellyport server. The field is cleared after submission or
+                navigation.
+              </small>
+              {status?.configured && (
+                <small>
+                  Replacing the key clears cached billing data and approved customer links; sync and
+                  review them again.
+                </small>
+              )}
+            </div>
+            <div className="toggle-row">
+              <div>
+                <label htmlFor="stripe-sync-enabled" className="switch-label">
+                  Refresh billing every 15 minutes
+                </label>
+                <p className="muted text-tiny mt-4">
+                  Refreshes the subscription and invoice evidence for access decisions.
                 </p>
               </div>
-            </details>
-            <p className="section-note">
-              Migration membership checks need Invoices Read even when automation is off. For a
-              saved connection, add this permission to the existing restricted key in Stripe, then
-              choose Test & sync Stripe. Keep the existing key in Jellyport to preserve its saved
-              identity links.
-            </p>
-            <form
-              className="form-stack"
-              onSubmit={save}
-              aria-label="Stripe connection"
-              autoComplete="off"
-            >
-              <div className="field">
-                <label htmlFor="stripe-restricted-key">
-                  Restricted Stripe API key{' '}
-                  {status?.configured && <span className="optional mint">saved</span>}
-                </label>
+              <label className="toggle">
                 <input
-                  ref={key}
-                  id="stripe-restricted-key"
-                  type="password"
-                  autoComplete="new-password"
-                  spellCheck={false}
-                  onChange={() => {
+                  id="stripe-sync-enabled"
+                  type="checkbox"
+                  checked={syncEnabled}
+                  onChange={(event) => {
                     configDirty.current = true;
+                    setSyncEnabled(event.target.checked);
+                    if (!event.target.checked) setRoleCleanupEnabled(false);
                   }}
-                  placeholder={status?.configured ? 'Saved · leave blank to keep' : 'rk_live_…'}
                   disabled={demo || !!busy || status?.running || !status}
                 />
-                <small>
-                  Stored encrypted on the Jellyport server. The field is cleared after submission or
-                  navigation.
-                </small>
-                {status?.configured && (
-                  <small>
-                    Replacing the key clears cached billing data and approved customer links; sync
-                    and review them again.
-                  </small>
-                )}
-              </div>
-              <div className="toggle-row">
-                <div>
-                  <label htmlFor="stripe-sync-enabled" className="switch-label">
-                    Refresh billing every 15 minutes
-                  </label>
-                  <p className="muted text-tiny mt-4">
-                    Reads billing data. Media account changes require verified membership automation
-                    and the separate account-action switches. Subscriber role cleanup has its own
-                    opt-in policy.
-                  </p>
-                </div>
-                <label className="toggle">
-                  <input
-                    id="stripe-sync-enabled"
-                    type="checkbox"
-                    checked={syncEnabled}
-                    onChange={(event) => {
-                      configDirty.current = true;
-                      setSyncEnabled(event.target.checked);
-                      if (!event.target.checked) setRoleCleanupEnabled(false);
-                    }}
-                    disabled={demo || !!busy || status?.running || !status}
-                  />
-                  <span className="toggle-track" aria-hidden="true" />
-                </label>
-              </div>
-              <div className="toggle-row">
-                <div>
-                  <label htmlFor="stripe-automation-enabled" className="switch-label">
-                    Use verified Stripe billing for membership automation
-                  </label>
-                  <p className="muted text-tiny mt-4">
-                    First select Stripe as the subscription source in Settings → Automation →
-                    Membership automation, save and sync a live key, map prices, and approve
-                    customer identities. Enabling captures the existing subscriber baseline; it
-                    never bulk creates accounts. MEE6 messages and roles are optional.
-                  </p>
-                </div>
-                <label className="toggle">
-                  <input
-                    id="stripe-automation-enabled"
-                    type="checkbox"
-                    checked={automationEnabled}
-                    onChange={(event) => {
-                      configDirty.current = true;
-                      setAutomationEnabled(event.target.checked);
-                    }}
-                    disabled={
-                      demo ||
-                      !!busy ||
-                      status?.running ||
-                      !status ||
-                      !status.configured ||
-                      status.mode !== 'live' ||
-                      !status.last_sync
-                    }
-                  />
-                  <span className="toggle-track" aria-hidden="true" />
-                </label>
-              </div>
-              {prices.length > 0 && (
-                <details className="help-disclosure">
-                  <summary>Map Stripe prices to membership tiers</summary>
-                  <div className="form-stack">
-                    {prices.map(([id, name]) => (
-                      <div className="field" key={id}>
-                        <label htmlFor={`stripe-price-${id}`}>{name}</label>
-                        <small className="text-break">{id}</small>
-                        <select
-                          id={`stripe-price-${id}`}
-                          value={priceTiers[id] || ''}
-                          disabled={demo || !!busy || status?.running}
-                          onChange={(event) => {
-                            configDirty.current = true;
-                            setPriceTiers((current) => ({ ...current, [id]: event.target.value }));
-                          }}
-                        >
-                          <option value="">Not assigned</option>
-                          {tiers.map((tier) => (
-                            <option key={tier.id} value={tier.id}>
-                              {tier.name} · {tier.account_limit}{' '}
-                              {tier.account_limit === 1 ? 'account' : 'accounts'}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    ))}
-                  </div>
-                </details>
-              )}
-              <div className="button-row">
-                <button
-                  className="btn btn-primary"
-                  type="submit"
-                  disabled={demo || !!busy || status?.running || !status}
-                >
-                  {busy === 'save' ? 'Saving…' : 'Save Stripe settings'}
-                </button>
-                {status?.configured && (
-                  <button
-                    className="btn btn-danger"
-                    type="button"
-                    disabled={demo || !!busy}
-                    onClick={() => setDisconnectRevision(status.revision)}
-                  >
-                    Disconnect Stripe…
-                  </button>
-                )}
-                {status && configDirty.current && draftRevision.current !== status.revision && (
-                  <button
-                    type="button"
-                    className="btn btn-quiet"
-                    disabled={!!busy}
-                    onClick={() => {
-                      configDirty.current = false;
-                      if (key.current) key.current.value = '';
-                      acceptStatus(status);
-                      setError('');
-                    }}
-                  >
-                    Reset draft to saved Stripe settings
-                  </button>
-                )}
-              </div>
-            </form>
-          </div>
-        </section>
-      </TabPanel>
-      <TabPanel id="settings-stripe" tabId="cleanup" active={tab === 'cleanup'}>
-        <section className="panel">
-          <div className="panel-header">
-            <div>
-              <h3>Subscriber role cleanup</h3>
-              <p>A Stripe-backed safety net for roles left behind after paid access expires.</p>
+                <span className="toggle-track" aria-hidden="true" />
+              </label>
             </div>
-          </div>
+            <div className="toggle-row">
+              <div>
+                <label htmlFor="stripe-automation-enabled" className="switch-label">
+                  Use verified Stripe billing for membership automation
+                </label>
+                <p className="muted text-tiny mt-4">
+                  Select Stripe under Automation and map your prices first. Enabling captures the
+                  existing subscriber baseline.
+                </p>
+              </div>
+              <label className="toggle">
+                <input
+                  id="stripe-automation-enabled"
+                  type="checkbox"
+                  checked={automationEnabled}
+                  onChange={(event) => {
+                    configDirty.current = true;
+                    setAutomationEnabled(event.target.checked);
+                  }}
+                  disabled={
+                    demo ||
+                    !!busy ||
+                    status?.running ||
+                    !status ||
+                    !status.configured ||
+                    status.mode !== 'live' ||
+                    !status.last_sync
+                  }
+                />
+                <span className="toggle-track" aria-hidden="true" />
+              </label>
+            </div>
+            {prices.length > 0 && (
+              <details className="help-disclosure">
+                <summary>Map Stripe prices to membership tiers</summary>
+                <div className="form-stack">
+                  {prices.map(([id, name]) => (
+                    <div className="field" key={id}>
+                      <label htmlFor={`stripe-price-${id}`}>{name}</label>
+                      <select
+                        id={`stripe-price-${id}`}
+                        value={priceTiers[id] || ''}
+                        disabled={demo || !!busy || status?.running}
+                        onChange={(event) => {
+                          configDirty.current = true;
+                          setPriceTiers((current) => ({ ...current, [id]: event.target.value }));
+                        }}
+                      >
+                        <option value="">Not assigned</option>
+                        {tiers.map((tier) => (
+                          <option key={tier.id} value={tier.id}>
+                            {tier.name} · {tier.account_limit}{' '}
+                            {tier.account_limit === 1 ? 'account' : 'accounts'}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+            <div className="button-row">
+              <button
+                className="btn btn-primary"
+                type="submit"
+                disabled={demo || !!busy || status?.running || !status}
+              >
+                {busy === 'save' ? 'Saving…' : 'Save Stripe settings'}
+              </button>
+              {status?.configured && (
+                <button
+                  className="btn btn-danger"
+                  type="button"
+                  disabled={demo || !!busy}
+                  onClick={() => setDisconnectRevision(status.revision)}
+                >
+                  Disconnect Stripe…
+                </button>
+              )}
+            </div>
+          </form>
+        </div>
+      </details>
+      {status?.configured && (
+        <details
+          className="help-disclosure"
+          open={showCleanup}
+          onToggle={(event) => setShowCleanup(event.currentTarget.open)}
+        >
+          <summary>Subscriber role cleanup</summary>
           <div className="panel-body form-stack">
-            <Callout title="Keep MEE6 role assignment enabled" icon="info">
-              MEE6 continues granting roles and its normal cancellation cleanup. Jellyport only
-              removes the subscriber or tier roles you select after verifying that linked paid
-              access has expired. It never adds roles. A late invoice payment alone does not restore
-              a canceled subscription.
-            </Callout>
-            <p className="section-note">
-              Family accounts, complimentary access, and approved access exceptions stay
-              admin-managed. This policy does not require a Jellyfin account or enable media account
-              automation. Select Stripe as the subscription source in Settings → Automation, and
-              enable Invoices Read on the restricted Stripe key. Incomplete or uncertain billing
-              verification preserves roles for review.
+            <p>
+              Keep MEE6 role assignment enabled. Jellyport can remove selected roles after paid
+              access expires. Family and individual access exceptions stay in place.
             </p>
+            {!syncEnabled && (
+              <p>
+                Turn on Refresh billing every 15 minutes under Stripe connection to use cleanup.
+              </p>
+            )}
             <form
               className="form-stack"
               aria-label="Subscriber role cleanup"
               onSubmit={(event) => save(event, true)}
             >
-              <div className="toggle-row">
-                <div>
-                  <label htmlFor="stripe-cleanup-sync" className="switch-label">
-                    Refresh billing every 15 minutes for cleanup
-                  </label>
-                  <p className="muted text-tiny mt-4">
-                    Uses the same periodic billing refresh as the Connection tab.
-                  </p>
-                </div>
-                <label className="toggle">
-                  <input
-                    id="stripe-cleanup-sync"
-                    type="checkbox"
-                    checked={syncEnabled}
-                    onChange={(event) => {
-                      configDirty.current = true;
-                      setSyncEnabled(event.target.checked);
-                      if (!event.target.checked) setRoleCleanupEnabled(false);
-                    }}
-                    disabled={demo || !!busy || status?.running || !status}
-                  />
-                  <span className="toggle-track" aria-hidden="true" />
-                </label>
-              </div>
               <div className="toggle-row">
                 <div>
                   <label htmlFor="stripe-role-cleanup-enabled" className="switch-label">
@@ -1042,460 +965,203 @@ export default function StripeIntegrationPanel({
                 >
                   <Icon name="refresh" /> Refresh Discord roles
                 </button>
-                {status && configDirty.current && draftRevision.current !== status.revision && (
-                  <button
-                    type="button"
-                    className="btn btn-quiet"
-                    disabled={!!busy}
-                    onClick={() => {
-                      configDirty.current = false;
-                      acceptStatus(status);
-                      setError('');
-                    }}
-                  >
-                    Reset draft to saved Stripe settings
-                  </button>
-                )}
               </div>
             </form>
           </div>
-        </section>
-        {status?.role_cleanup && (
-          <section className="panel">
-            <div className="panel-header">
-              <div>
-                <h3>Role cleanup results</h3>
-                <p>
-                  {status.role_cleanup.running
-                    ? 'Checking expired subscriber roles…'
-                    : status.role_cleanup.last_run
-                      ? `Last check: ${date(status.role_cleanup.last_run)}`
-                      : 'No role cleanup check has run yet.'}
-                </p>
-              </div>
-            </div>
-            <div className="panel-body form-stack">
-              <div className="job-meta">
-                <span>
-                  {num(status.role_cleanup.removed_roles)}{' '}
-                  {status.role_cleanup.removed_roles === 1 ? 'role' : 'roles'} removed
-                </span>
-                <span>
-                  {num(status.role_cleanup.failed_members)}{' '}
-                  {status.role_cleanup.failed_members === 1 ? 'member' : 'members'} with failed
-                  removals
-                </span>
-                <span>
-                  {num(status.role_cleanup.readded_members)}{' '}
-                  {status.role_cleanup.readded_members === 1 ? 'member' : 'members'} with re-added
-                  roles
-                </span>
-              </div>
-              {status.role_cleanup.last_error && (
-                <p className="error-block" role="alert">
-                  The last cleanup check could not complete. Check the bot permissions and live
-                  Stripe key’s Invoices Read permission. Paused members need explicit approval to
-                  retry; follow the retry instructions below.
-                </p>
-              )}
-              {status.role_cleanup.readded_members > 0 && (
-                <Callout title="Removed subscriber roles were re-added" icon="info">
-                  Review the affected members and other bots’ role rules. These members are paused
-                  for review. Jellyport never grants these roles, and a paid old invoice does not
-                  reactivate a canceled subscription.
-                </Callout>
-              )}
-              <details className="help-disclosure">
-                <summary>Retry paused cleanup members</summary>
-                <div className="support-note">
+          {status?.role_cleanup && (
+            <section className="panel">
+              <div className="panel-header">
+                <div>
+                  <h3>Role cleanup results</h3>
                   <p>
-                    Jellyport pauses a member after three failed removals or when a removed role is
-                    added again. Fix the bot permissions or competing role rules first.
-                  </p>
-                  <p>
-                    To approve another attempt, disable role cleanup and save, then re-enable it and
-                    save. Run Test &amp; sync Stripe afterward to verify billing again. Refreshing
-                    billing alone keeps paused members held for review.
+                    {status.role_cleanup.running
+                      ? 'Checking expired subscriber roles…'
+                      : status.role_cleanup.last_run
+                        ? `Last check: ${date(status.role_cleanup.last_run)}`
+                        : 'No role cleanup check has run yet.'}
                   </p>
                 </div>
-              </details>
-              <div className="record-list">
-                {cleanupPagination.items.map((report, index) => (
-                  <article
-                    className="summary-card"
-                    key={`${report.discord_user_id}:${report.attempted_at}:${index}`}
-                  >
-                    <div className="text-break">
-                      <h4>
-                        {report.status === 'removed'
-                          ? 'Subscriber roles removed'
-                          : report.status === 'readded'
-                            ? 'Subscriber roles re-added'
-                            : report.status === 'failed'
-                              ? 'Role removal needs attention'
-                              : 'Roles preserved'}
-                      </h4>
-                      <p className="text-small">{report.message}</p>
-                      <p className="muted text-small">
-                        Discord member {report.discord_user_id} · {date(report.attempted_at)}
-                      </p>
-                      {report.removed_role_ids.length > 0 && (
-                        <p className="text-small">
-                          Removed:{' '}
-                          {report.removed_role_ids
-                            .map(
-                              (id) =>
-                                cleanupRoles?.roles.find((role) => role.id === id)?.name || id,
-                            )
-                            .join(', ')}
-                        </p>
-                      )}
-                    </div>
-                  </article>
-                ))}
-                {cleanupPagination.total === 0 && (
-                  <p className="section-note">No role cleanup reports yet.</p>
-                )}
               </div>
-              <Pagination
-                label="Role cleanup reports"
-                page={cleanupPagination.page}
-                total={cleanupPagination.total}
-                pageSize={cleanupPagination.pageSize}
-                onPageChange={cleanupPagination.setPage}
-                onPageSizeChange={cleanupPagination.setPageSize}
-              />
-            </div>
-          </section>
-        )}
-      </TabPanel>
-      <TabPanel id="settings-stripe" tabId="review" active={tab === 'review'}>
-        <section className="panel">
-          <div className="panel-header">
-            <div>
-              <h3>Review customer links</h3>
-              <p>
-                Approve each Stripe customer’s Discord identity once. Email and usernames are hints,
-                never automatic ownership proof.
-              </p>
-            </div>
-          </div>
-          <div className="panel-body form-stack">
-            <div className="field-row">
-              <div className="field">
-                <label htmlFor="stripe-customer-search">Search subscriptions</label>
-                <input
-                  id="stripe-customer-search"
-                  type="search"
-                  value={query}
-                  onChange={(event) => setQuery(event.target.value)}
-                  placeholder="Name, email, Discord username, or customer ID"
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="stripe-link-filter">Identity links</label>
-                <select
-                  id="stripe-link-filter"
-                  value={scope}
-                  onChange={(event) => setScope(event.target.value)}
-                >
-                  <option value="unlinked">Needs a link</option>
-                  <option value="linked">Linked</option>
-                  <option value="all">All subscriptions</option>
-                </select>
-              </div>
-            </div>
-            {!loadedRows ? (
-              <p role="status">
-                {status?.configured
-                  ? 'Loading subscriptions…'
-                  : 'Save a restricted key and run a sync first.'}
-              </p>
-            ) : pagination.items.length === 0 ? (
-              <p className="section-note">No subscriptions match this view.</p>
-            ) : (
-              <div className="record-list">
-                {pagination.items.map((row) => (
-                  <article className="summary-card" key={row.subscription_id}>
-                    <div>
-                      <h4>
-                        {row.customer_name || row.customer_email || 'Unnamed Stripe customer'}
-                      </h4>
-                      {row.customer_name && row.customer_email && (
-                        <p className="muted text-small">{row.customer_email}</p>
-                      )}
-                      <p className="text-small">
-                        {row.prices.map((price) => price.name || 'Unnamed plan').join(', ') ||
-                          'No plan label'}{' '}
-                        · <strong>{row.status}</strong>
-                        {row.cancel_at_period_end ? ' · Cancels at period end' : ''}
-                        {row.pause_collection ? ' · Payment collection paused' : ''}
-                        {row.collection_method === 'send_invoice' ? ' · Invoice billing' : ''}
-                      </p>
-                      <p className="text-small">
-                        {row.linked_discord_id ? (
-                          <>
-                            Linked:{' '}
-                            <strong>
-                              {row.linked_discord_username
-                                ? `@${row.linked_discord_username}`
-                                : 'Discord identity approved'}
-                            </strong>
-                          </>
-                        ) : row.proposed_discord_id ? (
-                          'Discord candidate available'
-                        ) : (
-                          'Needs Discord link'
-                        )}
-                      </p>
-                    </div>
-                    <div className="toolbar">
-                      <button
-                        className="btn"
-                        type="button"
-                        disabled={demo || !!busy || status?.running || !rowsRevision}
-                        onClick={() => {
-                          reviewEpoch.current++;
-                          setError('');
-                          setReview(row);
-                          setReviewRevision(rowsRevision);
-                          setMediaReview(false);
-                          setIdentityResult(null);
-                          setMember(
-                            row.linked_discord_id && row.linked_discord_username
-                              ? {
-                                  id: row.linked_discord_id,
-                                  username: row.linked_discord_username,
-                                  display_name: null,
-                                  nickname: null,
-                                  membership_active: null,
-                                }
-                              : null,
-                          );
-                        }}
-                      >
-                        {row.linked_discord_id ? 'Review or change link' : 'Review Discord link'}
-                      </button>
-                    </div>
-                  </article>
-                ))}
-              </div>
-            )}
-            {loadedRows && (
-              <Pagination
-                label="Stripe subscriptions"
-                page={pagination.page}
-                total={pagination.total}
-                pageSize={pagination.pageSize}
-                onPageChange={pagination.setPage}
-                onPageSizeChange={pagination.setPageSize}
-              />
-            )}
-          </div>
-        </section>
-        {review && active && tab === 'review' && (
-          <Modal
-            title={mediaReview ? 'Confirm Stripe & media accounts' : 'Approve Discord identity'}
-            description={review.customer_name || review.customer_email || review.customer_id}
-            close={() => {
-              if (!busy && !mediaBusy) {
-                reviewEpoch.current++;
-                setReview(null);
-                setMember(null);
-              }
-            }}
-            closeDisabled={!!busy || mediaBusy}
-            footer={
-              mediaReview ? undefined : (
-                <>
-                  <button
-                    className="btn btn-primary"
-                    type="button"
-                    disabled={
-                      demo ||
-                      !!busy ||
-                      !member ||
-                      status?.running ||
-                      status?.revision !== reviewRevision
-                    }
-                    onClick={() => {
-                      reviewEpoch.current++;
-                      if (member && status) setMediaReview(true);
-                    }}
-                  >
-                    Review media accounts
-                  </button>
-                  {review.linked_discord_id && (
-                    <button
-                      className="btn btn-danger"
-                      type="button"
-                      disabled={
-                        demo || !!busy || status?.running || status?.revision !== reviewRevision
-                      }
-                      onClick={() => {
-                        if (status)
-                          void mutate(
-                            'unlink',
-                            `/api/stripe/links/${encodeURIComponent(review.customer_id)}`,
-                            { expected_revision: reviewRevision },
-                            'Stripe customer link removed.',
-                            'DELETE',
-                          );
-                      }}
-                    >
-                      Remove approved link
-                    </button>
-                  )}
-                  <button
-                    className="btn btn-quiet"
-                    type="button"
-                    disabled={!!busy}
-                    onClick={() => {
-                      reviewEpoch.current++;
-                      setReview(null);
-                      setMember(null);
-                    }}
-                  >
-                    Cancel review
-                  </button>
-                </>
-              )
-            }
-          >
-            {mediaReview && member ? (
-              <StripeIdentityAccountReview
-                api={api}
-                notify={notify}
-                demo={demo}
-                active={active && tab === 'review'}
-                customerId={review.customer_id}
-                member={member}
-                onApplied={(result) => {
-                  setIdentityResult(result);
-                  reviewEpoch.current++;
-                  setReview(null);
-                  setMember(null);
-                  setMediaReview(false);
-                  setLoadedRows(false);
-                  void read(false, true);
-                }}
-                onCancel={() => setMediaReview(false)}
-                onBusyChange={setMediaBusy}
-              />
-            ) : (
-              <div className="form-stack">
-                {error && (
+              <div className="panel-body form-stack">
+                <div className="job-meta">
+                  <span>
+                    {num(status.role_cleanup.removed_roles)}{' '}
+                    {status.role_cleanup.removed_roles === 1 ? 'role' : 'roles'} removed
+                  </span>
+                  <span>
+                    {num(status.role_cleanup.failed_members)}{' '}
+                    {status.role_cleanup.failed_members === 1 ? 'member' : 'members'} with failed
+                    removals
+                  </span>
+                  <span>
+                    {num(status.role_cleanup.readded_members)}{' '}
+                    {status.role_cleanup.readded_members === 1 ? 'member' : 'members'} with re-added
+                    roles
+                  </span>
+                </div>
+                {status.role_cleanup.last_error && (
                   <p className="error-block" role="alert">
-                    {error}
+                    The last cleanup check could not complete. Check the bot permissions and live
+                    Stripe key’s Invoices Read permission. Paused members need explicit approval to
+                    retry; follow the retry instructions below.
                   </p>
                 )}
-                {status?.revision !== reviewRevision && (
-                  <p className="error-block" role="alert">
-                    Billing data changed during this review. Cancel and reopen the customer review
-                    before approving a link.
-                  </p>
+                {status.role_cleanup.readded_members > 0 && (
+                  <Callout title="Removed subscriber roles were re-added" icon="info">
+                    Review the affected members and other bots’ role rules. These members are paused
+                    for review. Jellyport never grants these roles, and a paid old invoice does not
+                    reactivate a canceled subscription.
+                  </Callout>
                 )}
-                <p className="section-note">
-                  Confirm this Discord member owns Stripe customer {review.customer_id}. A matching
-                  email, plan, or username alone does not establish ownership. Next, review their
-                  existing Emby or Jellyfin accounts. Jellyfin is optional.
-                </p>
-                {review.current_period_end && (
-                  <p className="text-small">
-                    Current billing period ends: {date(review.current_period_end)}
-                  </p>
-                )}
-                {review.proposed_discord_id && (
-                  <p className="text-small">
-                    Unconfirmed Discord candidate: <code>{review.proposed_discord_id}</code>
-                    {review.identity_source ? ` (${review.identity_source})` : ''}
-                  </p>
-                )}
-                {review.proposed_discord_id && (
-                  <div className="form-stack">
-                    <button
-                      className="btn"
-                      type="button"
-                      aria-busy={busy === 'resolve'}
-                      disabled={
-                        demo || !!busy || status?.running || status?.revision !== reviewRevision
-                      }
-                      onClick={() => void resolveCandidate()}
-                    >
-                      {busy === 'resolve'
-                        ? 'Finding Discord member…'
-                        : 'Find suggested Discord member'}
-                    </button>
-                    <small>
-                      Looks up the suggested account in your connected Discord server. Subscription
-                      ownership remains unconfirmed until you approve the customer link.
-                    </small>
-                  </div>
-                )}
-                <DiscordMemberPicker
-                  api={api}
-                  value={member}
-                  onChange={setMember}
-                  suggestedQuery={suggested?.username || review.linked_discord_username || ''}
-                  disabled={demo || !!busy || status?.running}
-                  allowInactive
-                />
                 <details className="help-disclosure">
-                  <summary>Stripe record identifiers</summary>
+                  <summary>Retry paused cleanup members</summary>
                   <div className="support-note">
-                    <p>Customer: {review.customer_id}</p>
-                    <p>Subscription: {review.subscription_id}</p>
-                    {review.prices.map((price) => (
-                      <p key={price.id}>
-                        Price: {price.id}
-                        {price.product_id ? ` · Product: ${price.product_id}` : ''}
-                      </p>
-                    ))}
+                    <p>
+                      Jellyport pauses a member after three failed removals or when a removed role
+                      is added again. Fix the bot permissions or competing role rules first.
+                    </p>
+                    <p>
+                      To approve another attempt, disable role cleanup and save, then re-enable it
+                      and save. Run Test &amp; sync Stripe afterward to verify billing again.
+                      Refreshing billing alone keeps paused members held for review.
+                    </p>
                   </div>
                 </details>
+                <div className="record-list">
+                  {cleanupPagination.items.map((report, index) => (
+                    <article
+                      className="summary-card"
+                      key={`${report.discord_user_id}:${report.attempted_at}:${index}`}
+                    >
+                      <div className="text-break">
+                        <h4>
+                          {report.status === 'removed'
+                            ? 'Subscriber roles removed'
+                            : report.status === 'readded'
+                              ? 'Subscriber roles re-added'
+                              : report.status === 'failed'
+                                ? 'Role removal needs attention'
+                                : 'Roles preserved'}
+                        </h4>
+                        <p className="text-small">{report.message}</p>
+                        <p className="muted text-small">
+                          {names.get(report.discord_user_id)
+                            ? '@' + names.get(report.discord_user_id)
+                            : 'Former member'}{' '}
+                          · {date(report.attempted_at)}
+                        </p>
+                        {report.removed_role_ids.length > 0 && (
+                          <p className="text-small">
+                            Removed:{' '}
+                            {report.removed_role_ids
+                              .map(
+                                (id) =>
+                                  cleanupRoles?.roles.find((role) => role.id === id)?.name ||
+                                  'Subscriber role',
+                              )
+                              .join(', ')}
+                          </p>
+                        )}
+                      </div>
+                    </article>
+                  ))}
+                  {cleanupPagination.total === 0 && (
+                    <p className="section-note">No role cleanup reports yet.</p>
+                  )}
+                </div>
+                <Pagination
+                  label="Role cleanup reports"
+                  page={cleanupPagination.page}
+                  total={cleanupPagination.total}
+                  pageSize={cleanupPagination.pageSize}
+                  onPageChange={cleanupPagination.setPage}
+                  onPageSizeChange={cleanupPagination.setPageSize}
+                />
               </div>
-            )}
-          </Modal>
-        )}
-      </TabPanel>
-      <TabPanel id="settings-stripe" tabId="mee6" active={tab === 'mee6'}>
-        <section className="panel">
-          <div className="panel-header">
-            <div>
-              <h3>MEE6 identity announcements</h3>
-              <p>Connect a durable Discord ID to a tier without relying on a display name.</p>
-            </div>
-          </div>
-          <div className="panel-body form-stack">
+            </section>
+          )}
+        </details>
+      )}
+      {review && active && (
+        <Modal
+          title={review.linked_discord_id ? 'Unlink ' + reviewName : 'Link ' + reviewName}
+          description={review.customer_email || undefined}
+          close={closeReview}
+          closeDisabled={!!busy}
+          footer={
+            <>
+              <button type="button" className="btn" disabled={!!busy} onClick={closeReview}>
+                Cancel
+              </button>
+              {review.linked_discord_id ? (
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={demo || !!busy || staleReview}
+                  onClick={() =>
+                    void mutate(
+                      'unlink',
+                      '/api/stripe/links/' + encodeURIComponent(review.customer_id),
+                      { expected_revision: reviewRevision },
+                      'Stripe customer link removed.',
+                      'DELETE',
+                    )
+                  }
+                >
+                  Remove link
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={demo || !!busy || staleReview || !member}
+                  onClick={() =>
+                    member &&
+                    void mutate(
+                      'link',
+                      '/api/stripe/links',
+                      {
+                        customer_id: review.customer_id,
+                        discord_user_id: member.id,
+                        expected_username: member.username,
+                        expected_revision: reviewRevision,
+                      },
+                      'Linked ' + reviewName + ' to @' + member.username + '.',
+                    )
+                  }
+                >
+                  Save link
+                </button>
+              )}
+            </>
+          }
+        >
+          {error ? (
+            <p role="alert">{error}</p>
+          ) : staleReview ? (
+            <p role="alert">Billing data changed. Close this link and refresh status.</p>
+          ) : null}
+          {review.linked_discord_id ? (
             <p>
-              Add a MEE6 “gains a role” automation for paid membership roles that sends this message
-              to your private subscription channel:
+              Remove the Stripe link for{' '}
+              {review.linked_discord_username
+                ? '@' + review.linked_discord_username
+                : 'this Discord member'}
+              ?
             </p>
-            <pre
-              className="support-note"
-              style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}
-            >
-              {'JELLYPORT_IDENTITY_V1 discord={user.id}'}
-            </pre>
-            <p className="section-note">
-              Confirm MEE6 expands the user ID variable before publishing. Jellyport resolves the
-              current username from Discord. Configure the announcement channel and the actual
-              announcing bot’s ID in Automation → Access rules.
-            </p>
-            <Callout title="MEE6 supplies an identity hint, not a Stripe customer ID." icon="info">
-              A role announcement cannot identify a Stripe customer or prove payment by itself.
-              Jellyport keeps these hints for reviewed customer links; Stripe remains the billing
-              source. Removing a tier role during an upgrade does not establish a billing
-              cancellation.
-            </Callout>
-            {status && (
-              <p className="text-small">
-                {num(status.hints.length)} trusted identity hints received.
-              </p>
-            )}
-          </div>
-        </section>
-      </TabPanel>
+          ) : (
+            <DiscordMemberPicker
+              api={api}
+              value={member}
+              onChange={setMember}
+              allowInactive
+              showMembershipStatus={false}
+              suggestedQuery={reviewName}
+              disabled={!!busy || !!staleReview}
+            />
+          )}
+        </Modal>
+      )}
       {priceReview && active && (
         <Modal
           title="Review Stripe price changes"
@@ -1538,7 +1204,9 @@ export default function StripeIntegrationPanel({
               {priceReview.mappings.map(
                 ({ price_id, previous_tier_id, tier_id, account_limit }) => (
                   <li key={price_id} className="text-break">
-                    <strong>{prices.find(([id]) => id === price_id)?.[1] ?? price_id}</strong>
+                    <strong>
+                      {prices.find(([id]) => id === price_id)?.[1] ?? 'Unassigned price'}
+                    </strong>
                     <span>
                       {tierLabel(previous_tier_id)} → {tierLabel(tier_id)}
                       {account_limit !== null &&
@@ -1552,9 +1220,7 @@ export default function StripeIntegrationPanel({
             {priceReview.affected.map((household) => (
               <section key={household.discord_user_id} className="summary-card form-stack">
                 <h3>{household.username}</h3>
-                <p className="section-note text-break">
-                  {household.discord_user_id} · {household.slots} saved slots
-                </p>
+                <p className="section-note text-break">{household.slots} saved slots</p>
                 {household.price_ids.map((id) => {
                   const change = priceReview.mappings.find(({ price_id }) => price_id === id);
                   if (!change) return null;
@@ -1580,7 +1246,6 @@ export default function StripeIntegrationPanel({
                       <strong>{account.username}</strong>
                       <span>
                         {account.kind === 'emby' ? 'Emby' : 'Jellyfin'} · Slot {account.slot}{' '}
-                        {account.id && `· ${account.id}`}
                       </span>
                     </li>
                   ))}
@@ -1640,6 +1305,178 @@ export default function StripeIntegrationPanel({
             </p>
           )}
         </Modal>
+      )}
+    </div>
+  );
+}
+
+interface StripeMatches {
+  status_revision: string;
+  revision: string;
+  matches: Array<{
+    customer_id: string;
+    customer_name: string | null;
+    discord_user_id: string;
+    username: string;
+  }>;
+  manual: Array<{ customer_id: string; customer_name: string | null; reason: string }>;
+}
+
+const customerName = (row: StripeSubscriptionReview) =>
+  row.customer_name || row.customer_email || 'Unnamed customer';
+
+function CustomerLinks({
+  links,
+  byCustomer,
+  linked,
+  disabled,
+  confirm,
+  edit,
+}: {
+  links: StripeMatches;
+  byCustomer: Map<string, StripeSubscriptionReview>;
+  linked: StripeSubscriptionReview[];
+  disabled: boolean;
+  confirm: () => void;
+  edit: (row: StripeSubscriptionReview) => void;
+}) {
+  const matched = links.matches.map((candidate) => ({
+    ...candidate,
+    customer: byCustomer.get(candidate.customer_id),
+  }));
+  const manual = links.manual.map((entry) => ({
+    ...entry,
+    customer: byCustomer.get(entry.customer_id),
+  }));
+  if ([...matched, ...manual].some(({ customer }) => !customer || customer.linked_discord_id))
+    return <p role="alert">Customer links changed. Refresh status to reload the list.</p>;
+  return (
+    <>
+      {!!matched.length && (
+        <section className="panel">
+          <div className="panel-header">
+            <h3>Confirm Discord matches</h3>
+            <button type="button" className="btn btn-primary" disabled={disabled} onClick={confirm}>
+              Confirm {num(matched.length)} {matched.length === 1 ? 'match' : 'matches'}
+            </button>
+          </div>
+          <ul className="account-slot-list">
+            {matched.map(({ customer_id, customer, username }) => (
+              <li key={customer_id}>
+                <span className="text-break">
+                  {customerName(customer!)} → <strong>@{username}</strong>
+                </span>
+                <button
+                  type="button"
+                  className="text-button"
+                  aria-label={'Edit ' + customerName(customer!)}
+                  disabled={disabled}
+                  onClick={() => edit(customer!)}
+                >
+                  Edit
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {!!manual.length && (
+        <section className="panel">
+          <div className="panel-header">
+            <h3>Needs a member</h3>
+          </div>
+          <CustomerRows
+            rows={manual.map(({ customer, reason }) => ({ customer: customer!, reason }))}
+            edit={edit}
+            disabled={disabled}
+          />
+        </section>
+      )}
+      {!!linked.length && (
+        <details className="help-disclosure">
+          <summary>Linked customers ({num(linked.length)})</summary>
+          <CustomerRows
+            rows={linked.map((customer) => ({
+              customer,
+              reason: customer.linked_discord_username
+                ? '@' + customer.linked_discord_username
+                : 'Linked member',
+            }))}
+            edit={edit}
+            disabled={disabled}
+            linked
+          />
+        </details>
+      )}
+    </>
+  );
+}
+
+function CustomerRows({
+  rows,
+  edit,
+  disabled,
+  linked = false,
+}: {
+  rows: Array<{ customer: StripeSubscriptionReview; reason: string }>;
+  edit: (row: StripeSubscriptionReview) => void;
+  disabled: boolean;
+  linked?: boolean;
+}) {
+  const [query, setQuery] = useState('');
+  const search = query.trim().toLowerCase();
+  const filtered = rows.filter(({ customer, reason }) =>
+    [customerName(customer), customer.customer_email, reason].some((text) =>
+      text?.toLowerCase().includes(search),
+    ),
+  );
+  const page = usePagination(filtered, 25, query);
+  const visible = rows.length <= 25 ? filtered : page.items;
+  const action = linked ? 'Unlink' : 'Link';
+  const label = linked ? 'Linked customers' : 'Customers needing a member';
+  return (
+    <div className="panel-body form-stack">
+      {(rows.length > page.pageSize || query) && (
+        <input
+          type="search"
+          aria-label={'Search ' + label.toLowerCase()}
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder="Search by name or email"
+        />
+      )}
+      <ul className="account-slot-list">
+        {visible.map(({ customer, reason }) => (
+          <li key={customer.customer_id}>
+            <div className="text-break">
+              <strong>{customerName(customer)}</strong>
+              {customer.customer_name && customer.customer_email && (
+                <span> · {customer.customer_email}</span>
+              )}
+              <p className="muted text-small">{reason}</p>
+            </div>
+            <button
+              type="button"
+              className="text-button"
+              disabled={disabled}
+              aria-label={action + ' ' + customerName(customer)}
+              onClick={() => edit(customer)}
+            >
+              {action}
+            </button>
+          </li>
+        ))}
+      </ul>
+      {!page.total && <p>No customers match this search.</p>}
+      {rows.length > 25 && (
+        <Pagination
+          label={label}
+          page={page.page}
+          total={page.total}
+          pageSize={page.pageSize}
+          onPageChange={page.setPage}
+          onPageSizeChange={page.setPageSize}
+        />
       )}
     </div>
   );

@@ -6,7 +6,6 @@ import StripeIntegrationPanel, {
   type StripeSubscriptionReview,
 } from './StripeIntegrationPanel';
 import type { Api, ApiOptions } from './types';
-import type { IdentityReviewSnapshot } from '../../server/identity-review-types';
 import { STRIPE_INVOICE_PERMISSION_MESSAGE } from '../../server/stripe-client';
 
 const initial: StripeIntegrationStatus = {
@@ -81,87 +80,59 @@ const discordMember = {
   membership_active: false,
 };
 const tiers = [{ id: 'sloop', name: 'Sloop', plan_name: 'Sloop Plan', account_limit: 1 }];
-const mediaAccount = {
-  kind: 'emby' as const,
-  id: 'emby_synthetic',
-  name: 'synthetic.member',
-  disabled: false,
-  family: false,
-  administrator: false,
-  owner_discord_id: null,
-  slot: null,
-};
-const identityDirectory: IdentityReviewSnapshot = {
-  revision: 'identity-revision',
-  generated_at: '2026-10-22T01:00:00Z',
-  sources: Object.fromEntries(
-    ['discord', 'emby', 'jellyfin', 'stripe'].map((name) => [
-      name,
-      { available: true, complete: true, updated_at: null },
-    ]),
-  ) as IdentityReviewSnapshot['sources'],
-  accounts: [mediaAccount],
-  summary: { members: 1, unlinked_accounts: 1, suggestions: 1, gaps: 1, acknowledged: 0 },
-  rows: [
-    {
-      id: 'member:synthetic',
-      member: { id: discordMember.id, username: discordMember.username, roles: [] },
-      member_candidates: [],
-      customers: [
-        {
-          id: row.customer_id,
-          name: row.customer_name,
-          email: row.customer_email,
-          linked_discord_id: null,
-          proposed_discord_id: row.proposed_discord_id,
-          statuses: ['active'],
-          tier_id: null,
-          active_subscription: true,
-        },
-      ],
-      confirmed_accounts: [],
-      suggestions: [
-        { account: mediaAccount, reason: 'Unique exact Discord username', reliable: true },
-      ],
-      gaps: ['active_subscription_no_media'],
-      exception: null,
-      reliable: true,
-      conflict: null,
-    },
-  ],
-};
-const identityResult = {
-  approved: 1,
-  roles: { status: 'updated', updated: 1, failed: 0 },
-  warnings: [],
-};
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 function page(
   status = initial,
   rows = [row],
   respond?: Api,
-  extra: { active?: boolean; demo?: boolean } = {},
+  extra: { active?: boolean; demo?: boolean; customLinks?: boolean } = {},
 ) {
+  let revision = status.revision;
   const api = vi.fn(async <T,>(path: string, options?: ApiOptions) => {
-    if (respond) return respond<T>(path, options);
-    if (path === '/api/stripe/subscriptions')
-      return { revision: status.revision, subscriptions: rows } as T;
     if (path.startsWith('/api/discord/members?'))
       return { members: [discordMember], truncated: false } as T;
-    if (path === '/api/identity-review') return identityDirectory as T;
-    if (path === '/api/identity-review/apply') return identityResult as T;
+    if (!extra.customLinks) {
+      if (path === '/api/stripe/subscriptions') return { revision, subscriptions: rows } as T;
+      if (path === '/api/stripe/matches' && !options?.method)
+        return {
+          revision: 'match-revision',
+          status_revision: revision,
+          matches: [],
+          manual: rows
+            .filter((r) => !r.linked_discord_id)
+            .map(({ customer_id, customer_name }) => ({
+              customer_id,
+              customer_name,
+              reason: 'Choose the Discord member.',
+            })),
+        } as T;
+    }
+    if (respond) {
+      const result = await respond<T>(path, options);
+      if (
+        result &&
+        typeof result === 'object' &&
+        'configured' in result &&
+        'revision' in result &&
+        typeof result.revision === 'string'
+      )
+        revision = result.revision;
+      return result;
+    }
     if (path === '/api/stripe/cleanup-roles') return cleanupRoles as T;
     return status as T;
   }) as Api;
   const notify = vi.fn();
-  const props = { api, notify, demo: false, tiers, ...extra };
+  const props = { api, notify, demo: extra.demo ?? false, tiers, active: extra.active };
   return { ...render(<StripeIntegrationPanel {...props} />), api, notify, props };
 }
-const tab = (name: string) => fireEvent.click(screen.getByRole('tab', { name }));
+const cleanupDetails = () =>
+  fireEvent.click(screen.getByText('Subscriber role cleanup', { selector: 'summary' }));
 const save = () => fireEvent.submit(screen.getByRole('form', { name: 'Stripe connection' }));
 
 describe('Stripe integration settings', () => {
@@ -195,14 +166,16 @@ describe('Stripe integration settings', () => {
       return live as T;
     });
     await screen.findByText('Live restricted key saved');
-    const select = screen.getByLabelText('price_synthetic', { selector: 'select' });
+    const select = await screen.findByLabelText('Sloop', { selector: 'select' });
     fireEvent.change(select, { target: { value: 'sloop' } });
     const save = () =>
       fireEvent.click(screen.getByRole('button', { name: 'Save Stripe settings' }));
     save();
     let dialog = await screen.findByRole('dialog', { name: 'Review Stripe price changes' });
     expect(within(dialog).getByText('Synthetic household')).toBeTruthy();
-    expect(within(dialog).getByText(/Slot 3.*exact-slot-3/)).toBeTruthy();
+    expect(within(dialog).getByText(/Slot 3/)).toBeTruthy();
+    expect(within(dialog).getByText('synthetic-third')).toBeTruthy();
+    expect(dialog.textContent).not.toContain('exact-slot-3');
     expect(vi.mocked(api).mock.calls.some(([path]) => path === '/api/stripe/config')).toBe(false);
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
     expect(vi.mocked(api).mock.calls.some(([path]) => path === '/api/stripe/config')).toBe(false);
@@ -234,9 +207,9 @@ describe('Stripe integration settings', () => {
       });
       await screen.findByText('Live restricted key saved');
       if (section === 'Role cleanup') {
-        tab(section);
+        cleanupDetails();
         await screen.findByLabelText('Synthetic subscriber');
-        fireEvent.click(screen.getByLabelText('Refresh billing every 15 minutes for cleanup'));
+        fireEvent.click(screen.getByLabelText('Refresh billing every 15 minutes'));
         expect(
           screen.getByLabelText('Remove expired subscriber roles automatically'),
         ).toHaveProperty('checked', false);
@@ -290,14 +263,14 @@ describe('Stripe integration settings', () => {
     });
     await screen.findByText('Live restricted key saved');
     expect(p.api).not.toHaveBeenCalledWith('/api/stripe/cleanup-roles', expect.anything());
-    tab('Role cleanup');
+    cleanupDetails();
     const role = await screen.findByLabelText('Synthetic subscriber');
     expect(screen.getByLabelText('Remove expired subscriber roles automatically')).toHaveProperty(
       'checked',
       false,
     );
     expect(screen.getByText(/Keep MEE6 role assignment enabled/)).toBeTruthy();
-    expect(screen.getByText(/does not require a Jellyfin account/)).toBeTruthy();
+    expect(screen.getByText(/Family and individual access exceptions/)).toBeTruthy();
     fireEvent.click(role);
     fireEvent.click(screen.getByLabelText('Remove expired subscriber roles automatically'));
     fireEvent.submit(screen.getByRole('form', { name: 'Subscriber role cleanup' }));
@@ -314,15 +287,15 @@ describe('Stripe integration settings', () => {
     expect(sessionStorage.length).toBe(0);
   });
 
-  it('shares sync and automation drafts across tabs without discarding pending changes', async () => {
+  it('shares sync and automation drafts across connection and cleanup controls without discarding pending changes', async () => {
     const p = page({ ...cleanupStatus, sync_enabled: false });
     await screen.findByText('Live restricted key saved');
     fireEvent.click(screen.getByLabelText('Use verified Stripe billing for membership automation'));
-    tab('Role cleanup');
+    cleanupDetails();
     await screen.findByLabelText('Synthetic subscriber');
     const enable = screen.getByLabelText('Remove expired subscriber roles automatically');
     expect(enable).toHaveProperty('disabled', true);
-    fireEvent.click(screen.getByLabelText('Refresh billing every 15 minutes for cleanup'));
+    fireEvent.click(screen.getByLabelText('Refresh billing every 15 minutes'));
     expect(enable).toHaveProperty('disabled', false);
     fireEvent.click(screen.getByLabelText('Synthetic tier'));
     fireEvent.click(enable);
@@ -347,16 +320,14 @@ describe('Stripe integration settings', () => {
   it('requires a synced live key and selected safe roles before enabling cleanup', async () => {
     const p = page({ ...cleanupStatus, mode: 'test' });
     await screen.findByText('Test restricted key saved');
-    tab('Role cleanup');
+    cleanupDetails();
     await screen.findByLabelText('Synthetic subscriber');
     expect(screen.getByLabelText('Remove expired subscriber roles automatically')).toHaveProperty(
       'disabled',
       true,
     );
     expect(screen.getByLabelText(/Synthetic administrator/)).toHaveProperty('disabled', true);
-    expect(
-      screen.getByText(/Incomplete or uncertain billing verification preserves roles/),
-    ).toBeTruthy();
+    expect(screen.getByText(/Requires a synced live key/)).toBeTruthy();
     expect(p.api).not.toHaveBeenCalledWith('/api/stripe/config', expect.anything());
   });
 
@@ -386,7 +357,7 @@ describe('Stripe integration settings', () => {
       },
     );
     await screen.findByText('Live restricted key saved');
-    tab('Role cleanup');
+    cleanupDetails();
     await screen.findByLabelText('Find subscriber roles');
     const search = screen.getByLabelText('Find subscriber roles');
     fireEvent.change(search, { target: { value: '<img' } });
@@ -394,7 +365,8 @@ describe('Stripe integration settings', () => {
     expect(extra).toHaveProperty('disabled', true);
     expect(document.querySelector('img')).toBeNull();
     fireEvent.change(search, { target: { value: 'Unavailable role' } });
-    const missing = screen.getByLabelText(new RegExp(`Unavailable role \\(${selectedIds[0]}\\)`));
+    const missing = screen.getByLabelText(/Unavailable role 1 ·/);
+    expect(document.body.textContent).not.toContain(selectedIds[0]);
     expect(missing).toHaveProperty('checked', true);
     expect(missing).toHaveProperty('disabled', false);
     fireEvent.click(missing);
@@ -411,7 +383,7 @@ describe('Stripe integration settings', () => {
       return { ...cleanupStatus, revision } as T;
     });
     await screen.findByText('Live restricted key saved');
-    tab('Role cleanup');
+    cleanupDetails();
     fireEvent.click(await screen.findByLabelText('Synthetic subscriber'));
     fireEvent.click(screen.getByLabelText('Remove expired subscriber roles automatically'));
     revision = 'revision-2';
@@ -464,7 +436,7 @@ describe('Stripe integration settings', () => {
       },
     });
     await screen.findByText('Live restricted key saved');
-    tab('Role cleanup');
+    cleanupDetails();
     await screen.findByLabelText('Synthetic subscriber');
     expect(screen.getByText('2 roles removed')).toBeTruthy();
     expect(screen.getByText('1 member with failed removals')).toBeTruthy();
@@ -492,7 +464,7 @@ describe('Stripe integration settings', () => {
       return cleanupStatus as T;
     });
     await screen.findByText('Live restricted key saved');
-    tab('Role cleanup');
+    cleanupDetails();
     await screen.findByText(/Discord roles could not be loaded/);
     const calls = (p.api as ReturnType<typeof vi.fn>).mock.calls.length;
     await act(async () => {
@@ -527,10 +499,10 @@ describe('Stripe integration settings', () => {
       return cleanupStatus as T;
     });
     await screen.findByText('Live restricted key saved');
-    tab('Role cleanup');
-    expect(signal.aborted).toBe(false);
-    tab('Connection');
-    expect(signal.aborted).toBe(true);
+    cleanupDetails();
+    await waitFor(() => expect(signal.aborted).toBe(false));
+    cleanupDetails();
+    await waitFor(() => expect(signal.aborted).toBe(true));
     await act(async () => finish(cleanupRoles));
     expect(screen.queryByLabelText('Synthetic subscriber')).toBeNull();
     expect(p.notify).not.toHaveBeenCalled();
@@ -543,7 +515,7 @@ describe('Stripe integration settings', () => {
       return cleanupStatus as T;
     });
     await screen.findByText('Live restricted key saved');
-    tab('Role cleanup');
+    cleanupDetails();
     fireEvent.click(await screen.findByLabelText('Synthetic subscriber'));
     fireEvent.click(screen.getByLabelText('Remove expired subscriber roles automatically'));
     fireEvent.submit(screen.getByRole('form', { name: 'Subscriber role cleanup' }));
@@ -610,38 +582,19 @@ describe('Stripe integration settings', () => {
         /Customers, Products, Prices, Subscriptions, Checkout Sessions, and Invoices/,
       ),
     ).toBeTruthy();
-    expect(screen.getByText(/Syncing and approving identity links do not create/)).toBeTruthy();
+    expect(screen.getByText('Billing review only')).toBeTruthy();
     expect(screen.getByLabelText('Restricted Stripe API key')).toHaveProperty('type', 'password');
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
   });
 
-  it('explains migration invoice access for an existing connection without requiring key replacement or automation', async () => {
-    const p = page({ ...cleanupStatus, linked_customer_count: 13 });
+  it('keeps billing independent of migration and exposes one refresh control', async () => {
+    page(cleanupStatus);
     await screen.findByText('Live restricted key saved');
-    expect(
-      screen.getByText(
-        /Migration membership checks need Invoices Read even when automation is off/,
-      ),
-    ).toBeTruthy();
-    expect(
-      screen.getByText(/add this permission to the existing restricted key in Stripe/),
-    ).toBeTruthy();
-    expect(
-      screen.getByText(/Keep the existing key in Jellyport to preserve its saved identity links/),
-    ).toBeTruthy();
+    expect(screen.queryByRole('tab')).toBeNull();
+    expect(screen.queryByText(/Migration membership checks/)).toBeNull();
+    expect(screen.getAllByLabelText(/Refresh billing every 15 minutes/)).toHaveLength(1);
     expect(screen.getByLabelText('Restricted Stripe API key saved')).toHaveProperty('value', '');
-    expect(
-      screen.getByLabelText('Use verified Stripe billing for membership automation'),
-    ).toHaveProperty('checked', false);
-    expect(screen.getByRole('button', { name: 'Test & sync Stripe' })).toHaveProperty(
-      'disabled',
-      false,
-    );
-    expect(p.api).toHaveBeenCalledTimes(1);
-    expect(p.api).toHaveBeenCalledWith('/api/stripe/status', { signal: expect.any(AbortSignal) });
-    expect(localStorage.length).toBe(0);
-    expect(sessionStorage.length).toBe(0);
   });
 
   it('shows the fixed invoice permission remedy for a saved connection without exposing or replacing the key', async () => {
@@ -686,7 +639,7 @@ describe('Stripe integration settings', () => {
     save();
     expect(field.value).toBe('');
     await waitFor(() => expect(p.notify).toHaveBeenCalledOnce());
-    expect(p.api).toHaveBeenLastCalledWith(
+    expect(p.api).toHaveBeenCalledWith(
       '/api/stripe/config',
       expect.objectContaining({
         method: 'POST',
@@ -703,7 +656,7 @@ describe('Stripe integration settings', () => {
     );
     save();
     await waitFor(() => expect(p.notify).toHaveBeenCalledTimes(2));
-    expect(p.api).toHaveBeenLastCalledWith(
+    expect(p.api).toHaveBeenCalledWith(
       '/api/stripe/config',
       expect.objectContaining({
         body: {
@@ -789,9 +742,7 @@ describe('Stripe integration settings', () => {
       return status as T;
     });
     await screen.findByText('Test restricted key saved');
-    tab('Review links');
-    await screen.findByRole('button', { name: 'Review Discord link' });
-    tab('Connection');
+    await screen.findByRole('button', { name: 'Link Synthetic member' });
     const key = screen.getByLabelText(/Restricted Stripe API key/) as HTMLInputElement;
     fireEvent.change(key, { target: { value: 'rk_test_unsaved_synthetic_only' } });
     fireEvent.click(screen.getByRole('button', { name: 'Disconnect Stripe…' }));
@@ -817,9 +768,8 @@ describe('Stripe integration settings', () => {
     );
     expect(document.body.textContent).not.toContain('synthetic@example.test');
     expect(screen.queryByRole('dialog')).toBeNull();
-    tab('Review links');
-    expect(screen.queryByRole('button', { name: 'Review Discord link' })).toBeNull();
-    expect(screen.getByText('Save a restricted key and run a sync first.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Link Synthetic member' })).toBeNull();
+    expect(screen.queryByText('Needs a member')).toBeNull();
   });
 
   it('bounds a large subscription directory and resets pagination when searching or filtering', async () => {
@@ -831,328 +781,15 @@ describe('Stripe integration settings', () => {
     }));
     page({ ...connected, subscription_count: rows.length }, rows);
     await screen.findByText('Test restricted key saved');
-    tab('Review links');
-    await screen.findByText('1–5 of 26');
-    expect(screen.getAllByRole('article')).toHaveLength(5);
+    await screen.findByText('1–25 of 26');
+    expect(screen.getAllByRole('button', { name: /^Link Synthetic member/ })).toHaveLength(25);
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
-    expect(screen.getByText('6–10 of 26')).toBeTruthy();
-    fireEvent.change(screen.getByLabelText('Search subscriptions'), {
-      target: { value: 'member 25' },
+    expect(screen.getByText('26–26 of 26')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Search customers needing a member'), {
+      target: { value: 'member 20' },
     });
     expect(screen.getByText('1–1 of 1')).toBeTruthy();
-    expect(screen.getAllByRole('article')).toHaveLength(1);
-    fireEvent.change(screen.getByLabelText('Identity links'), { target: { value: 'linked' } });
-    expect(screen.getByText('No subscriptions match this view.')).toBeTruthy();
-  });
-
-  it('requires a selected current Discord member and explicit approval before linking', async () => {
-    const p = page(connected);
-    await screen.findByText('Test restricted key saved');
-    tab('Review links');
-    await screen.findByRole('button', { name: 'Review Discord link' });
-    expect(screen.getByText('Discord candidate available')).toBeTruthy();
-    expect(screen.queryByText(/Unconfirmed Discord candidate:/)).toBeNull();
-    expect(screen.queryByText(/Current billing period ends:/)).toBeNull();
-    expect(within(screen.getByRole('article')).queryByText(row.proposed_discord_id!)).toBeNull();
-    expect(within(screen.getByRole('article')).queryByText('Stripe record identifiers')).toBeNull();
-    expect(
-      (p.api as ReturnType<typeof vi.fn>).mock.calls.every(([, options]) => !options?.method),
-    ).toBe(true);
-    fireEvent.click(screen.getByRole('button', { name: 'Review Discord link' }));
-    expect(screen.getByRole('dialog', { name: 'Approve Discord identity' })).toHaveProperty(
-      'ariaModal',
-      'true',
-    );
-    expect(
-      within(screen.getByRole('dialog', { name: 'Approve Discord identity' })).getByText(
-        /Unconfirmed Discord candidate:/,
-      ),
-    ).toBeTruthy();
-    expect(
-      within(screen.getByRole('dialog', { name: 'Approve Discord identity' })).getByText(
-        /Current billing period ends:/,
-      ),
-    ).toBeTruthy();
-    expect(
-      within(screen.getByRole('dialog', { name: 'Approve Discord identity' })).getByText(
-        'Stripe record identifiers',
-      ),
-    ).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Review media accounts' })).toHaveProperty(
-      'disabled',
-      true,
-    );
-    fireEvent.change(screen.getByLabelText('Discord member'), {
-      target: { value: 'synthetic.member' },
-    });
-    fireEvent.click(await screen.findByRole('button', { name: 'Select @synthetic.member' }));
-    expect(screen.getByText('Membership is not currently active.')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Review media accounts' }));
-    const mediaDialog = screen.getByRole('dialog', { name: 'Confirm Stripe & media accounts' });
-    await within(mediaDialog).findByText('Link existing accounts; Jellyfin is optional');
-    expect(within(mediaDialog).getByLabelText('Emby · synthetic.member')).toHaveProperty(
-      'checked',
-      true,
-    );
-    expect(
-      (p.api as ReturnType<typeof vi.fn>).mock.calls.some(
-        ([path]) => path === '/api/stripe/links' || path === '/api/identity-review/apply',
-      ),
-    ).toBe(false);
-    fireEvent.click(
-      within(mediaDialog).getByRole('button', { name: 'Approve identity & update roles' }),
-    );
-    await waitFor(() =>
-      expect(p.notify).toHaveBeenCalledWith(
-        '1 identity approved. Discord organization roles updated.',
-        false,
-      ),
-    );
-    expect(p.api).toHaveBeenCalledWith(
-      '/api/identity-review/apply',
-      expect.objectContaining({
-        method: 'POST',
-        body: {
-          revision: 'identity-revision',
-          selections: [
-            {
-              row_id: 'member:synthetic',
-              discord_user_id: discordMember.id,
-              stripe_customer_ids: [row.customer_id],
-              accounts: [{ kind: 'emby', id: 'emby_synthetic', slot: 1 }],
-            },
-          ],
-        },
-      }),
-    );
-    expect(screen.queryByRole('dialog', { name: 'Approve Discord identity' })).toBeNull();
-  });
-
-  it('shows safe link failures inside the review dialog and hides it on navigation', async () => {
-    const p = page(connected, [row], async <T,>(path: string) => {
-      if (path === '/api/stripe/subscriptions')
-        return { revision: connected.revision, subscriptions: [row] } as T;
-      if (path.startsWith('/api/discord/members?'))
-        return { members: [discordMember], truncated: false } as T;
-      if (path === '/api/identity-review') return identityDirectory as T;
-      if (path === '/api/identity-review/apply') throw new Error('PRIVATE_LINK_RESPONSE');
-      return connected as T;
-    });
-    await screen.findByText('Test restricted key saved');
-    tab('Review links');
-    fireEvent.click(await screen.findByRole('button', { name: 'Review Discord link' }));
-    const dialog = screen.getByRole('dialog', { name: 'Approve Discord identity' });
-    fireEvent.change(within(dialog).getByLabelText('Discord member'), {
-      target: { value: 'synthetic.member' },
-    });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Search' }));
-    fireEvent.click(
-      await within(dialog).findByRole('button', { name: 'Select @synthetic.member' }),
-    );
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Review media accounts' }));
-    const mediaDialog = screen.getByRole('dialog', { name: 'Confirm Stripe & media accounts' });
-    await within(mediaDialog).findByText('Link existing accounts; Jellyfin is optional');
-    fireEvent.click(
-      within(mediaDialog).getByRole('button', { name: 'Approve identity & update roles' }),
-    );
-    const alert = await within(mediaDialog).findByRole('alert');
-    expect(alert.textContent).toContain('Approval could not be confirmed.');
-    expect(document.body.textContent).not.toContain('PRIVATE_LINK_RESPONSE');
-    expect(screen.getAllByRole('alert')).toHaveLength(1);
-    p.rerender(<StripeIntegrationPanel {...p.props} active={false} />);
-    expect(screen.queryByRole('dialog', { name: 'Approve Discord identity' })).toBeNull();
-  });
-
-  it('resolves a metadata candidate without manual Discord ID entry and still requires approval', async () => {
-    const p = page(connected, [row], async <T,>(path: string) => {
-      if (path === '/api/stripe/subscriptions')
-        return { revision: connected.revision, subscriptions: [row] } as T;
-      if (path === '/api/stripe/resolve-candidate')
-        return { member: { ...discordMember, membership_active: null } } as T;
-      return connected as T;
-    });
-    await screen.findByText('Test restricted key saved');
-    expect(screen.getByText(/Replacing the key clears cached billing data/)).toBeTruthy();
-    tab('Review links');
-    fireEvent.click(await screen.findByRole('button', { name: 'Review Discord link' }));
-    const dialog = screen.getByRole('dialog', { name: 'Approve Discord identity' });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Find suggested Discord member' }));
-    await within(dialog).findByText('@synthetic.member');
-    expect(p.api).toHaveBeenCalledWith(
-      '/api/stripe/resolve-candidate',
-      expect.objectContaining({
-        method: 'POST',
-        body: { customer_id: row.customer_id, expected_revision: connected.revision },
-        signal: expect.any(AbortSignal),
-      }),
-    );
-    expect(within(dialog).getByRole('button', { name: 'Review media accounts' })).toHaveProperty(
-      'disabled',
-      false,
-    );
-    expect(within(dialog).getByText(/Subscription ownership remains unconfirmed/)).toBeTruthy();
-    expect(
-      (p.api as ReturnType<typeof vi.fn>).mock.calls.some(
-        ([path]) => path === '/api/stripe/links' || path.startsWith('/api/discord/members?'),
-      ),
-    ).toBe(false);
-    expect(p.notify).toHaveBeenCalledWith(
-      'Suggested Discord member found. Confirm ownership before approving the link.',
-    );
-  });
-
-  it.each(['failed', 'unexpected'] as const)(
-    'keeps a %s candidate resolution unselected and never approves it',
-    async (mode) => {
-      const p = page(connected, [row], async <T,>(path: string) => {
-        if (path === '/api/stripe/subscriptions')
-          return { revision: connected.revision, subscriptions: [row] } as T;
-        if (path === '/api/stripe/resolve-candidate') {
-          if (mode === 'failed') throw new Error('PRIVATE_CANDIDATE_RESPONSE');
-          return { member: { ...discordMember, id: '223456789012345678' } } as T;
-        }
-        return connected as T;
-      });
-      await screen.findByText('Test restricted key saved');
-      tab('Review links');
-      fireEvent.click(await screen.findByRole('button', { name: 'Review Discord link' }));
-      const dialog = screen.getByRole('dialog', { name: 'Approve Discord identity' });
-      fireEvent.click(
-        within(dialog).getByRole('button', { name: 'Find suggested Discord member' }),
-      );
-      expect((await within(dialog).findByRole('alert')).textContent).toContain(
-        'The suggested Discord member could not be resolved.',
-      );
-      expect(within(dialog).queryByText('@synthetic.member')).toBeNull();
-      expect(within(dialog).getByRole('button', { name: 'Review media accounts' })).toHaveProperty(
-        'disabled',
-        true,
-      );
-      expect(document.body.textContent).not.toContain('PRIVATE_CANDIDATE_RESPONSE');
-      expect(
-        (p.api as ReturnType<typeof vi.fn>).mock.calls.some(
-          ([path]) => path === '/api/stripe/links',
-        ),
-      ).toBe(false);
-    },
-  );
-
-  it('aborts candidate lookup and ignores its result after leaving and reopening the review', async () => {
-    let finish!: (value: { member: typeof discordMember }) => void;
-    let signal!: AbortSignal;
-    const p = page(connected, [row], async <T,>(path: string, options?: ApiOptions) => {
-      if (path === '/api/stripe/subscriptions')
-        return { revision: connected.revision, subscriptions: [row] } as T;
-      if (path === '/api/stripe/resolve-candidate') {
-        signal = options!.signal!;
-        return new Promise<{ member: typeof discordMember }>((resolve) => {
-          finish = resolve;
-        }) as Promise<T>;
-      }
-      return connected as T;
-    });
-    await screen.findByText('Test restricted key saved');
-    tab('Review links');
-    fireEvent.click(await screen.findByRole('button', { name: 'Review Discord link' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Find suggested Discord member' }));
-    expect(signal.aborted).toBe(false);
-    p.rerender(<StripeIntegrationPanel {...p.props} active={false} />);
-    expect(signal.aborted).toBe(true);
-    p.rerender(<StripeIntegrationPanel {...p.props} active />);
-    await act(async () => finish({ member: discordMember }));
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Find suggested Discord member' })).toHaveProperty(
-        'disabled',
-        false,
-      ),
-    );
-    const dialog = screen.getByRole('dialog', { name: 'Approve Discord identity' });
-    expect(within(dialog).queryByText('@synthetic.member')).toBeNull();
-    expect(within(dialog).getByRole('button', { name: 'Review media accounts' })).toHaveProperty(
-      'disabled',
-      true,
-    );
-    expect(
-      (p.api as ReturnType<typeof vi.fn>).mock.calls.some(([path]) => path === '/api/stripe/links'),
-    ).toBe(false);
-    expect(p.notify).not.toHaveBeenCalled();
-  });
-
-  it('does not silently approve a stale review or overwrite a draft after a refresh', async () => {
-    let revision = 'revision-1';
-    page(connected, [row], async <T,>(path: string) => {
-      if (path === '/api/stripe/subscriptions') return { revision, subscriptions: [row] } as T;
-      return { ...connected, revision } as T;
-    });
-    await screen.findByText('Test restricted key saved');
-    fireEvent.click(screen.getByLabelText('Refresh billing every 15 minutes'));
-    tab('Review links');
-    await screen.findByRole('button', { name: 'Review Discord link' });
-    fireEvent.click(screen.getByRole('button', { name: 'Review Discord link' }));
-    revision = 'revision-2';
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
-    await screen.findByText(/Billing data changed during this review/);
-    expect(screen.getByRole('button', { name: 'Review media accounts' })).toHaveProperty(
-      'disabled',
-      true,
-    );
-    tab('Connection');
-    expect(screen.getByLabelText('Refresh billing every 15 minutes')).toHaveProperty(
-      'checked',
-      true,
-    );
-    fireEvent.click(screen.getByRole('button', { name: 'Reset draft to saved Stripe settings' }));
-    expect(screen.getByLabelText('Refresh billing every 15 minutes')).toHaveProperty(
-      'checked',
-      false,
-    );
-  });
-
-  it('freezes the subscription-list revision rather than a newer status response', async () => {
-    const p = page(connected, [row], async <T,>(path: string) => {
-      if (path === '/api/stripe/subscriptions')
-        return {
-          revision: 'older-list-revision',
-          subscriptions: [{ ...row, pause_collection: true, collection_method: 'send_invoice' }],
-        } as T;
-      return { ...connected, revision: 'newer-status-revision' } as T;
-    });
-    await screen.findByText('Test restricted key saved');
-    tab('Review links');
-    fireEvent.click(await screen.findByRole('button', { name: 'Review Discord link' }));
-    expect(screen.getByText(/Payment collection paused/)).toBeTruthy();
-    expect(screen.getByText(/Invoice billing/)).toBeTruthy();
-    expect(screen.getByText(/Billing data changed during this review/)).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Review media accounts' })).toHaveProperty(
-      'disabled',
-      true,
-    );
-    expect(
-      (p.api as ReturnType<typeof vi.fn>).mock.calls.every(([, options]) => !options?.method),
-    ).toBe(true);
-  });
-
-  it('hides raw failures, does not loop failed reads, and allows a manual retry', async () => {
-    let fail = true;
-    const p = page(connected, [row], async <T,>(path: string) => {
-      if (path === '/api/stripe/subscriptions') {
-        if (fail) throw new Error('PRIVATE_KEY_OR_CUSTOMER_DETAIL');
-        return { revision: connected.revision, subscriptions: [row] } as T;
-      }
-      return connected as T;
-    });
-    await screen.findByText('Test restricted key saved');
-    tab('Review links');
-    await screen.findByRole('alert');
-    const count = (p.api as ReturnType<typeof vi.fn>).mock.calls.length;
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 30));
-    });
-    expect(p.api).toHaveBeenCalledTimes(count);
-    expect(document.body.textContent).not.toContain('PRIVATE_KEY_OR_CUSTOMER_DETAIL');
-    fail = false;
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
-    await screen.findByRole('button', { name: 'Review Discord link' });
+    expect(screen.getByRole('button', { name: 'Link Synthetic member 20' })).toBeTruthy();
   });
 
   it('aborts outstanding work and ignores late results after navigation', async () => {
@@ -1172,75 +809,259 @@ describe('Stripe integration settings', () => {
     expect(p.notify).not.toHaveBeenCalled();
   });
 
-  it('documents the supported trusted MEE6 identity message without claiming a Stripe match', async () => {
-    page();
-    await screen.findByText('Not connected');
-    tab('MEE6 identity hints');
-    expect(screen.getByText('JELLYPORT_IDENTITY_V1 discord={user.id}')).toBeTruthy();
-    expect(screen.getByText(/A role announcement cannot identify a Stripe customer/)).toBeTruthy();
-    expect(screen.getByText(/actual announcing bot’s ID/)).toBeTruthy();
+  it('links one unmatched customer to the selected member without opening a media account review', async () => {
+    const p = page(connected);
+    fireEvent.click(await screen.findByRole('button', { name: 'Link Synthetic member' }));
+    const save = screen.getByRole('button', { name: 'Save link' });
+    expect(save).toHaveProperty('disabled', true);
+    fireEvent.change(screen.getByLabelText('Discord member'), {
+      target: { value: 'synthetic.member' },
+    });
+    fireEvent.click(await screen.findByRole('button', { name: 'Select @synthetic.member' }));
+    fireEvent.click(save);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(vi.mocked(p.api).mock.calls.filter(([, o]) => o?.method)).toEqual([
+      [
+        '/api/stripe/links',
+        expect.objectContaining({
+          method: 'POST',
+          body: {
+            expected_revision: connected.revision,
+            customer_id: row.customer_id,
+            discord_user_id: discordMember.id,
+            expected_username: discordMember.username,
+          },
+        }),
+      ],
+    ]);
+    expect(document.body.textContent).not.toContain(discordMember.id);
   });
 
-  it('continues read-only role polling after the Stripe approval dialog closes without replaying the link', async () => {
-    let rolePolls = 0;
-    const taskId = '11111111-2222-4333-8444-555555555555';
-    const p = page(connected, [row], async <T,>(path: string) => {
-      if (path === '/api/stripe/subscriptions')
-        return { revision: connected.revision, subscriptions: [row] } as T;
-      if (path === '/api/stripe/resolve-candidate') return { member: discordMember } as T;
-      if (path === '/api/identity-review') return identityDirectory as T;
-      if (path === '/api/identity-review/apply')
+  it('keeps the whole manual list reachable on a phone when the compact page size is smaller than the list', async () => {
+    vi.stubGlobal('innerWidth', 390);
+    const rows = Array.from({ length: 12 }, (_, index) => ({
+      ...row,
+      customer_id: 'cus_' + index,
+      customer_name: 'Person ' + index,
+    }));
+    page({ ...connected, subscription_count: 12 }, rows);
+    const last = await screen.findByRole('button', { name: 'Link Person 11' });
+    fireEvent.click(last);
+    expect(screen.getByRole('dialog', { name: 'Link Person 11' })).toBeTruthy();
+  });
+
+  it('shows 59 linked customers, confirms 20 named proposals once and leaves 12 manual rows', async () => {
+    let approved = false;
+    const rows = Array.from({ length: 91 }, (_, index) => ({
+      ...row,
+      customer_name: 'Person ' + index,
+      customer_id: 'cus_' + index,
+      subscription_id: 'sub_' + index,
+      customer_email: 'person' + index + '@example.test',
+      linked_discord_id: index < 59 ? '12345678' + index : null,
+      linked_discord_username: index < 59 ? 'crew' + index : null,
+    }));
+    const p = page(
+      connected,
+      rows,
+      async <T,>(path: string, options?: ApiOptions) => {
+        if (path === '/api/stripe/matches' && options?.method === 'POST') {
+          approved = true;
+          for (let i = 59; i < 79; i++) {
+            rows[i]!.linked_discord_id = '12345678' + i;
+            rows[i]!.linked_discord_username = 'crew' + i;
+          }
+        }
+        const revision = approved ? 'after' : 'before';
+        if (path === '/api/stripe/subscriptions') return { revision, subscriptions: rows } as T;
+        if (path === '/api/stripe/matches' && !options?.method)
+          return {
+            revision: 'checked-members',
+            status_revision: revision,
+            matches: approved
+              ? []
+              : rows.slice(59, 79).map((r, i) => ({
+                  ...r,
+                  discord_user_id: '12345678' + (i + 59),
+                  username: 'crew' + (i + 59),
+                })),
+            manual: rows.slice(79).map((r) => ({ ...r, reason: 'Choose the Discord member.' })),
+          } as T;
         return {
-          ...identityResult,
-          roles: { status: 'queued', task_id: taskId, updated: 0, failed: 0 },
+          ...connected,
+          subscription_count: 91,
+          linked_customer_count: approved ? 79 : 59,
+          revision,
         } as T;
-      if (path === `/api/identity-review/roles/${taskId}`) {
-        rolePolls++;
-        return { status: 'updated', task_id: taskId, updated: 1, failed: 0 } as T;
-      }
-      return connected as T;
-    });
-    await screen.findByText('Test restricted key saved');
-    tab('Review links');
-    fireEvent.click(await screen.findByRole('button', { name: 'Review Discord link' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Find suggested Discord member' }));
-    await screen.findByText('@synthetic.member');
-    fireEvent.click(screen.getByRole('button', { name: 'Review media accounts' }));
-    const dialog = screen.getByRole('dialog', { name: 'Confirm Stripe & media accounts' });
-    await within(dialog).findByText('Link existing accounts; Jellyfin is optional');
-    vi.useFakeTimers();
-    await act(async () =>
-      fireEvent.click(
-        within(dialog).getByRole('button', { name: 'Approve identity & update roles' }),
-      ),
+      },
+      { customLinks: true },
     );
-    expect(screen.queryByRole('dialog')).toBeNull();
+    const confirm = await screen.findByRole('button', { name: 'Confirm 20 matches' });
+    expect(screen.getByText('59 customers linked')).toBeTruthy();
+    expect(screen.getByText('@crew78')).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: /^Link Person/ })).toHaveLength(12);
+    expect(document.body.textContent).not.toContain('1234567859');
+    const writes = () => vi.mocked(p.api).mock.calls.filter(([, o]) => o?.method);
+    expect(writes()).toEqual([]);
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    await screen.findByText('79 customers linked');
+    await screen.findByRole('button', { name: 'Link Person 90' });
+    expect(screen.queryByText('Confirm Discord matches')).toBeNull();
+    expect(writes()).toEqual([
+      [
+        '/api/stripe/matches',
+        expect.objectContaining({ method: 'POST', body: { revision: 'checked-members' } }),
+      ],
+    ]);
+  });
+  it('keeps unlink available on a named linked customer and pins the current revision', async () => {
+    const p = page({ ...connected, linked_customer_count: 1 }, [
+      {
+        ...row,
+        linked_discord_id: discordMember.id,
+        linked_discord_username: discordMember.username,
+      },
+    ]);
+    fireEvent.click(await screen.findByText('Linked customers (1)'));
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink Synthetic member' }));
+    expect(screen.getByRole('dialog').textContent).toContain('@synthetic.member');
+    fireEvent.click(screen.getByRole('button', { name: 'Remove link' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(p.api).toHaveBeenCalledWith(
+      '/api/stripe/links/cus_synthetic',
+      expect.objectContaining({
+        method: 'DELETE',
+        body: { expected_revision: connected.revision },
+      }),
+    );
+  });
+  it('invalidates a stale owner choice while preserving a changed configuration draft', async () => {
+    let revision = 'before';
+    page(connected, [row], async <T,>() => ({ ...connected, revision }) as T);
+    fireEvent.click(await screen.findByLabelText('Refresh billing every 15 minutes'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Link Synthetic member' }));
+    revision = 'after';
+    fireEvent.click(screen.getByText('Refresh status'));
+    await screen.findByText(/Billing data changed during|Billing data changed\. Close/);
+    expect(screen.getByRole('button', { name: 'Save link' })).toHaveProperty('disabled', true);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.getByLabelText('Refresh billing every 15 minutes')).toHaveProperty(
+      'checked',
+      true,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Reset draft to saved Stripe settings' }));
+    expect(screen.getByLabelText('Refresh billing every 15 minutes')).toHaveProperty(
+      'checked',
+      false,
+    );
+  });
+  it.each(['subscriptions', 'matches'])(
+    'withholds stale %s until the same data revision loads',
+    async (stale) => {
+      let fail = true;
+      const p = page(
+        connected,
+        [row],
+        async <T,>(path: string) => {
+          const old = fail && path === '/api/stripe/' + stale ? 'stale' : connected.revision;
+          if (path === '/api/stripe/subscriptions')
+            return { revision: old, subscriptions: [row] } as T;
+          if (path === '/api/stripe/matches')
+            return {
+              revision: 'review',
+              status_revision: old,
+              matches: [],
+              manual: [{ ...row, reason: 'Select member' }],
+            } as T;
+          return connected as T;
+        },
+        { customLinks: true },
+      );
+      expect((await screen.findByRole('alert')).textContent).toContain('Billing data changed');
+      expect(screen.queryByRole('button', { name: 'Link Synthetic member' })).toBeNull();
+      fail = false;
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+      await screen.findByRole('button', { name: 'Link Synthetic member' });
+      expect(vi.mocked(p.api).mock.calls.every(([, o]) => !o?.method)).toBe(true);
+    },
+  );
+  it('requires a fresh read after uncertain bulk approval and never displays provider errors', async () => {
+    const p = page(
+      connected,
+      [row],
+      async <T,>(path: string, options?: ApiOptions) => {
+        if (options?.method) throw Error('PRIVATE_PROVIDER_DETAIL');
+        if (path === '/api/stripe/subscriptions')
+          return { revision: connected.revision, subscriptions: [row] } as T;
+        if (path === '/api/stripe/matches')
+          return {
+            revision: 'review',
+            status_revision: connected.revision,
+            matches: [
+              { ...row, discord_user_id: discordMember.id, username: discordMember.username },
+            ],
+            manual: [],
+          } as T;
+        return connected as T;
+      },
+      { customLinks: true },
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm 1 match' }));
+    await screen.findByText(/Refresh status to see the saved links/);
+    expect(screen.queryByRole('button', { name: 'Confirm 1 match' })).toBeNull();
+    expect(document.body.textContent).not.toContain('PRIVATE_PROVIDER_DETAIL');
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+    await screen.findByRole('button', { name: 'Confirm 1 match' });
+    expect(vi.mocked(p.api).mock.calls.filter(([, o]) => o?.method)).toHaveLength(1);
+  });
+
+  it('drops a delayed match result on navigation and requires a fresh read when returning', async () => {
+    let resolve!: (value: unknown) => void;
+    let signal!: AbortSignal;
+    let paused = true;
+    const p = page(
+      connected,
+      [row],
+      async <T,>(path: string, options?: ApiOptions) => {
+        if (path === '/api/stripe/subscriptions')
+          return { revision: connected.revision, subscriptions: [row] } as T;
+        if (path === '/api/stripe/matches') {
+          if (paused) {
+            signal = options!.signal!;
+            return new Promise<unknown>((done) => {
+              resolve = done;
+            }) as Promise<T>;
+          }
+          return {
+            revision: 'current',
+            status_revision: connected.revision,
+            matches: [],
+            manual: [{ ...row, reason: 'Choose a Discord member' }],
+          } as T;
+        }
+        return connected as T;
+      },
+      { customLinks: true },
+    );
+    await waitFor(() => expect(signal.aborted).toBe(false));
+    p.rerender(<StripeIntegrationPanel {...p.props} active={false} />);
+    expect(signal.aborted).toBe(true);
+    await act(async () =>
+      resolve({
+        revision: 'stale',
+        status_revision: connected.revision,
+        matches: [{ ...row, username: 'stale-user' }],
+        manual: [],
+      }),
+    );
+    expect(screen.queryByText('@stale-user')).toBeNull();
+    paused = false;
+    p.rerender(<StripeIntegrationPanel {...p.props} active />);
+    await screen.findByRole('button', { name: 'Link Synthetic member' });
     expect(
-      screen.getByText(
-        '1 identity approved. Discord organization roles are updating in the background.',
-      ),
-    ).toBeTruthy();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1500);
-    });
-    expect(rolePolls).toBe(1);
-    expect(
-      screen.getByText('1 identity approved. Discord organization roles updated.'),
-    ).toBeTruthy();
-    expect(
-      (p.api as ReturnType<typeof vi.fn>).mock.calls.filter(
-        ([path]) => path === '/api/identity-review/apply',
-      ),
-    ).toHaveLength(1);
-    expect(
-      (p.api as ReturnType<typeof vi.fn>).mock.calls.filter(
-        ([path]) => path === '/api/stripe/links',
-      ),
-    ).toHaveLength(0);
-    p.unmount();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000);
-    });
-    expect(rolePolls).toBe(1);
+      vi.mocked(p.api).mock.calls.filter(([path]) => path === '/api/stripe/matches'),
+    ).toHaveLength(2);
+    expect(vi.mocked(p.api).mock.calls.every(([, o]) => !o?.method)).toBe(true);
   });
 });

@@ -3,12 +3,10 @@ import type { IdentityDiscordMember } from './identity-review-types.js';
 import type { Service, MigrationOwnerMembership } from './service.js';
 import { abortable } from './media.js';
 import { discordAuthority } from './discord-authority.js';
-import type { StripeMigrationMembershipProof } from './stripe-integration.js';
+import { eligibleSlot } from './migration-entitlement.js';
 import { ServiceError } from './errors.js';
 import { parseAccountUsername } from './account-naming.js';
 import { nameKey } from './identity.js';
-import { DEFAULT_MEMBERSHIP_TIERS } from './memberships.js';
-import { sameReviewSettings } from './settings.js';
 
 export type MigrationOwnerSuggestion = { id: string; username: string; slot: number };
 
@@ -63,37 +61,23 @@ export async function migrationOwnerSuggestions(
   if (!roster?.complete || signal?.aborted) return result;
   const names = discordUsernameIndex(roster.members);
   const slots = new Map<string, string | null>();
-  const owners = new Set<string>();
+  const members = new Map(roster.members.map((member) => [member.id, member]));
   for (const user of candidates) {
     const suggestion = matchOwner(user.source_username, names, settings);
     if (!suggestion) continue;
     const key = suggestion.id + ':' + suggestion.slot;
     slots.set(key, slots.has(key) ? null : user.source_user_id);
     result[user.source_user_id] = suggestion;
-    if (suggestion.slot > 1) owners.add(suggestion.id);
   }
-  // Only numbered proposals depend on a paid or complimentary allowance.
-  // Unknown billing cannot prevent a primary suggestion or a history merge.
-  const limits = new Map<string, number>();
-  const pending = [...owners];
-  await Promise.all(
-    Array.from({ length: Math.min(4, pending.length) }, async () => {
-      while (pending.length && !stop.aborted) {
-        const id = pending.shift()!;
-        const access = await abortable(migrationAccess(service, id, settings, stop), stop).catch(
-          () => null,
-        );
-        if (access) limits.set(id, access.limit);
-      }
-    }),
-  );
+  // Suggestions use the roster and locally approved evidence. A history-only
+  // merge never needs to wait for an invoice request.
   for (const user of candidates) {
     const suggestion = result[user.source_user_id];
     if (!suggestion) continue;
     const { id, slot } = suggestion;
     if (
       slots.get(id + ':' + slot) !== user.source_user_id ||
-      (slot > 1 && slot > (limits.get(id) ?? 0)) ||
+      (slot > 1 && !eligibleSlot(service, settings, members.get(id)!, slot)) ||
       service.mediaOwnerships
         .forOwner(id, settings)
         .some(
@@ -114,84 +98,6 @@ export async function migrationOwnerSuggestions(
       delete result[user.source_user_id];
   }
   return result;
-}
-
-/** Read-only. Never adopt a Stripe customer, change a tier or clear a hold. */
-export async function migrationAccess(
-  service: Service,
-  owner: string,
-  settings: Settings,
-  signal?: AbortSignal,
-) {
-  const member = service.memberships.get(owner, settings);
-  const stripe = settings.new_subscriber_source === 'stripe';
-  const complimentary = member?.access_mode === 'complimentary';
-  const requiresRole = !stripe && !complimentary && !!settings.discord_member_role_id;
-  const tiers = settings.membership_tiers ?? DEFAULT_MEMBERSHIP_TIERS;
-  const slots = (tier: string) => tiers.find(({ id }) => id === tier)?.account_limit ?? 0;
-  const denied = {
-    limit: 0,
-    manual: false,
-    assertCurrent: () => {
-      throw new ServiceError(
-        'Review this owner’s current access before creating a Jellyfin account.',
-      );
-    },
-  };
-  if (
-    !settings.discord_enabled ||
-    !service.bot ||
-    (service.bot.authority && service.bot.authority() !== discordAuthority(settings)) ||
-    service.discordAuthorityState(owner, settings) !== 'current' ||
-    (!member && service.memberships.hasOtherScope(owner, settings)) ||
-    member?.new_subscriber_pending ||
-    member?.active === false
-  )
-    return denied;
-  let proof: StripeMigrationMembershipProof | undefined;
-  let limit = member
-    ? Math.min(member.account_limit, complimentary ? 3 : slots(member.tier_id))
-    : 0;
-  if (member && !limit) return denied;
-  if (!complimentary && (stripe || !member) && service.reviewStripeMigrationMembership) {
-    const billing = await service.reviewStripeMigrationMembership(owner, signal).catch(() => null);
-    if (billing?.status === 'inactive') return denied;
-    if (billing?.status === 'verified') {
-      proof = billing.proof;
-      if (
-        !proof ||
-        proof.owner_id !== owner ||
-        proof.draft ||
-        proof.tier_id !== billing.tier_id ||
-        proof.account_limit !== billing.account_limit ||
-        proof.account_limit !== slots(proof.tier_id) ||
-        !service.verifyStripeMigrationMembership
-      )
-        return denied;
-      service.verifyStripeMigrationMembership(proof);
-      limit = Math.min(member ? limit : 3, proof.account_limit);
-    }
-  }
-  if (stripe && !complimentary && !proof) return denied;
-  if (requiresRole) {
-    const active = await service.bot.membershipActive(owner).catch(() => null);
-    if (!active) return denied;
-    if (!limit) limit = 1;
-  }
-  const current = () => {
-    const now = service.store.settings();
-    if (
-      !sameReviewSettings(settings, now) ||
-      (service.bot?.authority && service.bot.authority() !== discordAuthority(now)) ||
-      service.discordAuthorityState(owner, now) !== 'current' ||
-      member?.revision !== service.memberships.get(owner, now)?.revision ||
-      (!member && service.memberships.hasOtherScope(owner, now))
-    )
-      throw new ServiceError('This owner’s access changed. Review the account before retrying.');
-    if (proof) service.verifyStripeMigrationMembership!(proof);
-  };
-  current();
-  return { limit, manual: !limit && !member, assertCurrent: current };
 }
 
 export function carryMigrationFamily(

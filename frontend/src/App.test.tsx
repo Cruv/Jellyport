@@ -192,6 +192,7 @@ beforeEach(() => {
     },
     '/api/settings': settings,
     '/api/users': { emby: [], jellyfin: [] },
+    '/api/migrations/plan': { revision: 'test-plan', rows: [] },
     '/api/user-mappings': { mappings: [] },
     '/api/memberships': { memberships: [] },
     '/api/subscriptions': { events: [] },

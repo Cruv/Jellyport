@@ -1,5 +1,11 @@
 # Jellyport changelog
 
+## [0.37.0] - 2026-12-20
+
+- Approve all ready Emby users in one action, including exact Discord usernames and covered household accounts such as `alex_2`.
+- Review exceptions separately. Migrate without a Discord owner, edit a match or skip a user. The plan keeps your decisions across restarts.
+- Open the original jobs after an interrupted bulk submission. Large plans run in groups of up to 100 users.
+
 ## [0.36.0] - 2026-12-20
 
 - See each Emby user's migration progress, last successful sync and matching coverage on the roster.

@@ -5,8 +5,8 @@ import {
   verifiedRoster,
   verifiedRosters,
 } from './media-server-identity.js';
+import { migrationAccess } from './migration-entitlement.js';
 import {
-  migrationAccess,
   carryMigrationFamily,
   confirmMigrationSuggestions,
   migrationOwnerSuggestions,
@@ -7075,7 +7075,7 @@ export class Service {
       request.link_owners_only && !historyOnly && owner && needsProvision
         ? await migrationAccess(this, owner, settings, this.jobControllers.get(job.id)?.signal)
         : undefined;
-    if (access && slot > access.limit && !(slot === 1 && access.manual))
+    if (access && !access.covers(slot) && !(slot === 1 && access.manual))
       throw new ServiceError(
         'This owner does not have access for account ' +
           slot +
@@ -7664,7 +7664,7 @@ export class Service {
                 settings,
                 this.jobControllers.get(job.id)?.signal,
               );
-              if (slot > deliveryAccess.limit)
+              if (!deliveryAccess.covers(slot))
                 throw new ServiceError('The owner no longer has access to this slot.');
             }
             await this.validateRecipients([recipient]);

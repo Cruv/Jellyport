@@ -64,11 +64,13 @@ export default function FirstMigrationSetup({
     };
   }, [settings, editing]);
 
+  // Retire the previous connection's choices as soon as reload or editing begins.
+  // Waiting for the next fetch effect would briefly display them with fresh settings.
   useEffect(() => {
-    if (!selecting) return;
-    const controller = new AbortController();
     setTemplatesError('');
     setUsers(undefined);
+    if (!selecting) return;
+    const controller = new AbortController();
     void api<Users>('/api/users', {
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]),
     })
@@ -85,11 +87,11 @@ export default function FirstMigrationSetup({
   }, [api, selecting, retry]);
 
   useEffect(() => {
-    if (!selecting) return;
-    const controller = new AbortController();
     setProposals(undefined);
     setPicked([]);
     setPathsError(false);
+    if (!selecting) return;
+    const controller = new AbortController();
     void api<{ proposals: Mapping[] }>('/api/setup/path-mappings', {
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]),
     })

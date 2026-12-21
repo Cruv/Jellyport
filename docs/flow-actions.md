@@ -72,3 +72,17 @@ The one-time role configuration and any existing Emby owner approval precede mea
 From a visible migrated account, opening **Sync & cutover** and choosing the action costs two clicks for daily sync, cutover or undo. Closing the result adds one click. The original release had no equivalent scheduled or verified cutover action. Daily runs cost zero operator actions after opt-in.
 
 Run `npm run build` and `npm run test:e2e -- e2e/media-admin-lifecycle-actions.spec.ts`. The four browser profiles check a fresh play on the final sync, persistence after reload, exclusion of a second ineligible account, one disable and one restore.
+
+## First migration
+
+The [first-run comparison](../scripts/baseline-bdc7d6b/FIRST_RUN.md) starts with an empty database and ends with verified played flags on a new Jellyfin account. It includes Jellyfin pairing, login, using a template, one path mapping and migration approval.
+
+| Task | bdc7d6b desktop | bdc7d6b mobile | Guided desktop | Guided mobile |
+| --- | ---: | ---: | ---: | ---: |
+| First migration through Start migration | 23 | 24 | 16 | 16 |
+
+Each baseline run needed a readiness refresh. If the old cache expired first, that removed one action. The new flow uses no Settings screens and requires no Discord IDs. The separate optional Discord scenario uses names from the simulated bot, with token entry masked. Run `npm run test:e2e -- e2e/media-admin-first-run.spec.ts e2e/media-admin-discord-setup.spec.ts` after building.
+
+## Pick a different account name
+
+The Create Account scenario starts at Overview with Discord already connected. The picked username takes 4 desktop or 5 mobile actions, unchanged from the original. Editing the prefilled Jellyfin name takes one additional field edit, for 5 desktop or 6 mobile actions. The original screen locked this field, so there is no equivalent single-flow baseline. Run `npm run test:e2e -- e2e/media-admin-actions.spec.ts` after building. The custom-name case checks the selected Discord ID, one new login, one private delivery and one durable job.

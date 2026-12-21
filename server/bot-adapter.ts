@@ -28,6 +28,7 @@ export interface BotAdapter {
     requireMembership?: boolean,
     message?: string,
     onboarding?: OnboardingDelivery,
+    checkRecipient?: (id: string, username: string) => void,
   ): Promise<BotMessageReceipt | void>;
   listTagRoles?(): Promise<{
     roles: Array<{ id: string; name: string; manageable: boolean }>;

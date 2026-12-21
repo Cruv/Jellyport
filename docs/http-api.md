@@ -25,12 +25,13 @@ The browser uses authenticated session cookies. Mutating API requests require th
 | Explicitly link an existing Jellyfin account to a Discord owner | `POST /api/accounts/link` |
 | Search Discord server members | `GET /api/discord/members?query=USERNAME_OR_NICKNAME_PREFIX` |
 | Read or stop private administrator alerts | `GET /api/discord/admin-alerts`, `POST /api/discord/admin-alerts/disable` |
+| [Manage daily sync and Emby cutover](sync-cutover.md) for selected roster revisions | `POST /api/migrations/lifecycle` |
 | Read or approve the saved migration plan | `GET` / `POST /api/migrations/plan` |
 | Read, save or remove a migration draft | `GET` / `PUT` / `DELETE /api/migrations/draft` |
 | Start background migration history review | `POST /api/migrations/preview` (202 Accepted) |
 | Poll or cancel an owned history review | `GET` / `DELETE /api/migrations/preview/{id}` |
 | Queue a reviewed migration | `POST /api/migrations` |
-| Create a new account | `POST /api/accounts` |
+| Review and create a new account | `POST /api/accounts/review`, `POST /api/accounts` |
 | Read managed memberships or provision a member's account allowance | `GET /api/memberships`, `POST /api/memberships/provision` |
 | Save a paid or complimentary access policy without media account changes | `POST /api/memberships/access` |
 | Discover safe Discord organization roles | `GET /api/discord/tag-roles` |
@@ -65,3 +66,8 @@ The preview and submission endpoints default new requests to `migration_scope: "
 `POST /api/migrations/preview` returns `{id, status, progress}` immediately. Poll its ID for `status: "running"`, `"ready"`, or `"failed"`; `progress` contains completed user count `processed` and selected user count `total`. A ready response includes `preview: {users, mode, migration_scope}`, and a failed response includes a sanitized `error`. All review users have `history_deferred: true` and `stats: null`; clients must not treat those unknown counts as zero. The browser polls once per second. Polling requires the same currently authorized administrator session; canceling also requires its CSRF token. Expired, cleared, or another session's IDs return 404. Tasks remain in memory, with at most two running and sixteen retained tasks; previews never launch catalog or history scans. Persistent jobs have a separate cancel route: queued cancellation removes the encrypted request, and active cancellation preserves applied changes and requires review before rerunning.
 
 API contracts were checked against [Emby API-key authentication](https://dev.emby.media/doc/restapi/API-Key-Authentication.html), [Emby user items](https://dev.emby.media/reference/RestAPI/ItemsService/getUsersByUseridItems.html), and Jellyfin's [user controller](https://github.com/jellyfin/jellyfin/blob/master/Jellyfin.Api/Controllers/UserController.cs) and [playstate controller](https://github.com/jellyfin/jellyfin/blob/master/Jellyfin.Api/Controllers/PlaystateController.cs). Run a migration preview and test one account on your server versions before a bulk migration.
+
+
+## Create with a chosen name
+
+An administrator can pick a Discord member and edit the prefilled Jellyfin name. For a custom name, submit the same `username`, `discord_user_id` and `expected_discord_username` to the account review and creation endpoints. Use the actual Discord username returned for that member. Jellyport rechecks the exact ID, username and server. This path applies only to a new primary Jellyfin account. It cannot adopt an existing login, recover credentials, move history or override a confirmed mapping.

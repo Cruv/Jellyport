@@ -1,3 +1,4 @@
+import type { CreateAccountInput as AccountRequest } from './account-creation.js';
 import { registerLifecycle, reconcileLifecycle } from './lifecycle-actions.js';
 import { scheduleCatchUp } from './catch-up.js';
 import { verifyEmbyEdit } from './media-server-identity.js';
@@ -105,11 +106,7 @@ interface Session {
     generation: string;
   };
 }
-interface AccountRequest {
-  username: string;
-  discord_user_id?: string | null;
-}
-interface RecoveryRequest extends AccountRequest {
+interface RecoveryRequest extends Omit<AccountRequest, 'expected_discord_username'> {
   target_user_id: string;
 }
 interface MigrationRequest {
@@ -163,11 +160,12 @@ const accountFields = {
   username: { type: 'string', minLength: 1, maxLength: 64 },
   discord_user_id: discordId,
 };
+const expectedDiscordUsername = { type: 'string', minLength: 1, maxLength: 64 };
 const accountSchema = {
   type: 'object',
   additionalProperties: false,
   required: ['username'],
-  properties: accountFields,
+  properties: { ...accountFields, expected_discord_username: expectedDiscordUsername },
 };
 const migrationSchema = {
   type: 'object',
@@ -2157,6 +2155,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
               },
               read.signal,
               submission,
+              request.body.expected_discord_username,
             ),
           ),
         );
@@ -2167,7 +2166,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
       }
     },
   );
-  app.post<{ Body: { username: string; discord_user_id?: string } }>(
+  app.post<{ Body: AccountRequest }>(
     '/api/accounts/review',
     {
       schema: {
@@ -2177,6 +2176,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
           required: ['username'],
           properties: {
             username: accountFields.username,
+            expected_discord_username: expectedDiscordUsername,
             discord_user_id: { type: 'string', pattern: '^[0-9]{5,22}$' },
           },
         },

@@ -1854,6 +1854,74 @@ describe('React account safeguards', () => {
       discord_user_id: '123456789012345678',
     });
   });
+  async function openDiscordCreation() {
+    const member = { id: '123456789012345678', username: 'river.actual', nickname: 'Captain' };
+    responses['/api/discord/members?query=Captain'] = {
+      members: [{ ...member, membership_active: true }],
+      truncated: false,
+    };
+    responses['/api/accounts'] = job;
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Create account' }));
+    const username = (await screen.findByLabelText('Username')) as HTMLInputElement;
+    const form = username.closest('form')!;
+    const submit = within(form).getByRole('button', {
+      name: 'Create account',
+    }) as HTMLButtonElement;
+    const select = async () => {
+      const search = within(form).getByRole('searchbox', { name: 'Discord member (optional)' });
+      fireEvent.change(search, { target: { value: 'Captain' } });
+      fireEvent.click(await screen.findByRole('button', { name: 'Select @river.actual' }));
+    };
+    const requestBody = (path: string) =>
+      JSON.parse(String(requests.filter((request) => request.path === path).at(-1)?.options?.body));
+    const reviewed = async () => {
+      await waitFor(() => expect(submit.disabled).toBe(false));
+      return requestBody('/api/accounts/review');
+    };
+    const create = async () => {
+      fireEvent.click(submit);
+      await waitFor(() => expect(requests.some(({ path }) => path === '/api/accounts')).toBe(true));
+      return requestBody('/api/accounts');
+    };
+    return { member, username, form, submit, select, reviewed, create };
+  }
+  it('requires a fresh review for a custom Jellyfin name and keeps the selected Discord identity', async () => {
+    const { member, username, form, submit, select, reviewed, create } =
+      await openDiscordCreation();
+    await select();
+    expect(username.readOnly).toBe(false);
+    expect(await reviewed()).toEqual({ username: member.username, discord_user_id: member.id });
+    fireEvent.change(username, { target: { value: 'RiverGuest' } });
+    expect(submit.disabled).toBe(true);
+    fireEvent.submit(form);
+    expect(requests.some(({ path }) => path === '/api/accounts')).toBe(false);
+    const expected = {
+      username: 'RiverGuest',
+      discord_user_id: member.id,
+      expected_discord_username: member.username,
+    };
+    expect(await reviewed()).toEqual(expected);
+    expect(await create()).toEqual(expected);
+  });
+  it('clears a previous manual Discord ID and drops the selected identity when changing the member', async () => {
+    const { member, username, form, submit, select, reviewed, create } =
+      await openDiscordCreation();
+    const manual = within(form).getByLabelText('Discord user ID (advanced)') as HTMLInputElement;
+    fireEvent.change(manual, { target: { value: '987654321098765432' } });
+    await select();
+    fireEvent.change(username, { target: { value: 'RiverGuest' } });
+    expect(await reviewed()).toMatchObject({ expected_discord_username: member.username });
+    fireEvent.click(screen.getByRole('button', { name: 'Clear Discord member @river.actual' }));
+    expect(manual.value).toBe('');
+    expect(submit.disabled).toBe(true);
+    expect(await reviewed()).toEqual({ username: 'RiverGuest' });
+    fireEvent.change(manual, { target: { value: member.id } });
+    expect(submit.disabled).toBe(true);
+    const expected = { username: 'RiverGuest', discord_user_id: member.id };
+    expect(await reviewed()).toEqual(expected);
+    expect(await create()).toEqual(expected);
+  });
   it('shows confirmed Discord delivery and recorded errors in Activity', async () => {
     const message = {
       id: 'archive-1',

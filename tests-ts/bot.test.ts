@@ -1335,6 +1335,34 @@ describe('Private credential delivery and membership', () => {
       /SECRET|NEVER-IN-CHANNEL/,
     );
   });
+  it('rejects partial or mismatched live Discord identities before binding a username', async () => {
+    const { manager, recipient } = await fixture();
+    recipient.partial = true;
+    await expect(manager.recipientIdentity('22')).rejects.toThrow();
+    recipient.partial = false;
+    recipient.user.id = '99';
+    await expect(manager.recipientIdentity('22')).rejects.toThrow();
+  });
+  it('runs the selected owner check against the final live Discord member before sending credentials', async () => {
+    const { manager, recipient } = await fixture();
+    const check = vi.fn(() => {
+      throw new Error('selection changed');
+    });
+    await expect(
+      manager.sendCredentials(
+        '22',
+        'custom',
+        'synthetic',
+        'https://jellyfin.example.test',
+        true,
+        undefined,
+        undefined,
+        check,
+      ),
+    ).rejects.toThrow();
+    expect(check).toHaveBeenCalledWith(recipient.id, recipient.user.username);
+    expect(recipient.send).not.toHaveBeenCalled();
+  });
   it('returns the exact wire content and Discord acknowledgement for administrator history', async () => {
     const { manager, recipient } = await fixture();
     recipient.send.mockResolvedValue({

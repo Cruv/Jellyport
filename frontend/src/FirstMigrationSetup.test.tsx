@@ -93,7 +93,7 @@ it('compares only connected servers, keeps existing paths, and saves only chosen
 });
 
 it('retains selected paths and the template after a stale save until explicit reload', async () => {
-  const { put, migrate } = fixture();
+  const { put, migrate, paths } = fixture();
   put.mockRejectedValueOnce(new ApiResponseError('A newer save changed these paths.', 409, {}));
   const check = await screen.findByRole('checkbox', { name: '/series → /episodes' });
   fireEvent.click(check);
@@ -104,7 +104,20 @@ it('retains selected paths and the template after a stale save until explicit re
   expect(check).toHaveProperty('checked', true);
   expect(screen.getByLabelText('Jellyfin template user')).toHaveProperty('value', 'template-1');
   expect(put).toHaveBeenCalledOnce();
+  // Observe the committed UI when the second request starts, before its response can
+  // replace a stale checkbox. Waiting for the final state alone misses this render.
+  let staleOptions: (HTMLElement | null)[] = [];
+  paths.mockImplementationOnce(async () => {
+    staleOptions = [
+      screen.queryByRole('checkbox', { name: '/series → /episodes' }),
+      screen.queryByRole('option', { name: 'Template' }),
+    ];
+    return { proposals: [series] };
+  });
   click('Reload setup');
+  await waitFor(() => expect(paths).toHaveBeenCalledTimes(2));
+  expect(staleOptions).toEqual([null, null]);
+  expect(screen.getByLabelText('Jellyfin template user')).toHaveProperty('value', '');
   expect(await screen.findByRole('checkbox', { name: '/series → /episodes' })).toHaveProperty(
     'checked',
     false,

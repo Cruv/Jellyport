@@ -15,6 +15,9 @@ import {
 import MembershipsPage from './MembershipsPage';
 import { canManageSync, MigrationLifecycleDialog } from './MigrationLifecycleDialog';
 import { AccountMigration } from './HouseholdTimeline';
+import { PlanAccounts } from './PlanAccounts';
+import type { MigrationPlanRow } from '../../server/migration-plan';
+import MigrationAccountEditor from './MigrationAccountEditor';
 import { PlanSummary, ProposedAccount, PlanDecision, useMigrationPlan } from './MigrationPlan';
 import { useWorkspaceDraftState } from './workspace-drafts';
 import {
@@ -75,7 +78,7 @@ export function OverviewPage({
     emby_history: { page: 'settings', tab: 'history', subtab: 'emby' },
     jellyfin_history: { page: 'settings', tab: 'history', subtab: 'jellyfin' },
     stripe: { page: 'settings', tab: 'stripe' },
-    identity: { page: 'memberships', tab: 'overview' },
+    identity: { page: 'migrate' },
     discord: { page: 'settings', tab: 'discord', subtab: 'connection' },
     events: { page: 'memberships', tab: 'events', subtab: 'review' },
     account_recovery: { page: 'accounts', tab: 'recover' },
@@ -290,6 +293,8 @@ export function OverviewPage({
 }
 export function MigratePage({
   api,
+  initialJellyfin,
+  onJellyfinConsumed,
   openJob,
   queued,
   sourceReady = true,
@@ -310,6 +315,8 @@ export function MigratePage({
   rosterError,
 }: {
   api?: Api;
+  initialJellyfin?:{id:string;name:string};
+  onJellyfinConsumed?:()=>void;
   openJob?: (id: string) => void;
   queued?: () => void;
   sourceReady?: boolean;
@@ -331,13 +338,21 @@ export function MigratePage({
 }) {
   const taskReadiness = useWorkflowAction(useSnapshots ? 'migrate_saved' : 'migrate');
   const rosterUnavailable = rosterError || users.errors?.emby || users.errors?.jellyfin;
+  const [editing, setEditing] = useState<MigrationPlanRow>();
+  const [source, setSource] = useState<'emby' | 'jellyfin' | 'discord'>(initialJellyfin?'jellyfin':'emby');
+  useEffect(()=>{if(initialJellyfin) onJellyfinConsumed?.();},[initialJellyfin]);
+  function refreshPlan() {
+    setEditing(undefined);
+    void refreshRoster?.();
+    plan.reload();
+  }
   const [syncUsers, setSyncUsers] = useState<MediaUser[]>();
   const checked = users.emby.filter((user) => selected.has(user.Id));
   const plan = useMigrationPlan(
     api,
     users.emby,
     !!rosterUnavailable,
-    dialogOpen || !!syncUsers,
+    dialogOpen || !!syncUsers || !!editing,
     queued,
   );
   const disabled = !!(busy || rosterPending || plan.changing || rosterUnavailable);
@@ -365,6 +380,16 @@ export function MigratePage({
   }, [selectedVisible, pagination.items.length]);
   return (
     <div className="page-stack">
+      {api && editing && (
+        <MigrationAccountEditor
+          key={editing.revision}
+          row={editing}
+          users={users}
+          api={api}
+          saved={refreshPlan}
+          close={() => setEditing(undefined)}
+        />
+      )}
       {api && syncUsers && (
         <MigrationLifecycleDialog
           api={api}
@@ -380,6 +405,7 @@ export function MigratePage({
         title="Migrate users"
         description="Merge played status and favorites from Emby into Jellyfin."
         actions={
+          source === 'emby' &&
           plan.rows &&
           plan.counts.ready > 0 &&
           !selected.size &&
@@ -397,328 +423,352 @@ export function MigratePage({
           ) : undefined
         }
       />
-      <WorkflowRequirements
-        action={useSnapshots ? 'migrate_saved' : 'migrate'}
-        onReady={async () => {
-          await refreshRoster?.();
-        }}
-      />
-      <UserWarnings users={users} />
-      {rosterError && (
-        <Callout icon="warning" warning title="User rosters could not be loaded.">
-          {rosterError}
-        </Callout>
-      )}
-      {rosterUnavailable && refreshRoster && (
-        <button
-          type="button"
-          className="btn btn-quiet"
-          disabled={rosterPending}
-          onClick={() => void retryRoster()}
-        >
-          {rosterPending ? `Refreshing ${rosterLabel}…` : `Refresh ${rosterLabel}`}
-        </button>
-      )}
-      {!taskReadiness.managed &&
-        !(overview.connections.emby.connected && overview.connections.jellyfin.connected) && (
-          <Callout icon="warning" warning title="Both servers need to be connected.">
-            <button
-              className="text-button"
-              onClick={() =>
-                navigateWorkspace({
-                  page: 'settings',
-                  tab: 'media',
-                  subtab: overview.connections.emby.connected ? 'jellyfin' : 'emby',
-                })
-              }
-            >
-              Check your server settings
-            </button>{' '}
-            before starting a migration.
-          </Callout>
-        )}
-      <div className="migration-options">
-        <label className="check-label">
-          <input
-            type="checkbox"
-            className="checkbox"
-            checked={useSnapshots}
-            onChange={(event) => setUseSnapshots(event.target.checked)}
-            disabled={busy}
-            aria-describedby="migration-snapshot-help"
-          />
-          Use saved Emby snapshot
-        </label>
-        <span id="migration-snapshot-help" className="section-note">
-          Saved history must be current and cover every selected user. Missing data stops the
-          preview.{' '}
-          <button
-            type="button"
-            className="text-button"
-            onClick={() => navigateWorkspace({ page: 'settings', tab: 'history', subtab: 'emby' })}
-          >
-            Manage saved history
-          </button>
-        </span>
-      </div>
-      <div className="page-stack">
-        <section className="panel">
-          <div className="panel-header">
-            <div>
-              <h2>Emby users</h2>
-              <p>
-                {plan.rows
-                  ? 'Ready accounts have confirmed links, exact usernames or entitled household slots. Approval starts migration. '
-                  : 'Preview resolves saved mappings and checks account access. '}
-                For custom changes, select up to 100 users and preview.
-                {!taskReadiness.ready &&
-                  ' You can select accounts while the migration requirements are resolved.'}
-              </p>
-            </div>
-            <span className="status">{num(users.emby.length)} users</span>
-          </div>
-          {api && !rosterUnavailable && (
-            <PlanSummary
-              plan={plan}
-              openJob={openJob}
-              disabled={disabled}
-              refresh={() => {
-                void refreshRoster?.();
-                plan.reload();
-              }}
-            />
-          )}
-          <div className="toolbar">
-            <div className="search-wrap">
-              <Icon name="search" />
-              <input
-                type="search"
-                aria-label="Search Emby users"
-                placeholder="Search by username…"
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-              />
-            </div>
-            <div className="migration-selection">
-              <label className="check-label">
-                <input
-                  ref={all}
-                  className="checkbox"
-                  type="checkbox"
-                  aria-label="Select all visible Emby users"
-                  checked={!!pagination.items.length && selectedVisible === pagination.items.length}
-                  disabled={
-                    busy ||
-                    (selectedVisible < pagination.items.length &&
-                      selected.size + pagination.items.length - selectedVisible > 100)
-                  }
-                  onChange={(event) => {
-                    const next = new Set(selected);
-                    pagination.items.forEach((user) =>
-                      event.target.checked ? next.add(user.Id) : next.delete(user.Id),
-                    );
-                    select(next);
-                  }}
-                />
-                Select this page
-              </label>
-              <span className="selection-info">{num(selected.size)} selected</span>
-              {api && checked.some(canManageSync) && (
-                <button
-                  type="button"
-                  className="btn btn-quiet"
-                  disabled={disabled || checked.length > 100}
-                  onClick={() => setSyncUsers(checked)}
-                >
-                  Sync &amp; cutover ({checked.length})
-                </button>
-              )}
-              <button
-                id="preview-migration"
-                className={`btn ${selected.size ? 'btn-primary' : 'btn-quiet'}`}
-                onClick={() => preview()}
-                disabled={!taskReadiness.ready || disabled || !selected.size || selected.size > 100}
-              >
-                {busy ? <span className="spinner" /> : <Icon name="migrate" />}
-                {busy
-                  ? 'Preparing review…'
-                  : `Preview migration${selected.size ? ` (${selected.size})` : ''}`}
-              </button>
-            </div>
-          </div>
-          {filtered.length ? (
-            <div className="table-wrap">
-              <table className="responsive-table migration-table">
-                <thead>
-                  <tr>
-                    <th className="check-col" aria-label="Selection" />
-                    <th>Username</th>
-                    <th>Jellyfin account</th>
-                    {plan.rows && <th>Decision</th>}
-                    <th>Migration</th>
-                    <th className="right">Emby access</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {pagination.items.map((user) => {
-                    const proposal = plan.rows?.get(user.Id);
-                    return (
-                      <tr key={user.Id}>
-                        <td className="check-col">
-                          <input
-                            className="checkbox"
-                            type="checkbox"
-                            aria-label={`Select ${user.Name}`}
-                            checked={selected.has(user.Id)}
-                            disabled={busy || (!selected.has(user.Id) && selected.size >= 100)}
-                            onChange={(event) => {
-                              const next = new Set(selected);
-                              if (event.target.checked) next.add(user.Id);
-                              else next.delete(user.Id);
-                              select(next);
-                            }}
-                          />
-                        </td>
-                        <td data-label="Username">
-                          <UserCell name={user.Name} />
-                        </td>
-                        <td data-label="Jellyfin">
-                          {proposal ? (
-                            <ProposedAccount row={proposal} />
-                          ) : (
-                            <span className="status">
-                              {targets.has(user.Name.toLowerCase())
-                                ? 'Username match'
-                                : 'Destination checked in review'}
-                            </span>
-                          )}
-                        </td>
-                        {proposal && (
-                          <td data-label="Decision">
-                            <PlanDecision
-                              row={proposal}
-                              plan={plan}
-                              disabled={disabled}
-                              ready={ready}
-                              useSnapshots={useSnapshots}
-                              previewOne={selected.size ? undefined : () => preview([user.Id])}
-                              openJob={openJob}
-                            />
-                          </td>
-                        )}
-                        <td data-label="Migration">
-                          <AccountMigration migration={user.migration} />
-                          {api && canManageSync(user) && (
-                            <button
-                              type="button"
-                              className="text-button"
-                              disabled={disabled}
-                              aria-label={`Sync & cutover for ${user.Name}`}
-                              onClick={() => setSyncUsers([user])}
-                            >
-                              Sync &amp; cutover
-                            </button>
-                          )}
-                        </td>
-                        <td className="right" data-label="Emby access">
-                          <span className="subtle">
-                            {user.Policy?.IsDisabled
-                              ? 'Disabled'
-                              : user.Policy?.IsAdministrator
-                                ? 'Administrator'
-                                : 'User'}
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          ) : plan.active !== 'all' ? (
-            <div className="panel-body">
-              <p>No users in this group match the current search.</p>
-              <button
-                className="text-button"
-                onClick={() => {
-                  plan.setFilter('all');
-                  setSearch('');
-                }}
-              >
-                Show all users
-              </button>
-            </div>
-          ) : (
-            <Empty
-              icon="users"
-              title={search ? 'No matching users' : 'No Emby users yet'}
-              text={
-                search
-                  ? 'Try another username.'
-                  : 'Connect your Emby server in Settings to load its users.'
-              }
-            >
-              {!search && (
-                <button
-                  className="btn btn-quiet"
-                  onClick={() =>
-                    navigateWorkspace({ page: 'settings', tab: 'media', subtab: 'emby' })
-                  }
-                >
-                  Connect Emby
-                </button>
-              )}
-            </Empty>
-          )}
-          <div className="table-footer">
-            <span>
-              {num(filtered.length)} of {num(users.emby.length)} users
-            </span>
-            <button
-              className="text-button"
-              disabled={!selected.size}
-              onClick={() => select(new Set())}
-            >
-              Clear selection
+      {api && (source!=='emby'||overview.connections.discord?.connected) && (
+        <div role="group" className="filter-tabs" aria-label="Plan accounts">
+          {(['emby', 'jellyfin', 'discord'] as const).map((name, index) => (
+            <button key={name} aria-pressed={name === source} onClick={() => setSource(name)}>
+              {['Emby users', 'Jellyfin accounts', 'Discord members'][index]}
             </button>
-          </div>
-          <Pagination
-            label="Emby users"
-            page={pagination.page}
-            total={pagination.total}
-            pageSize={pagination.pageSize}
-            onPageChange={pagination.setPage}
-            onPageSizeChange={pagination.setPageSize}
+          ))}
+        </div>
+      )}
+      {api && source !== 'emby' ? (
+        <section className="panel">
+          <PlanAccounts
+            key={source}
+            initialJellyfin={initialJellyfin}
+            source={source}
+            api={api}
+            users={users}
+            refresh={refreshPlan}
           />
         </section>
-        <details className="help-details">
-          <summary>What is migrated</summary>
-          <div className="help-body form-stack">
-            <p>
-              Played status and favorites are merged from Emby. Existing Jellyfin watched items and
-              favorites are kept. Resume positions, playback dates, counts and other personal state
-              stay unchanged.
-            </p>
-            <p>
-              New accounts use saved defaults and receive a generated password. Existing accounts
-              keep their passwords and permissions. Unmatched or ambiguous items are reported for
-              review.
-            </p>
-            <p>
-              Previews check accounts and backup freshness without scanning libraries; matching and
-              played flags and favorites are read only after approval. Migrations pause between
-              source requests to protect playback. File copies provide best-effort saved history.
-            </p>
-            <p>
-              Set username exceptions in{' '}
-              <button type="button" className="text-button" onClick={() => navigate('mappings')}>
-                User mappings
+      ) : (
+        <>
+          <WorkflowRequirements
+            action={useSnapshots ? 'migrate_saved' : 'migrate'}
+            onReady={async () => {
+              await refreshRoster?.();
+            }}
+          />
+          <UserWarnings users={users} />
+          {rosterError && (
+            <Callout icon="warning" warning title="User rosters could not be loaded.">
+              {rosterError}
+            </Callout>
+          )}
+          {rosterUnavailable && refreshRoster && (
+            <button
+              type="button"
+              className="btn btn-quiet"
+              disabled={rosterPending}
+              onClick={() => void retryRoster()}
+            >
+              {rosterPending ? `Refreshing ${rosterLabel}…` : `Refresh ${rosterLabel}`}
+            </button>
+          )}
+          {!taskReadiness.managed &&
+            !(overview.connections.emby.connected && overview.connections.jellyfin.connected) && (
+              <Callout icon="warning" warning title="Both servers need to be connected.">
+                <button
+                  className="text-button"
+                  onClick={() =>
+                    navigateWorkspace({
+                      page: 'settings',
+                      tab: 'media',
+                      subtab: overview.connections.emby.connected ? 'jellyfin' : 'emby',
+                    })
+                  }
+                >
+                  Check your server settings
+                </button>{' '}
+                before starting a migration.
+              </Callout>
+            )}
+          <div className="migration-options">
+            <label className="check-label">
+              <input
+                type="checkbox"
+                className="checkbox"
+                checked={useSnapshots}
+                onChange={(event) => setUseSnapshots(event.target.checked)}
+                disabled={busy}
+                aria-describedby="migration-snapshot-help"
+              />
+              Use saved Emby snapshot
+            </label>
+            <span id="migration-snapshot-help" className="section-note">
+              Saved history must be current and cover every selected user. Missing data stops the
+              preview.{' '}
+              <button
+                type="button"
+                className="text-button"
+                onClick={() =>
+                  navigateWorkspace({ page: 'settings', tab: 'history', subtab: 'emby' })
+                }
+              >
+                Manage saved history
               </button>
-              .
-            </p>
+            </span>
           </div>
-        </details>
-      </div>
+          <div className="page-stack">
+            <section className="panel">
+              <div className="panel-header">
+                <div>
+                  <h2>Emby users</h2>
+                  <p>
+                    {plan.rows
+                      ? 'Ready accounts have confirmed links, exact usernames or entitled household slots. Approval starts migration. '
+                      : 'Preview resolves saved mappings and checks account access. '}
+                    For custom changes, select up to 100 users and preview.
+                    {!taskReadiness.ready &&
+                      ' You can select accounts while the migration requirements are resolved.'}
+                  </p>
+                </div>
+                <span className="status">{num(users.emby.length)} users</span>
+              </div>
+              {api && !rosterUnavailable && (
+                <PlanSummary
+                  plan={plan}
+                  openJob={openJob}
+                  disabled={disabled}
+                  refresh={() => {
+                    void refreshRoster?.();
+                    plan.reload();
+                  }}
+                />
+              )}
+              <div className="toolbar">
+                <div className="search-wrap">
+                  <Icon name="search" />
+                  <input
+                    type="search"
+                    aria-label="Search Emby users"
+                    placeholder="Search by username…"
+                    value={search}
+                    onChange={(event) => setSearch(event.target.value)}
+                  />
+                </div>
+                <div className="migration-selection">
+                  <label className="check-label">
+                    <input
+                      ref={all}
+                      className="checkbox"
+                      type="checkbox"
+                      aria-label="Select all visible Emby users"
+                      checked={
+                        !!pagination.items.length && selectedVisible === pagination.items.length
+                      }
+                      disabled={
+                        busy ||
+                        (selectedVisible < pagination.items.length &&
+                          selected.size + pagination.items.length - selectedVisible > 100)
+                      }
+                      onChange={(event) => {
+                        const next = new Set(selected);
+                        pagination.items.forEach((user) =>
+                          event.target.checked ? next.add(user.Id) : next.delete(user.Id),
+                        );
+                        select(next);
+                      }}
+                    />
+                    Select this page
+                  </label>
+                  <span className="selection-info">{num(selected.size)} selected</span>
+                  {api && checked.some(canManageSync) && (
+                    <button
+                      type="button"
+                      className="btn btn-quiet"
+                      disabled={disabled || checked.length > 100}
+                      onClick={() => setSyncUsers(checked)}
+                    >
+                      Sync &amp; cutover ({checked.length})
+                    </button>
+                  )}
+                  <button
+                    id="preview-migration"
+                    className={`btn ${selected.size ? 'btn-primary' : 'btn-quiet'}`}
+                    onClick={() => preview()}
+                    disabled={
+                      !taskReadiness.ready || disabled || !selected.size || selected.size > 100
+                    }
+                  >
+                    {busy ? <span className="spinner" /> : <Icon name="migrate" />}
+                    {busy
+                      ? 'Preparing review…'
+                      : `Preview migration${selected.size ? ` (${selected.size})` : ''}`}
+                  </button>
+                </div>
+              </div>
+              {filtered.length ? (
+                <div className="table-wrap">
+                  <table className="responsive-table migration-table">
+                    <thead>
+                      <tr>
+                        <th className="check-col" aria-label="Selection" />
+                        <th>Username</th>
+                        <th>Jellyfin account</th>
+                        {plan.rows && <th>Decision</th>}
+                        <th>Migration</th>
+                        <th className="right">Emby access</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {pagination.items.map((user) => {
+                        const proposal = plan.rows?.get(user.Id);
+                        return (
+                          <tr key={user.Id}>
+                            <td className="check-col">
+                              <input
+                                className="checkbox"
+                                type="checkbox"
+                                aria-label={`Select ${user.Name}`}
+                                checked={selected.has(user.Id)}
+                                disabled={busy || (!selected.has(user.Id) && selected.size >= 100)}
+                                onChange={(event) => {
+                                  const next = new Set(selected);
+                                  if (event.target.checked) next.add(user.Id);
+                                  else next.delete(user.Id);
+                                  select(next);
+                                }}
+                              />
+                            </td>
+                            <td data-label="Username">
+                              <UserCell name={user.Name} />
+                            </td>
+                            <td data-label="Jellyfin">
+                              {proposal ? (
+                                <ProposedAccount row={proposal} />
+                              ) : (
+                                <span className="status">
+                                  {targets.has(user.Name.toLowerCase())
+                                    ? 'Username match'
+                                    : 'Destination checked in review'}
+                                </span>
+                              )}
+                            </td>
+                            {proposal && (
+                              <td data-label="Decision">
+                                <PlanDecision
+                                  row={proposal}
+                                  plan={plan}
+                                  disabled={disabled}
+                                  ready={ready}
+                                  useSnapshots={useSnapshots}
+                                  edit={() => setEditing(proposal)}
+                                  openJob={openJob}
+                                />
+                              </td>
+                            )}
+                            <td data-label="Migration">
+                              <AccountMigration migration={user.migration} />
+                              {api && canManageSync(user) && (
+                                <button
+                                  type="button"
+                                  className="text-button"
+                                  disabled={disabled}
+                                  aria-label={`Sync & cutover for ${user.Name}`}
+                                  onClick={() => setSyncUsers([user])}
+                                >
+                                  Sync &amp; cutover
+                                </button>
+                              )}
+                            </td>
+                            <td className="right" data-label="Emby access">
+                              <span className="subtle">
+                                {user.Policy?.IsDisabled
+                                  ? 'Disabled'
+                                  : user.Policy?.IsAdministrator
+                                    ? 'Administrator'
+                                    : 'User'}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : plan.active !== 'all' ? (
+                <div className="panel-body">
+                  <p>No users in this group match the current search.</p>
+                  <button
+                    className="text-button"
+                    onClick={() => {
+                      plan.setFilter('all');
+                      setSearch('');
+                    }}
+                  >
+                    Show all users
+                  </button>
+                </div>
+              ) : (
+                <Empty
+                  icon="users"
+                  title={search ? 'No matching users' : 'No Emby users yet'}
+                  text={
+                    search
+                      ? 'Try another username.'
+                      : 'Connect your Emby server in Settings to load its users.'
+                  }
+                >
+                  {!search && (
+                    <button
+                      className="btn btn-quiet"
+                      onClick={() =>
+                        navigateWorkspace({ page: 'settings', tab: 'media', subtab: 'emby' })
+                      }
+                    >
+                      Connect Emby
+                    </button>
+                  )}
+                </Empty>
+              )}
+              <div className="table-footer">
+                <span>
+                  {num(filtered.length)} of {num(users.emby.length)} users
+                </span>
+                <button
+                  className="text-button"
+                  disabled={!selected.size}
+                  onClick={() => select(new Set())}
+                >
+                  Clear selection
+                </button>
+              </div>
+              <Pagination
+                label="Emby users"
+                page={pagination.page}
+                total={pagination.total}
+                pageSize={pagination.pageSize}
+                onPageChange={pagination.setPage}
+                onPageSizeChange={pagination.setPageSize}
+              />
+            </section>
+            <details className="help-details">
+              <summary>What is migrated</summary>
+              <div className="help-body form-stack">
+                <p>
+                  Played status and favorites are merged from Emby. Existing Jellyfin watched items
+                  and favorites are kept. Resume positions, playback dates, counts and other
+                  personal state stay unchanged.
+                </p>
+                <p>
+                  New accounts use saved defaults and receive a generated password. Existing
+                  accounts keep their passwords and permissions. Unmatched or ambiguous items are
+                  reported for review.
+                </p>
+                <p>
+                  Previews check accounts and backup freshness without scanning libraries; matching
+                  and played flags and favorites are read only after approval. Migrations pause
+                  between source requests to protect playback. File copies provide best-effort saved
+                  history.
+                </p>
+              </div>
+            </details>
+          </div>
+        </>
+      )}
     </div>
   );
 }

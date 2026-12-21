@@ -69,8 +69,7 @@ it('loads proposals without submitting, keeps nicknames out of bulk and links on
   fireEvent.click(button('Exceptions 1'));
   expect(screen.queryByRole('button', { name: bulk })).toBeNull();
   expect(screen.queryByRole('checkbox', { name: 'Select alex' })).toBeNull();
-  fireEvent.click(button('Edit migration for sam'));
-  expect(props.preview).toHaveBeenCalledWith(['e2']);
+  expect(button('Edit migration for sam')).toBeTruthy();
   fireEvent.click(button('All users 2'));
   rerender(<MigratePage {...props} selected={new Set(['e2'])} />);
   expect(screen.queryByRole('button', { name: bulk })).toBeNull();
@@ -223,4 +222,17 @@ it('refreshes a manual migration decision once the report is closed without rech
   await screen.findByText('Approved 1');
   expect(screen.queryByRole('button', { name: bulk })).toBeNull();
   expect(api.mock.calls.map(([, options]) => options.method ?? 'GET')).toEqual(['GET', 'GET']);
+});
+
+it('F-10 keeps a recent exact match separate and shows the Discord join date', async () => {
+  const joined_at = '2026-12-20T12:00:00Z';
+  const { props } = fixture([
+    { ...proposal, owner: { ...proposal.owner!, username: 'sam', joined_at }, basis: 'discord' },
+  ]);
+  render(<MigratePage {...props} />);
+  await screen.findByText('Joined Discord ' + new Date(joined_at).toLocaleDateString());
+  expect(screen.queryByRole('button', { name: bulk })).toBeNull();
+  fireEvent.click(button('Exceptions 1'));
+  for (const label of ['Approve and migrate sam', 'Edit migration for sam', 'Skip sam'])
+    expect(button(label)).toBeTruthy();
 });

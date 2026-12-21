@@ -21,7 +21,6 @@ const pages: readonly Page[] = [
   'overview',
   'users',
   'migrate',
-  'mappings',
   'roles',
   'accounts',
   'memberships',
@@ -31,10 +30,9 @@ const pages: readonly Page[] = [
 ];
 const pageTabs: Partial<Record<Page, readonly string[]>> = {
   users: ['directory', 'organization'],
-  mappings: ['list', 'editor'],
   roles: ['list', 'editor', 'apply'],
   accounts: ['create', 'recover'],
-  memberships: ['overview', 'accounts', 'events'],
+  memberships: ['accounts', 'events'],
   subscriptions: ['review', 'history', 'all'],
   settings: ['media', 'accounts', 'discord', 'stripe', 'automation', 'history', 'activity'],
 };
@@ -98,6 +96,7 @@ function normalized(route: WorkspaceRoute): WorkspaceRoute {
 /** Only literal navigation IDs are accepted. Records, filters and actions are never routes. */
 export function parseWorkspaceRoute(hash: string): WorkspaceRoute {
   if (typeof hash !== 'string') return { page: 'overview' };
+  if (/^#\/(?:mappings(?:\/(?:list|editor))?|memberships\/overview)$/.test(hash)) return {page:'migrate'};
   const legacy = /^#settings-(media|accounts|discord|automation|history|activity)$/.exec(hash);
   if (legacy) return normalized({ page: 'settings', tab: legacy[1] });
   if (!hash.startsWith('#/') || hash.length > 128) return { page: 'overview' };
@@ -108,7 +107,7 @@ export function parseWorkspaceRoute(hash: string): WorkspaceRoute {
 export function workspaceRouteHash(route: WorkspaceRoute): string {
   const value = normalized(route);
   const segments: string[] = [value.page];
-  if (value.tab && (value.page === 'settings' || value.tab !== pageTabs[value.page]?.[0]))
+  if (value.tab && (value.subtab || value.page === 'settings' || value.tab !== pageTabs[value.page]?.[0]))
     segments.push(value.tab);
   if (value.subtab) segments.push(value.subtab);
   return '#/' + segments.join('/');

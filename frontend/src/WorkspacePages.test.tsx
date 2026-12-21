@@ -649,8 +649,7 @@ describe('Workspace navigation and migration controls', () => {
     fireEvent.click(screen.getByRole('checkbox', { name: 'Use saved Emby snapshot' }));
     expect(setUseSnapshots).toHaveBeenCalledWith(false);
     fireEvent.click(screen.getByText('What is migrated', { selector: 'summary' }));
-    fireEvent.click(screen.getByRole('button', { name: 'User mappings' }));
-    expect(navigate).toHaveBeenCalledWith('mappings');
+    expect(screen.queryByRole('button', { name: 'User mappings' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Preview migration (1)' }));
     expect(preview).toHaveBeenCalledOnce();
 

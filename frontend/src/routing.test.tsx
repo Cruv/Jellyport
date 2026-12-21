@@ -47,10 +47,8 @@ describe('allowlisted structural workspace routes', () => {
     'overview',
     'users',
     'migrate',
-    'mappings',
     'roles',
     'accounts',
-    'memberships',
     'activity',
   ])('round trips the %s page without including record state', (page) => {
     const route = parseWorkspaceRoute(`#/${page}`);
@@ -59,7 +57,6 @@ describe('allowlisted structural workspace routes', () => {
   });
   it.each([
     ['#/users/organization', 'users', 'organization'],
-    ['#/mappings/editor', 'mappings', 'editor'],
     ['#/roles/editor', 'roles', 'editor'],
     ['#/roles/apply', 'roles', 'apply'],
     ['#/accounts/recover', 'accounts', 'recover'],
@@ -78,6 +75,11 @@ describe('allowlisted structural workspace routes', () => {
     expect(workspaceRouteHash(parseWorkspaceRoute(hash))).toBe(hash);
   });
   it.each([
+    ['#/mappings','#/migrate'],
+    ['#/mappings/list','#/migrate'],
+    ['#/mappings/editor','#/migrate'],
+    ['#/memberships/overview','#/migrate'],
+    ['#/memberships','#/memberships/accounts/list'],
     ['#/subscriptions', '#/memberships/events/review'],
     ['#/subscriptions/history', '#/memberships/events/history'],
     ['#/subscriptions/all', '#/memberships/events/all'],

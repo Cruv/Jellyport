@@ -1469,6 +1469,7 @@ export class BotManager {
           members.push({
             id,
             username: member.user.username,
+            joined_at: member.joinedAt?.toISOString() ?? '',
             ...(display ? { display_name: display } : {}),
             ...(nickname ? { nickname } : {}),
             roles: roles as string[],

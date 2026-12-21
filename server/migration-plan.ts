@@ -6,7 +6,12 @@ import { nameKey } from './identity.js';
 import type { IdentityDiscordMember } from './identity-review-types.js';
 import { abortable, type MediaKind, type MediaUser } from './media.js';
 import { eligibleSlot } from './migration-entitlement.js';
-import { parseAccountUsername } from './account-naming.js';
+import {
+  discordUsernameIndex,
+  establishedMember,
+  matchOwner,
+  migrationUsername,
+} from './migration-owners.js';
 import { validateUsername, type Service } from './service.js';
 import { sameReviewSettings } from './settings.js';
 import type { Settings } from './types.js';
@@ -19,7 +24,7 @@ export interface MigrationPlanRow {
   target_user_id: string | null;
   mapping_revision: string | null;
   history_only: boolean;
-  owner: { id: string; username: string | null; slot: number } | null;
+  owner: { id: string; username: string | null; slot: number; joined_at?: string } | null;
   owner_required?: true;
   basis:
     | 'confirmed'
@@ -127,7 +132,7 @@ function index<T>(items: T[], key: (item: T) => string | undefined) {
 
 const normalized = (name: string) => nameKey(name.normalize('NFKC')).replace(/[^\p{L}\p{N}]/gu, '');
 function proposals(service: Service, settings: Settings, members: IdentityDiscordMember[]) {
-  const usernames = index(members, (m) => nameKey(m.username));
+  const usernames = discordUsernameIndex(members);
   const hints = new Map<
     string,
     { member: IdentityDiscordMember; basis: 'normalized' | 'nickname' | 'display' } | null
@@ -146,34 +151,33 @@ function proposals(service: Service, settings: Settings, members: IdentityDiscor
       else if (hints.get(key)?.member.id !== member.id) hints.set(key, null);
     }
   }
-  return (name: string): Pick<Row, 'owner' | 'basis' | 'confidence'> | undefined => {
-    const full = usernames.get(nameKey(name));
-    const candidate = (
-      member: IdentityDiscordMember,
-      slot: number,
-      basis: Row['basis'],
-      confidence: Row['confidence'],
-    ) => ({
-      owner: { id: member.id, username: member.username, slot },
-      basis,
-      confidence,
-    });
-    if (full?.username === name) return candidate(full, 1, 'discord', 'high');
-    // A real Discord username outranks every household suffix, including an
-    // ambiguous or case-variant match. Never assign those names to a parent.
-    if (full === undefined) {
-      const parsed = parseAccountUsername(name, settings);
-      if (parsed && parsed.slot > 1) {
-        const member = usernames.get(nameKey(parsed.base));
-        if (member?.username === parsed.base) {
-          if (eligibleSlot(service, settings, member, parsed.slot))
-            return candidate(member, parsed.slot, 'numbered', 'high');
-          return;
-        }
+  return (name: string): Pick<Row, 'owner' | 'basis' | 'confidence' | 'reason'> | undefined => {
+    const owner = matchOwner(name, usernames, settings);
+    if (owner) {
+      const member = usernames.get(nameKey(owner.username))![0]!;
+      if (owner.slot > 1 && !eligibleSlot(service, settings, member, owner.slot)) {
+        const covered =
+          [2, 1].find(
+            (slot) => slot < owner.slot && eligibleSlot(service, settings, member, slot),
+          ) ?? 0;
+        return {
+          owner: null,
+          basis: 'none',
+          confidence: 'exception',
+          reason: `@${owner.username} has ${covered} covered account${covered === 1 ? '' : 's'}. Edit to choose another owner.`,
+        };
       }
+      return { owner, basis: owner.slot === 1 ? 'discord' : 'numbered', confidence: 'high' };
     }
     const hint = hints.get(normalized(name));
-    if (hint) return candidate(hint.member, 1, hint.basis, 'exception');
+    if (hint) {
+      const { id, username, joined_at } = hint.member;
+      return {
+        owner: { id, username, slot: 1, ...(joined_at ? { joined_at } : {}) },
+        basis: hint.basis,
+        confidence: 'exception',
+      };
+    }
   };
 }
 
@@ -183,6 +187,7 @@ function buildRows(
   emby: { id: string; users: MediaUser[] },
   jellyfin: { id: string; users: MediaUser[] },
   members: IdentityDiscordMember[],
+  initial?: ReadonlyMap<string, string>,
 ) {
   const { store } = service;
   const targets = index(jellyfin.users, (u) => u.Id);
@@ -226,7 +231,9 @@ function buildRows(
     const unique = sources.get(id);
     sources.delete(id);
     const mapping = bySource.get(id);
-    const name = mapping?.target_username ?? source.Name;
+    const name =
+      mapping?.target_username ??
+      migrationUsername(source.Name, source.Name && names.get(nameKey(source.Name))?.Name);
     const row: Row = {
       source_user_id: id,
       source_username: source.Name,
@@ -260,7 +267,7 @@ function buildRows(
         target === null ||
         (target && (!target.Id || targets.get(target.Id) !== target || target.Name !== name))
       )
-        throw new ServiceError('Choose the exact Jellyfin account in a user mapping.');
+        throw new ServiceError('Edit this match to choose the exact Jellyfin account.');
       if (mapping && (mapping.target_user_id ?? null) !== (target?.Id ?? null))
         throw new ServiceError('The mapped Jellyfin account changed. Update its mapping.');
       row.target_user_id = target?.Id ?? null;
@@ -350,6 +357,13 @@ function buildRows(
           row.reason = 'Review this owner’s access before creating a Jellyfin account.';
         }
       }
+      if (!ownerId && row.owner && row.confidence === 'high') {
+        const member = membersById.get(row.owner.id);
+        if (!member || !establishedMember(member, initial)) {
+          row.confidence = 'exception';
+          row.reason = 'Recently joined Discord. Confirm this Emby owner.';
+        }
+      }
     } catch (error) {
       if (!(error instanceof ServiceError)) throw error;
       row.confidence = 'blocked';
@@ -386,6 +400,23 @@ interface StoredPlan {
   policy: string;
   plan: MigrationPlan;
   choices: Choice[];
+  initial_members?: [string, string][];
+}
+export function initialMigrationMembers(
+  service: Service,
+  settings: Settings,
+  source: string,
+  destination: string,
+) {
+  if (
+    !settings.discord_enabled ||
+    !service.store.db
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='migration_plans'")
+      .get()
+  )
+    return;
+  const saved = read(service, scopeOf(source, destination, settings))?.data.initial_members;
+  return saved ? new Map(saved) : undefined;
 }
 function read(service: Service, scope: string) {
   const { store } = service;
@@ -519,6 +550,7 @@ function revise(row: MigrationPlanRow, scope: string, policy: string, generation
     binding(row),
     row.confidence,
     row.reason,
+    row.owner?.joined_at,
     row.decision,
     row.job_id,
     !!row.without_owner,
@@ -555,11 +587,25 @@ export async function discoverMigrationPlan(
     'CREATE TABLE IF NOT EXISTS migration_plans(scope TEXT PRIMARY KEY, encrypted BLOB NOT NULL)',
   );
   const previous = read(service, scope);
+  const initial =
+    previous?.data.initial_members ??
+    (members.length
+      ? members
+          .filter((member) => establishedMember(member))
+          .map((member): [string, string] => [member.id, member.joined_at ?? ''])
+      : undefined);
   const choices = previous?.data.choices ?? [];
   const byId = new Map(choices.map((choice) => [choice.source_user_id, choice]));
   const lifecycle = lifecycleRoster(store, source.id);
   const retained = store.db.prepare('SELECT 1 FROM job_summaries WHERE id=?');
-  const rows = buildRows(service, settings, source, target, members).map((row) => {
+  const rows = buildRows(
+    service,
+    settings,
+    source,
+    target,
+    members,
+    initial ? new Map(initial) : undefined,
+  ).map((row) => {
     const choice = byId.get(row.source_user_id);
     const result = applyChoice(
       row,
@@ -578,8 +624,11 @@ export async function discoverMigrationPlan(
     rows,
     revision: planRevision(scope, policy, rows),
   };
-  if (previous?.data.plan.revision !== plan.revision)
-    write(service, { scope, policy, plan, choices }, previous?.bytes);
+  if (
+    previous?.data.plan.revision !== plan.revision ||
+    (initial && !previous?.data.initial_members)
+  )
+    write(service, { scope, policy, plan, choices, initial_members: initial }, previous?.bytes);
   return plan;
 }
 

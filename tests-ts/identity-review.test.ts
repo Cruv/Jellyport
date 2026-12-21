@@ -259,6 +259,49 @@ afterEach(async () => {
 });
 
 describe('reviewed cross-service identity inventory', () => {
+  it.each(['administrator', 'template'])(
+    'refuses an explicit link to a protected Jellyfin %s',
+    async (reason) => {
+      const f = await fixture({ count: 1, roles: false });
+      f.servers.users.jellyfin.push({
+        Id: 'j-protected',
+        Name: 'member0',
+        Policy: { IsAdministrator: reason === 'administrator', IsDisabled: false },
+      });
+      if (reason === 'template')
+        f.store.saveSettings({ ...f.store.settings(), template_user_id: 'j-protected' });
+      const initial = await f.review.snapshot();
+      await expect(
+        f.review.apply({
+          revision: initial.revision,
+          selections: [
+            selection(memberRows(initial.rows)[0]!, {
+              accounts: [{ kind: 'jellyfin', id: 'j-protected', slot: 1 }],
+              stripe_customer_ids: [],
+            }),
+          ],
+        }),
+      ).rejects.toThrow(/administrator|template|protected/i);
+      expect(f.service.mediaOwnerships.list(f.store.settings())).toEqual([]);
+      assertNoMediaMutation(f);
+    },
+  );
+
+  it('keeps a new member’s exact Emby name out of every bulk link path', async () => {
+    const f = await fixture({ count: 2, roles: false });
+    f.bot.members[0]!.joined_at = new Date().toISOString();
+    const initial = await f.review.snapshot();
+    const rows = memberRows(initial.rows);
+    expect(rows.find((r) => r.member?.id === '100000')!.reliable).toBe(false);
+    await expect(
+      f.review.apply({
+        revision: initial.revision,
+        selections: rows.map((row) => selection(row)),
+      }),
+    ).rejects.toThrow(/individually/i);
+    expect(f.service.mediaOwnerships.list(f.store.settings())).toEqual([]);
+    assertNoMediaMutation(f);
+  });
   it('lets the two existing Stripe identity links adopt Emby-only accounts and applies only the Emby role', async () => {
     const f = await fixture();
     for (const [index, member] of f.bot.members.entries())
@@ -565,7 +608,7 @@ describe('reviewed cross-service identity inventory', () => {
     assertNoMediaMutation(f);
   });
 
-  it('requires fresh approval after a review expires without adopting any old selection', async () => {
+  it('revalidates a paused review against fresh data without expiring an unchanged selection', async () => {
     const f = await fixture({ count: 1, roles: false });
     const initial = await f.review.snapshot();
     vi.useFakeTimers();
@@ -575,9 +618,9 @@ describe('reviewed cross-service identity inventory', () => {
         revision: initial.revision,
         selections: [selection(memberRows(initial.rows)[0]!)],
       }),
-    ).rejects.toThrow(/expired|changed/);
-    expect(f.service.mediaOwnerships.list(f.store.settings())).toEqual([]);
-    expect(f.stripe.status().linked_customer_count).toBe(0);
+    ).resolves.toBeDefined();
+    expect(f.bot.listIdentityMembers).toHaveBeenCalledTimes(2);
+    expect(f.service.mediaOwnerships.list(f.store.settings()).length).toBeGreaterThan(0);
     assertNoMediaMutation(f);
   });
 

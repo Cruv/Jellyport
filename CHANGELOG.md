@@ -1,5 +1,11 @@
 # Jellyport changelog
 
+## [0.42.0] - 2026-12-21
+
+- Use Migrate to link existing accounts, change a name or choose a Discord owner. Old bookmarks open the plan.
+- Keep the existing Jellyfin account when only capitalization differs. Recent Discord joins show the join date for individual approval.
+- Start household reviews with the next free account numbers. Reviews stay available while their inputs and administrator session remain valid.
+
 ## [0.41.0] - 2026-12-21
 
 - Welcome new paid members even when the bot missed a role change. Approve existing eligible members together in Memberships.

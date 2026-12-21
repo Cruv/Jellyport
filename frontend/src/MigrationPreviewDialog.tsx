@@ -119,6 +119,7 @@ export default function MigrationPreviewDialog({
           .filter(([id, row]) => !chosen.has(id) && member && row.owner_id === member.id)
           .map(([, row]) => row.slot),
       );
+      for (const slot of member?.occupied_slots ?? []) occupied.add(slot);
       for (const user of editable) {
         const source = user.source_user_id;
         if (!chosen.has(source)) continue;

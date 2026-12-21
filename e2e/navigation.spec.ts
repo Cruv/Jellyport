@@ -5,9 +5,8 @@ const pages = [
   ['Users', '#/users'],
   ['Migrate users', '#/migrate'],
   ['Create account', '#/accounts'],
-  ['User mappings', '#/mappings'],
   ['Account roles', '#/roles'],
-  ['Memberships', '#/memberships'],
+  ['Memberships', '#/memberships/accounts/list'],
   ['Activity', '#/activity'],
   ['Settings', '#/settings/media/emby'],
 ] as const;
@@ -39,7 +38,6 @@ test('structural tab bookmarks restore only their task, leaving private drafts a
   test.setTimeout(60_000);
   for (const [hash, heading, tab] of [
     ['#/users/organization', 'Users', 'Discord organization'],
-    ['#/mappings/editor', 'User mappings', 'Add mapping'],
     ['#/roles/apply', 'Account roles', 'Apply role'],
     ['#/accounts/recover', 'Create account', 'Recover interrupted creation'],
     ['#/memberships/accounts/editor', 'Memberships', 'Add member'],
@@ -59,10 +57,10 @@ test('structural tab bookmarks restore only their task, leaving private drafts a
     );
     expect(new URL(page.url()).hash).toBe(hash);
   }
-  await page.goto('/#/mappings/editor');
-  const draft = page.getByRole('textbox', { name: 'New Jellyfin username', exact: true });
+  await page.goto('/#/roles/editor');
+  const draft = page.getByRole('textbox', { name: 'Role name', exact: true });
   await draft.fill('synthetic_private_draft');
-  expect(new URL(page.url()).hash).toBe('#/mappings/editor');
+  expect(new URL(page.url()).hash).toBe('#/roles/editor');
   await page.reload();
   await expect(draft).toHaveValue('');
   await page.goto('/#/users');
@@ -118,6 +116,31 @@ test('back and forward restore pages and nested Settings views without duplicate
   await page.getByRole('tab', { name: 'Jellyfin catalog', exact: true }).click();
   await page.goBack();
   await expect.poll(() => new URL(page.url()).hash).toBe('#/settings/history/emby');
+  expect(mutations).toEqual([]);
+});
+
+test('legacy identity bookmarks open only the migration plan, with no account or draft replay', async ({
+  page,
+  mutations,
+}) => {
+  for (const former of ['mappings', 'mappings/list', 'mappings/editor', 'memberships/overview']) {
+    await page.goto('/#/' + former);
+    await expect(page.getByRole('heading', { name: 'Migrate users', level: 1 })).toBeVisible();
+    await expect.poll(() => new URL(page.url()).hash).toBe('#/migrate');
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(
+      page.getByRole('button', { name: 'User mappings', includeHidden: true }),
+    ).toHaveCount(0);
+    await expectContainedLayout(page);
+  }
+  await page.goto('/#/memberships');
+  await expect(page.getByRole('tab', { name: 'Accounts & access' })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  );
+  await expect(page.getByRole('tab', { name: 'Identity & gaps', includeHidden: true })).toHaveCount(
+    0,
+  );
   expect(mutations).toEqual([]);
 });
 

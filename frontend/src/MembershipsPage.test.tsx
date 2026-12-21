@@ -12,23 +12,6 @@ import {
   type Settings,
 } from './types';
 
-vi.mock('./IdentityReviewPanel', () => ({
-  MemberIdentityAccountReview: ({
-    member,
-    onApplied,
-    onCancel,
-  }: {
-    member: { username: string };
-    onApplied: (value: unknown) => void;
-    onCancel: () => void;
-  }) => (
-    <section aria-label="Inline relationships">
-      <p>Reviewed owner @{member.username}</p>
-      <button onClick={() => onApplied({ approved: 1 })}>Confirm selected existing accounts</button>
-      <button onClick={onCancel}>Return without changes</button>
-    </section>
-  ),
-}));
 const ownerId = '123456789012345678';
 const member = {
   id: ownerId,
@@ -77,7 +60,6 @@ type Plan = {
   warnings: string[];
   policy_only: boolean;
   review_token: string;
-  expires_at: string;
 };
 type Request = { path: string; options?: ApiOptions };
 const writes = (requests: Request[]) =>
@@ -162,7 +144,6 @@ function fixture(
         warnings: [],
         policy_only: !accounts.length,
         review_token: `review-${++sequence}`,
-        expires_at: new Date(Date.now() + 300000).toISOString(),
       };
       return options.plan ? options.plan(body, plan) : plan;
     }
@@ -413,20 +394,9 @@ describe('membership task workflow', () => {
       false,
     );
     expect(screen.queryByText('Before you continue')).toBeNull();
-    expect(screen.getByText(/Changing Discord relationships is optional/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit accounts in Migrate' }));
+    expect(window.location.hash).toBe('#/migrate');
     expect(writes(f.requests)).toEqual([]);
-    const links = screen.getByRole('button', { name: 'Review existing account links' });
-    expect(links).toHaveProperty('disabled', false);
-    fireEvent.click(links);
-    expect(screen.getByText('Before you continue')).toBeTruthy();
-    expect(
-      screen.getByText('Connect Discord before changing identity relationships.'),
-    ).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Resolve requirement' })).toBeTruthy();
-    expect(writes(f.requests)).toEqual([]);
-    fireEvent.click(screen.getByRole('button', { name: 'Return without changes' }));
-    await ready();
-    expect(screen.queryByText('Before you continue')).toBeNull();
   });
 
   it('saves a complimentary policy independently of mapping, media defaults or an unavailable account plan', async () => {
@@ -749,7 +719,7 @@ describe('membership task workflow', () => {
     expect(Object.keys(writes(f.requests)[0].options!.body as object)).toEqual(['review_token']);
   });
 
-  it.each(['wrong-owner', 'wrong-allowance', 'missing-expiry'])(
+  it.each(['wrong-owner', 'wrong-allowance'])(
     'rejects an incomplete or mismatched server plan before confirmation (%s)',
     async (problem) => {
       const f = fixture({
@@ -757,9 +727,7 @@ describe('membership task workflow', () => {
           ...plan,
           ...(problem === 'wrong-owner'
             ? { discord_user_id: '223456789012345678' }
-            : problem === 'wrong-allowance'
-              ? { account_limit: 1 }
-              : { expires_at: '' }),
+            : {account_limit:1}),
         }),
       });
       await manage();
@@ -772,20 +740,17 @@ describe('membership task workflow', () => {
     },
   );
 
-  it('disables an expired final token while keeping the policy draft available for a fresh review', async () => {
+  it('keeps a reviewed account plan available after twelve hours without replaying it', async () => {
     const f = fixture();
     await manage();
     await ready();
     vi.useFakeTimers();
     fireEvent.click(screen.getByRole('button', { name: 'Review membership update' }));
-    act(() => vi.advanceTimersByTime(300001));
+    act(() => vi.advanceTimersByTime(12 * 60 * 60 * 1000));
     expect(
       within(screen.getByRole('dialog')).getByRole('button', { name: 'Queue membership update' }),
-    ).toHaveProperty('disabled', true);
-    expect(screen.getByText('Refresh this account review')).toBeTruthy();
+    ).toHaveProperty('disabled', false);
     expect(writes(f.requests)).toEqual([]);
-    fireEvent.click(screen.getByRole('button', { name: 'Check current requirements' }));
-    expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.getByLabelText('Membership tier')).toHaveProperty('value', 'galleon');
   });
 
@@ -862,17 +827,4 @@ describe('membership task workflow', () => {
     expect(writes(f.requests)).toEqual([]);
   });
 
-  it('resolves relationships inline then returns to the same owner and unsaved policy', async () => {
-    const f = fixture();
-    await manage();
-    fireEvent.change(screen.getByLabelText('Membership tier'), { target: { value: 'brigantine' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Review existing account links' }));
-    expect(screen.getByRole('region', { name: 'Inline relationships' })).toBeTruthy();
-    expect(screen.getByText('Reviewed owner @Jim')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm selected existing accounts' }));
-    await ready();
-    expect(screen.getByLabelText('Membership tier')).toHaveProperty('value', 'brigantine');
-    expect(screen.queryByRole('searchbox', { name: 'Discord member' })).toBeNull();
-    expect(writes(f.requests)).toEqual([]);
-  });
 });

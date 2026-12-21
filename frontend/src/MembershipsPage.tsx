@@ -5,7 +5,6 @@ import { Callout, Empty, Heading, Icon, Loading, Modal } from './components';
 import { Pagination, TabPanel, Tabs, usePagination } from './ui-layout';
 import DiscordMemberPicker from './DiscordMemberPicker';
 import HouseholdTimeline from './HouseholdTimeline';
-import { MemberIdentityAccountReview } from './IdentityReviewPanel';
 import WorkflowRequirements, { useWorkflowAction } from './WorkflowRequirements';
 import {
   defaultMembershipTiers,
@@ -20,7 +19,6 @@ import {
 
 interface MembershipWorkflowPlan {
   review_token: string;
-  expires_at: string;
   discord_user_id: string;
   username: string;
   access_mode: 'subscription' | 'complimentary';
@@ -58,7 +56,6 @@ export default function MembershipsPage({
   created,
   openJob,
   embedded = false,
-  refreshKey = 0,
   initialMember,
   handoffKey,
   onInitialMemberApplied,
@@ -70,7 +67,6 @@ export default function MembershipsPage({
   created: (job: Job) => void;
   openJob?: (id: string) => void;
   embedded?: boolean;
-  refreshKey?: number;
   initialMember?: {
     id: string;
     username: string;
@@ -81,7 +77,6 @@ export default function MembershipsPage({
   onInitialMemberApplied?: () => void;
   active?: boolean;
 }) {
-  const identityAction = useWorkflowAction('identity_review');
   const createAction = useWorkflowAction('create_account');
   const tiers = settings.membership_tiers || defaultMembershipTiers;
   const [view, setView] = useRouteTab('memberships', 'accounts');
@@ -115,9 +110,6 @@ export default function MembershipsPage({
   const [error, setError] = useState('');
   const [review, setReview] = useState<MembershipReview | null>(null);
   const [timelineOwner, setTimelineOwner] = useState<{ id: string; username: string } | null>(null);
-  const [reviewExpired, setReviewExpired] = useState(false);
-  const [identityOpen, setIdentityOpen] = useState(false);
-  const [identityBusy, setIdentityBusy] = useState(false);
   const [checkVersion, setCheckVersion] = useState(0);
   const [check, setCheck] = useState<{
     key: string;
@@ -135,14 +127,6 @@ export default function MembershipsPage({
   useEffect(() => {
     if (!active) setTimelineOwner(null);
   }, [active]);
-  useEffect(() => {
-    if (!review) return;
-    const remaining = Date.parse(review.plan.expires_at) - Date.now();
-    setReviewExpired(!Number.isFinite(remaining) || remaining <= 0);
-    if (!Number.isFinite(remaining) || remaining <= 0) return;
-    const timer = setTimeout(() => setReviewExpired(true), remaining);
-    return () => clearTimeout(timer);
-  }, [review]);
   const generation = useRef(0);
   const loadController = useRef<AbortController | null>(null);
   const controllers = useRef(new Set<AbortController>());
@@ -185,7 +169,7 @@ export default function MembershipsPage({
       loadController.current?.abort();
       controllers.current.forEach((controller) => controller.abort());
     };
-  }, [reload, refreshKey]);
+  }, [reload]);
 
   const filteredMemberships = memberships.filter(
     (item) =>
@@ -227,7 +211,7 @@ export default function MembershipsPage({
       .filter((account) => account.slot <= (tier?.account_limit || 0))
       .map((account) => account.username) || [];
   useEffect(() => {
-    if (!requestKey || busy || identityOpen || !active || view !== 'editor') return;
+    if (!requestKey || busy || !active || view !== 'editor') return;
     const controller = new AbortController();
     setCheck({ key: requestKey, pending: true, error: '' });
     const timer = setTimeout(() => {
@@ -245,7 +229,6 @@ export default function MembershipsPage({
             value.account_limit !== tier?.account_limit ||
             value.provision_jellyfin !== provisionJellyfin ||
             typeof value.policy_only !== 'boolean' ||
-            !Number.isFinite(Date.parse(value.expires_at)) ||
             !Array.isArray(value.accounts) ||
             !Array.isArray(value.warnings) ||
             value.accounts.some(
@@ -278,10 +261,8 @@ export default function MembershipsPage({
     requestKey,
     checkVersion,
     busy,
-    identityOpen,
     active,
     view,
-    identityAction.ready,
     createAction.ready,
   ]);
   useEffect(() => {
@@ -293,7 +274,6 @@ export default function MembershipsPage({
     setMember(value);
     setStripePriceReview(null);
     setError('');
-    setIdentityOpen(false);
     const saved = memberships.find((item) => item.discord_user_id === value?.id);
     setProvisionJellyfin(saved ? saved.provision_jellyfin !== false : false);
     setTierId(saved?.tier_id || tiers[0]?.id || '');
@@ -352,8 +332,6 @@ export default function MembershipsPage({
   async function provision() {
     if (
       !review ||
-      reviewExpired ||
-      Date.parse(review.plan.expires_at) <= Date.now() ||
       busyRef.current
     )
       return;
@@ -471,7 +449,7 @@ export default function MembershipsPage({
           ]}
           value={view}
           onChange={(value) => {
-            if (!busy && !identityBusy) setView(value);
+            if (!busy) setView(value);
           }}
         />
         <TabPanel id="membership-views" tabId="list" active={view === 'list'}>
@@ -623,29 +601,6 @@ export default function MembershipsPage({
               </span>
             </div>
             <div className="panel-body form-stack">
-              {member && identityOpen ? (
-                <>
-                  <h3>Existing relationships for @{member.username}</h3>
-                  <p className="section-note">
-                    Confirmed relationships are reused. Review missing accounts here, then return to
-                    the same access-policy draft.
-                  </p>
-                  <WorkflowRequirements action="identity_review" compact />
-                  <MemberIdentityAccountReview
-                    api={api}
-                    notify={notify}
-                    member={member}
-                    active={identityAction.ready}
-                    onBusyChange={setIdentityBusy}
-                    onCancel={() => setIdentityOpen(false)}
-                    onApplied={() => {
-                      setIdentityOpen(false);
-                      setCheckVersion((value) => value + 1);
-                      void reload();
-                    }}
-                  />
-                </>
-              ) : (
                 <form className="form-stack" onSubmit={showReview}>
                   <DiscordMemberPicker
                     api={api}
@@ -673,10 +628,6 @@ export default function MembershipsPage({
                       {currentCheck.error && (
                         <Callout warning title="Resolve this before updating accounts">
                           <p>{currentCheck.error}</p>
-                          <p>
-                            Your policy draft is preserved. Existing account relationships can be
-                            reviewed below without leaving this task.
-                          </p>
                         </Callout>
                       )}
                       {currentCheck.error && provisionJellyfin && !createAction.ready && (
@@ -709,9 +660,9 @@ export default function MembershipsPage({
                           type="button"
                           className="btn btn-quiet"
                           disabled={busy || loading}
-                          onClick={() => setIdentityOpen(true)}
+                          onClick={() => navigateWorkspace({ page: 'migrate' })}
                         >
-                          Review existing account links
+                          Edit accounts in Migrate
                         </button>
                         <button
                           type="button"
@@ -722,13 +673,6 @@ export default function MembershipsPage({
                           Check requirements again
                         </button>
                       </div>
-                      {!identityAction.ready && (
-                        <p className="section-note">
-                          Changing Discord relationships is optional. Existing confirmed account
-                          access can still be reviewed; Discord setup is checked when you open
-                          account links.
-                        </p>
-                      )}
                     </section>
                   )}
                   {stripePriceReview && (
@@ -845,8 +789,7 @@ export default function MembershipsPage({
                       </strong>
                       <p>{usernames.join(', ')}</p>
                       <p>
-                        These names come from the checked server plan. Existing confirmed accounts
-                        and owner slots are reused; review missing links above if a name differs.
+                        Change account names or owners on Migrate.
                       </p>
                     </div>
                   )}
@@ -880,7 +823,6 @@ export default function MembershipsPage({
                     </button>
                   </div>
                 </form>
-              )}
               <details className="help-details">
                 <summary>Access rules and available actions</summary>
                 <p>
@@ -932,7 +874,7 @@ export default function MembershipsPage({
               </button>
               <button
                 className="btn btn-primary"
-                disabled={busy || reviewExpired}
+                disabled={busy}
                 onClick={() => void provision()}
               >
                 {busy
@@ -984,21 +926,6 @@ export default function MembershipsPage({
               {warning}
             </p>
           ))}
-          {reviewExpired && (
-            <Callout warning title="Refresh this account review">
-              <p>The reviewed account state expired. Your policy draft is preserved.</p>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  setReview(null);
-                  setCheckVersion((value) => value + 1);
-                }}
-              >
-                Check current requirements
-              </button>
-            </Callout>
-          )}
           {error && (
             <div className="error-block mt-18" role="alert">
               {error}

@@ -207,13 +207,14 @@ describe('private one-use membership workflow reviews', () => {
       /expired|changed/,
     );
   });
-  it('replaces obsolete same-session proofs and expires/cancels retained data', () => {
+  it('keeps a review until it is used, replaced or canceled in the same authenticated session', () => {
     vi.useFakeTimers();
     const reviews = new WorkflowReviews<number>();
     const old = reviews.save('owner', 'context', 1);
     const next = reviews.save('owner', 'context', 2);
     expect(() => reviews.take('owner', 'context', old.review_token)).toThrow();
     vi.advanceTimersByTime(5 * 60_000 + 1);
+    expect(reviews.take('owner', 'context', next.review_token)).toBe(2);
     expect(() => reviews.take('owner', 'context', next.review_token)).toThrow();
     const canceled = reviews.save('owner', 'context', 3);
     reviews.cancelOwner('owner');

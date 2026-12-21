@@ -56,6 +56,97 @@ async function fixture() {
   return { ...(await start()), start };
 }
 
+it('binds a unique case-only Jellyfin name to the exact reviewed ID through bulk execution', async () => {
+  const { service, servers, read, submit, store } = await fixture();
+  const Name = 'storm',
+    owner = '111111111111111111';
+  const Policy = { IsAdministrator: false, IsDisabled: false };
+  servers.users.emby = [{ Name, Id: 'e-storm', Policy }];
+  servers.users.jellyfin.push({ Name: 'Storm', Id: 'j-storm', Policy });
+  servers.played['e-storm'] = new Set(['1']);
+  servers.played['j-storm'] = new Set(['2']);
+  const member = { id: owner, username: Name, roles: [store.settings().discord_member_role_id] };
+  service.bot!.listIdentityMembers = async () => ({
+    complete: true,
+    members: [member],
+    fetched_at: new Date().toISOString(),
+  });
+  service.bot!.recipientIdentity = async () => member;
+  const plan = await read();
+  expect(plan.rows).toMatchObject([
+    {
+      confidence: 'high',
+      target_user_id: 'j-storm',
+      username: 'Storm',
+      owner: { id: owner, username: Name, slot: 1 },
+    },
+  ]);
+  const approved = await submit({ revision: plan.revision, action: 'bulk' });
+  expect(approved.statusCode, approved.body).toBe(202);
+  await vi.waitFor(() => expect(store.activeJobCount()).toBe(0), { timeout: 10000 });
+  expect(store.jobs()[0]?.results[0]).toMatchObject({
+    created: false,
+    username: 'Storm',
+    target_user_id: 'j-storm',
+    discord_delivery: 'skipped_existing_account',
+  });
+  expect(servers.played['j-storm']).toEqual(new Set(['1', '2']));
+  expect(service.mappings.list(store.settings())).toEqual([]);
+  expect(store.link(owner)?.remote_id).toBe('j-storm');
+  expect((await read()).rows[0]?.decision).toBe('accepted');
+});
+
+it('holds a newly joined exact name outside bulk approval until its own dated row is accepted', async () => {
+  const { service, servers, store, read, submit } = await fixture();
+  const owner = '111111111111111111';
+  const guest = {
+    id: owner,
+    username: 'guest03',
+    roles: [store.settings().discord_member_role_id],
+    joined_at: new Date(Date.now() - 90_000).toISOString(),
+  };
+  const Policy = { IsAdministrator: false, IsDisabled: false };
+  servers.users.emby = [
+    { Name: guest.username, Id: 'e-guest', Policy },
+    { Name: 'regular', Id: 'e-regular', Policy },
+  ];
+  servers.users.jellyfin.push({ Name: 'regular', Id: 'j-regular', Policy });
+  servers.played['e-guest'] = new Set(['1']);
+  servers.played['e-regular'] = new Set(['2']);
+  service.bot!.listIdentityMembers = async () => ({
+    complete: true,
+    members: [guest],
+    fetched_at: new Date().toISOString(),
+  });
+  service.bot!.recipientIdentity = async () => guest;
+  const plan = await read();
+  const row = plan.rows.find((r) => r.source_user_id === 'e-guest')!;
+  expect(row).toMatchObject({
+    confidence: 'exception',
+    owner: { id: owner, joined_at: guest.joined_at },
+  });
+  expect((await service.preview(['e-guest'])).users[0]!.suggested_owner).toBeUndefined();
+  expect((await submit({ revision: plan.revision, action: 'bulk' })).statusCode).toBe(202);
+  await vi.waitFor(() => expect(store.activeJobCount()).toBe(0), { timeout: 10000 });
+  expect(store.link(owner)).toBeNull();
+  expect(servers.users.jellyfin.some((account) => account.Name === guest.username)).toBe(false);
+  const decision = {
+    revision: plan.revision,
+    action: 'accept',
+    source_user_id: row.source_user_id,
+    row_revision: row.revision,
+  };
+  guest.joined_at = new Date().toISOString();
+  expect((await submit(decision)).statusCode).toBe(400);
+  const next = (await read()).rows.find((r) => r.source_user_id === 'e-guest')!;
+  const accepted = await submit({ ...decision, row_revision: next.revision });
+  expect(accepted.statusCode, accepted.body).toBe(202);
+  await vi.waitFor(() => expect(store.activeJobCount()).toBe(0), { timeout: 10000 });
+  const target = store.link(owner)?.remote_id;
+  expect(target).toBeTruthy();
+  expect(servers.played[target!]).toEqual(new Set(['1']));
+});
+
 it('requires administrator authentication and CSRF, rejects a replaced target and stale single choices', async () => {
   const { site, servers, headers, read, submit, store } = await fixture();
   expect((await site.inject(url)).statusCode).toBe(401);

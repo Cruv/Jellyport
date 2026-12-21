@@ -231,7 +231,7 @@ test('Stripe connection, paginated identity review and disconnect preserve media
   expect(admin.writes).toEqual([]);
 });
 
-test('unified member review links an Emby-only owner and acknowledges Discord-only access without provisioning', async ({
+test('the migration plan links an Emby-only owner and records Discord-only access without provisioning', async ({
   page,
   admin,
   mutations,
@@ -251,75 +251,55 @@ test('unified member review links an Emby-only owner and acknowledges Discord-on
   const before = admin.servers.users.jellyfin.map((account) => account.Id);
   await page.goto('/#/memberships/overview');
   await expect(
-    page.getByRole('heading', { level: 1, name: 'Memberships', exact: true }),
+    page.getByRole('heading', { level: 1, name: 'Migrate users', exact: true }),
   ).toBeVisible();
-  await expect(page.getByText('2 Discord members', { exact: true })).toBeVisible();
-  await page
-    .getByRole('searchbox', { name: 'Find people or accounts', exact: true })
-    .fill('crew_owner');
-  await page
-    .getByRole('button', { name: 'Select all reliable matches (up to 250)', exact: true })
-    .click();
-  await page.getByRole('button', { name: 'Review 1 selected identity', exact: true }).click();
-  const bulk = page.getByRole('dialog', { name: 'Approve selected identity links?', exact: true });
-  await expect(bulk.getByText('Emby · crew_owner', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Edit migration for crew_owner', exact: true }).click();
+  const edit = page.getByRole('dialog', { name: 'Edit crew_owner', exact: true });
+  await expect(edit).toContainText('@crew_owner');
   await expectContainedLayout(page);
-  await page.screenshot({ path: info.outputPath('bulk-emby-only-review.png') });
-  await bulk
-    .getByRole('button', { name: 'Approve 1 identity & update roles', exact: true })
-    .click();
-  await expect(bulk).toHaveCount(0);
-  await expect(page.getByText('Emby · crew_owner', { exact: true })).toBeVisible();
+  await page.screenshot({ path: info.outputPath('emby-only-review.png') });
+  await edit.getByRole('button', { name: 'Link Emby only', exact: true }).click();
+  await expect(edit).toHaveCount(0);
+  expect(admin.app.jellyport.service.mappings.list(store.settings())).toEqual([]);
   expect(admin.app.jellyport.service.mediaOwnerships.list(store.settings())).toEqual([
     expect.objectContaining({ kind: 'emby', account_id: 'e-crew', discord_user_id: paidOwner }),
   ]);
+  const discord = page.getByRole('button', { name: 'Discord members', exact: true });
+  await discord.click();
   await page
-    .getByRole('searchbox', { name: 'Find people or accounts', exact: true })
-    .fill('family_guest');
-  await page.getByRole('button', { name: 'Review associations', exact: true }).click();
-  const review = page.getByRole('dialog', { name: 'Review @family_guest', exact: true });
-  await review
-    .locator('summary')
-    .filter({ hasText: /^Record an approved access exception$/ })
+    .getByRole('button', { name: 'Access exception for family_guest', exact: true })
     .click();
-  await review.getByLabel('Gap review exception', { exact: true }).selectOption('non_media');
+  const review = page.getByRole('dialog');
+  await review
+    .getByRole('combobox', { name: 'Gap review exception', exact: true })
+    .selectOption('non_media');
   await review
     .getByLabel('Private approval note', { exact: true })
     .fill('Approved community-only Discord access.');
   await expectContainedLayout(page);
-  await review
-    .getByRole('button', { name: 'Approve identity & update roles', exact: true })
-    .click();
+  await review.getByRole('button', { name: 'Save exception', exact: true }).click();
   await expect(review).toHaveCount(0);
-  await expect(
-    page.getByText(
-      'Approved Discord access without media · Approved community-only Discord access.',
-      { exact: true },
-    ),
-  ).toBeVisible();
+  const approved = page.getByText(
+    'Approved Discord access without media · Approved community-only Discord access.',
+    { exact: true },
+  );
+  await expect(approved).toBeVisible();
   await expectContainedLayout(page);
   await page.screenshot({
     path: info.outputPath('approved-discord-only-access.png'),
     fullPage: true,
   });
   await page.reload();
-  await expect(page.getByRole('tab', { name: 'Identity & gaps', exact: true })).toHaveAttribute(
-    'aria-selected',
-    'true',
-  );
-  await page
-    .getByRole('searchbox', { name: 'Find people or accounts', exact: true })
-    .fill('family_guest');
-  await expect(
-    page.getByText(
-      'Approved Discord access without media · Approved community-only Discord access.',
-      { exact: true },
-    ),
-  ).toBeVisible();
+  await discord.click();
+  await expect(approved).toBeVisible();
+  expect(admin.createdCredentials).toEqual([]);
   expect(admin.servers.users.jellyfin.map((account) => account.Id)).toEqual(before);
   expect(admin.writes).toEqual([]);
   expect(admin.stateWrites).toEqual([]);
   expect(store.jobs()).toEqual([]);
   expect(store.membershipRecords()).toEqual([]);
-  expect(mutations).toEqual(['POST /api/identity-review/apply', 'POST /api/identity-review/apply']);
+  expect(mutations.filter((path) => path !== 'POST /api/identity-review/refresh')).toEqual([
+    'POST /api/identity-review/apply',
+    'POST /api/identity-review/apply',
+  ]);
 });

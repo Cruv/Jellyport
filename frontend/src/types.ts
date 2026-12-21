@@ -2,7 +2,6 @@ export type Page =
   | 'overview'
   | 'users'
   | 'migrate'
-  | 'mappings'
   | 'roles'
   | 'accounts'
   | 'memberships'
@@ -61,6 +60,7 @@ export interface UserMapping {
   target_server_url?: string;
 }
 export interface DiscordMember {
+  occupied_slots?: number[];
   id: string;
   username: string;
   display_name: string | null;

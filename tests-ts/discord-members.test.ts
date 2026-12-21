@@ -61,6 +61,29 @@ afterEach(async () => {
 });
 
 describe('authenticated Discord member lookup route', () => {
+  it('returns occupied household slots from both approved owners and links without account identities', async () => {
+    const { app, headers } = await fixture();
+    const { service, store } = app.jellyport;
+    const id = result.members[0]!.id;
+    service.mediaOwnerships.save(
+      [
+        {
+          kind: 'emby',
+          server_id: 'demo-emby',
+          account_id: 'e-private',
+          username: 'private',
+          slot: 1,
+          discord_user_id: id,
+        },
+      ],
+      store.settings(),
+    );
+    store.saveLink(id, 'private_3', 'j-private', false, 3);
+    const response = await app.inject({ url: '/api/discord/members?query=actual', headers });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().members[0].occupied_slots).toEqual([1, 3]);
+    expect(response.body).not.toContain('private');
+  });
   it('returns only the identity picker fields to an authenticated administrator', async () => {
     const { app, bot, headers } = await fixture();
     bot.searchMembers.mockResolvedValue({

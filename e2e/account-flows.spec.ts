@@ -158,3 +158,48 @@ test('explicit approval runs a played-status and favorites migration through the
   await details.getByRole('button', { name: 'Close dialog', exact: true }).click();
   await expect(details).toHaveCount(0);
 });
+
+test('the full demo migration shows verified success and the skipped title separately', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await navigate(page, 'Migrate users');
+  await page.getByRole('checkbox', { name: 'Select all visible Emby users' }).check();
+  await page.getByRole('button', { name: 'Preview migration (3)' }).click();
+  const review = page.getByRole('dialog', { name: 'Review your migration' });
+  await completeMigrationWizard(review);
+  await review.getByRole('button', { name: 'Start migration', exact: true }).click();
+  const details = page.getByRole('dialog', { name: 'Migration details' });
+  await expect(details.getByText('75.0% matched', { exact: true })).toBeVisible({
+    timeout: 20_000,
+  });
+  await expect(details.getByText('Completed', { exact: true })).toHaveCount(4);
+  await expect(details).toContainText('1 unmatched');
+  await expect(details).not.toContainText('Needs review');
+  await expect(details).not.toContainText('Check Jellyfin connection');
+  await expect(details).not.toContainText('Review remaining accounts');
+  await expectContainedLayout(page);
+});
+
+test('the isolated demo shows Discord members and billing with usable media accounts', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await navigate(page, 'Memberships');
+  await expect(page.getByText('3 Discord members', { exact: true })).toBeVisible();
+  await page.getByRole('searchbox', { name: 'Find people or accounts' }).fill('crew_owner');
+  await expect(page.getByText('@crew_owner', { exact: true })).toBeVisible();
+  await expect(page.getByText(/Stripe: Synthetic crew owner/)).toBeVisible();
+  await expectContainedLayout(page);
+  await navigate(page, 'Settings');
+  await page.getByRole('tab', { name: 'Stripe', exact: true }).click();
+  await expect(page.getByText('Simulated subscriptions', { exact: true })).toBeVisible();
+  await page.getByRole('tab', { name: 'Review links' }).click();
+  await expect(page.getByText('Synthetic new member', { exact: true })).toBeVisible();
+  await expectContainedLayout(page);
+  await navigate(page, 'Users');
+  await page.getByRole('searchbox', { name: 'Search users' }).fill('alex');
+  const alex = page.getByRole('row').filter({ hasText: /alex/ });
+  await expect(alex).toHaveCount(1);
+  await expect(alex).not.toContainText('Protected administrator');
+});

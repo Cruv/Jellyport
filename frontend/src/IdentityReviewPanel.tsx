@@ -157,7 +157,6 @@ export function useIdentityRolePolling(
   api: Api,
   notify: Notify,
   active: boolean,
-  demo: boolean,
   result: IdentityReviewApplyResult | null,
   onResult: (result: IdentityReviewApplyResult) => void,
   refreshVersion = 0,
@@ -166,7 +165,7 @@ export function useIdentityRolePolling(
   currentResult.current = result;
   const taskId = result?.roles.status === 'queued' ? result.roles.task_id : undefined;
   useEffect(() => {
-    if (!active || demo || !taskId) return;
+    if (!active || !taskId) return;
     const abort = new AbortController();
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
@@ -236,10 +235,10 @@ export function useIdentityRolePolling(
       clearTimeout(deadline);
       abort.abort();
     };
-  }, [api, notify, active, demo, taskId, onResult, refreshVersion]);
+  }, [api, notify, active, taskId, onResult, refreshVersion]);
 }
 
-function useIdentityReview(api: Api, notify: Notify, active: boolean, demo: boolean) {
+function useIdentityReview(api: Api, notify: Notify, active: boolean) {
   const [snapshot, setSnapshot] = useState<IdentityReviewSnapshot | null>(null);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -249,10 +248,10 @@ function useIdentityReview(api: Api, notify: Notify, active: boolean, demo: bool
   const controller = useRef<AbortController | null>(null);
   const changing = useRef(false);
   const mounted = useRef(false);
-  useIdentityRolePolling(api, notify, active, demo, result, setResult, rolePollingVersion);
+  useIdentityRolePolling(api, notify, active, result, setResult, rolePollingVersion);
   const read = useCallback(
     async (fresh = false, manual = false) => {
-      if (!active || demo || changing.current) return;
+      if (!active || changing.current) return;
       if (manual) setRolePollingVersion((value) => value + 1);
       controller.current?.abort();
       const abort = new AbortController();
@@ -287,20 +286,20 @@ function useIdentityReview(api: Api, notify: Notify, active: boolean, demo: bool
         if (mounted.current && !abort.signal.aborted && generation.current === current) setBusy('');
       }
     },
-    [active, demo, api, notify],
+    [active, api, notify],
   );
   useEffect(() => {
     mounted.current = active;
-    if (active && !demo) void read();
+    if (active) void read();
     return () => {
       mounted.current = false;
       generation.current++;
       controller.current?.abort();
       changing.current = false;
     };
-  }, [active, demo, read]);
+  }, [active, read]);
   const apply = async (selections: IdentityApproval[]) => {
-    if (!active || demo || changing.current || busy || !snapshot) return null;
+    if (!active || changing.current || busy || !snapshot) return null;
     changing.current = true;
     controller.current?.abort();
     const abort = new AbortController();
@@ -813,13 +812,11 @@ function RecentIdentityRoleTasks({
   api,
   notify,
   active,
-  demo,
   refreshKey,
 }: {
   api: Api;
   notify: Notify;
   active: boolean;
-  demo: boolean;
   refreshKey: string;
 }) {
   const [tasks, setTasks] = useState<RecentRoleTask[]>([]);
@@ -829,7 +826,7 @@ function RecentIdentityRoleTasks({
   const controller = useRef<AbortController | null>(null);
   const read = useCallback(
     async (manual = false) => {
-      if (!active || demo) return;
+      if (!active) return;
       controller.current?.abort();
       const abort = new AbortController();
       controller.current = abort;
@@ -852,15 +849,15 @@ function RecentIdentityRoleTasks({
         if (!abort.signal.aborted && current === generation.current) setLoading(false);
       }
     },
-    [active, demo, api, notify],
+    [active, api, notify],
   );
   useEffect(() => {
-    if (active && !demo) void read();
+    if (active) void read();
     return () => {
       generation.current++;
       controller.current?.abort();
     };
-  }, [active, demo, read, refreshKey]);
+  }, [active, read, refreshKey]);
   const pagination = usePagination(tasks, 5, tasks.map((task) => task.task_id).join(':'));
   if (!tasks.length && !error) return null;
   const queued = tasks.filter((task) => task.status === 'queued').length;
@@ -924,7 +921,6 @@ function RecentIdentityRoleTasks({
 export function MemberIdentityAccountReview({
   api,
   notify,
-  demo = false,
   active = true,
   member,
   initialAccounts = [],
@@ -942,7 +938,7 @@ export function MemberIdentityAccountReview({
   onCancel: () => void;
   onBusyChange?: (busy: boolean) => void;
 }) {
-  const review = useIdentityReview(api, notify, active, demo);
+  const review = useIdentityReview(api, notify, active);
   useEffect(() => {
     onBusyChange?.(active && !!review.busy);
     return () => onBusyChange?.(false);
@@ -1026,7 +1022,6 @@ export function MemberIdentityAccountReview({
 export function StripeIdentityAccountReview({
   api,
   notify,
-  demo,
   active = true,
   customerId,
   member,
@@ -1044,7 +1039,7 @@ export function StripeIdentityAccountReview({
   onCancel: () => void;
   onBusyChange?: (busy: boolean) => void;
 }) {
-  const review = useIdentityReview(api, notify, active, demo);
+  const review = useIdentityReview(api, notify, active);
   useEffect(() => {
     onBusyChange?.(!!review.busy);
     return () => onBusyChange?.(false);
@@ -1094,9 +1089,9 @@ export function StripeIdentityAccountReview({
 }
 
 export default function IdentityReviewPanel({
+  demo,
   api,
   notify,
-  demo,
   active = true,
   customerId,
   onApplied,
@@ -1109,7 +1104,7 @@ export default function IdentityReviewPanel({
   onApplied?: () => void;
 }) {
   const readiness = useWorkflowAction('identity_review');
-  const review = useIdentityReview(api, notify, active && readiness.ready, demo);
+  const review = useIdentityReview(api, notify, active && readiness.ready);
   const { compactRecords } = useClientLayout();
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
@@ -1202,7 +1197,7 @@ export default function IdentityReviewPanel({
           <button
             className="btn btn-quiet"
             type="button"
-            disabled={demo || !!review.busy || !readiness.ready}
+            disabled={!!review.busy || !readiness.ready}
             onClick={() => {
               setRoleRefresh((current) => current + 1);
               void review.read(true, true);
@@ -1222,7 +1217,9 @@ export default function IdentityReviewPanel({
             </p>
           </details>
           {demo && (
-            <p className="section-note">Live identity matching is unavailable in the demo.</p>
+            <p className="section-note">
+              Practice linking sample Discord members, subscriptions and media accounts.
+            </p>
           )}
           {review.error && (
             <p className="error-block" role="alert">
@@ -1234,7 +1231,6 @@ export default function IdentityReviewPanel({
             api={api}
             notify={notify}
             active={active}
-            demo={demo}
             refreshKey={`${roleRefresh}:${review.result?.roles.task_id || ''}:${review.result?.roles.status || ''}`}
           />
           {review.busy === 'load' && <Loading>Reading connected directories…</Loading>}

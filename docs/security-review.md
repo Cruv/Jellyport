@@ -256,8 +256,7 @@ a concurrent change. Existing account-management protections remain in force.
 
 Reports retain machine-readable partial states for compatibility. A separate
 versioned execution proof classifies only warnings from explicitly informational
-callsites; message-text heuristics are not used. A 95% identifiable-source coverage
-threshold cannot override write or readback failures, unknown warnings, interrupted
+callsites; message-text heuristics are not used. Matching coverage cannot override write or readback failures, unknown warnings, interrupted
 work or old records without authoritative evidence. Unidentified history rows
 remain visible outside that percentage.
 

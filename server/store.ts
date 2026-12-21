@@ -6,7 +6,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { SecretCipher } from './crypto.js';
 import { nameKey } from './identity.js';
 import { normalizeJellyfinUrl } from './jellyfin-auth.js';
-import { DEFAULT_SETTINGS, DEMO_SETTINGS, type Settings } from './types.js';
+import {
+  DEFAULT_SETTINGS,
+  DEMO_COMMUNITY_SETTINGS,
+  DEMO_SETTINGS,
+  type Settings,
+} from './types.js';
 import { jobRetentionTimestamp, type JobRetentionCursor } from './job-retention.js';
 import { finishJob } from './job-recovery.js';
 import { jobOutcome } from './job-outcome.js';
@@ -186,7 +191,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS job_summaries (
         id TEXT PRIMARY KEY, created_at TEXT NOT NULL, status TEXT NOT NULL,
         outcome TEXT NOT NULL, search_text TEXT NOT NULL, payload TEXT NOT NULL,
-        owner_id TEXT, source_pins TEXT, destination_pin TEXT
+        owner_id TEXT, source_pins TEXT, destination_pin TEXT, outcome_version INTEGER NOT NULL DEFAULT 1
       );
       CREATE INDEX IF NOT EXISTS job_summaries_recent ON job_summaries(created_at DESC,id DESC);
       CREATE INDEX IF NOT EXISTS job_summaries_outcome ON job_summaries(outcome,created_at DESC,id DESC);
@@ -312,7 +317,10 @@ export class Store {
     const settings = this.settings();
     const auth = this.authState();
     // A demo must never replace a real installation's settings or expose its records.
-    const recognizedDemo = !auth && isDeepStrictEqual(settings, DEMO_SETTINGS);
+    const recognizedDemo =
+      !auth &&
+      (isDeepStrictEqual(settings, DEMO_SETTINGS) ||
+        isDeepStrictEqual(settings, DEMO_COMMUNITY_SETTINGS));
     const hasData =
       options.demo &&
       this.db
@@ -360,6 +368,19 @@ export class Store {
       this.db.exec(
         'DELETE FROM job_retention WHERE NOT EXISTS(SELECT 1 FROM jobs WHERE jobs.id=job_retention.job_id)',
       );
+      // The old summary treated low coverage as a failed operation. Rebuild only
+      // those candidates, retaining the original evidence and recovery state.
+      if (
+        !this.db
+          .prepare('PRAGMA table_info(job_summaries)')
+          .all()
+          .some((row) => row.name === 'outcome_version')
+      )
+        this.db.exec(
+          'ALTER TABLE job_summaries ADD COLUMN outcome_version INTEGER NOT NULL DEFAULT 1',
+        );
+      this.db.exec(`DELETE FROM job_summaries WHERE outcome='partial' AND outcome_version=1
+        AND json_extract(payload, '$.kind') IN ('migrate','migration')`);
       // Upgrade old volumes once, projecting metadata inside SQLite without materializing reports.
       for (const row of this.db.prepare(legacyJobSummaryInput).iterate()) {
         const job = JSON.parse(String(row.payload)) as Job;
@@ -807,8 +828,8 @@ export class Store {
     this.db
       .prepare(
         `INSERT OR REPLACE INTO job_summaries
-      (id,created_at,status,outcome,search_text,payload,owner_id,source_pins,destination_pin)
-      VALUES (?,?,?,?,?,?,?,?,?)`,
+      (id,created_at,status,outcome,search_text,payload,owner_id,source_pins,destination_pin,outcome_version)
+      VALUES (?,?,?,?,?,?,?,?,?,2)`,
       )
       .run(
         id,

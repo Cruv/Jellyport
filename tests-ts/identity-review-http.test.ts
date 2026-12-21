@@ -417,22 +417,78 @@ describe('identity review HTTP authorization and validation', () => {
     expect(store.jobs()).toEqual([]);
   });
 
-  it('keeps demonstration observations readable and refuses approval mutations', async () => {
-    const { app, headers, snapshot, selection, store, sendCredentials } = await fixture(true);
+  it('lets an administrator review and approve a mismatched two-account demo household', async () => {
+    const { app, headers, snapshot, store, calls } = await fixture(true);
+    const crew = '111111111111111111';
     const value = await snapshot();
-    expect(value.sources.stripe.complete).toBe(false);
-    expect(value.sources.discord.complete).toBe(false);
-    expect(value.rows.every((row) => row.gaps.includes('billing_unknown'))).toBe(true);
+    expect(Object.values(value.sources).every((source) => source.complete)).toBe(true);
+    expect(value.rows.find((row) => row.member?.id === crew)).toMatchObject({
+      member: { username: 'crew_owner', display_name: 'Alex & Sam' },
+      customers: [
+        {
+          id: 'cus_Crew0',
+          linked_discord_id: null,
+          proposed_discord_id: crew,
+          active_subscription: true,
+          tier_id: 'brigantine',
+        },
+      ],
+      confirmed_accounts: [],
+    });
+    const accounts = [
+      { kind: 'emby', id: 'e-alex', slot: 1 },
+      { kind: 'emby', id: 'e-sam', slot: 2 },
+    ];
     const response = await app.inject({
       method: 'POST',
       url: '/api/identity-review/apply',
       headers,
-      payload: selection(value),
+      payload: {
+        revision: value.revision,
+        selections: [
+          {
+            row_id: `discord:${crew}`,
+            discord_user_id: crew,
+            stripe_customer_ids: ['cus_Crew0'],
+            accounts,
+          },
+        ],
+      },
     });
-    expect(response.statusCode).toBe(400);
-    expect(response.json().detail).toMatch(/demo.*read-only/i);
-    expect(store.db.prepare('SELECT COUNT(*) AS count FROM media_ownership').get()?.count).toBe(0);
-    expect(sendCredentials).not.toHaveBeenCalled();
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ approved: 1 });
+    const confirmed = (await snapshot()).rows.find((row) => row.member?.id === crew);
+    expect(confirmed?.confirmed_accounts).toMatchObject(accounts);
+    expect(confirmed?.customers[0]?.linked_discord_id).toBe(crew);
+    expect(await app.jellyport.stripe.reviewMembership(crew)).toMatchObject({
+      status: 'verified',
+      tier_id: 'brigantine',
+      account_limit: 2,
+    });
+    expect(store.jobs()).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it('offers exact-name suggestions and a new subscriber without sending credentials off-device', async () => {
+    const { app, headers, snapshot } = await fixture(true);
+    const value = await snapshot();
+    const river = value.rows.find((row) => row.member?.username === 'river');
+    expect(river?.suggestions.map(({ account }) => account.id).sort()).toEqual([
+      'e-river',
+      'j-river',
+    ]);
+    const search = await app.inject({ url: '/api/discord/members?query=new_member', headers });
+    const id = '222222222222222222';
+    expect(search.json()).toMatchObject({
+      members: [{ id, username: 'new_member', membership_active: true }],
+    });
+    const { bot } = app.jellyport;
+    await expect(
+      bot.sendCredentials(id, 'example', 'fake-password', 'https://example.test'),
+    ).resolves.toEqual({ content: '' });
+    await expect(
+      bot.sendCredentials(owner, 'example', 'fake-password', 'https://example.test'),
+    ).rejects.toThrow(/demo Discord member/);
   });
 
   it('rejects revoked administrator access before reading identity data', async () => {

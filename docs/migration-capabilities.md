@@ -161,12 +161,11 @@ From 0.24.0, reports separate matching coverage from execution outcome. Coverage
 `matched / (matched + unmatched + ambiguous)` over identifiable source items;
 multiple source editions may map to one Jellyfin item. Unidentified backup-history
 rows are reported separately and are not counted as migrated or assumed deleted.
-A verified migration with at least 95% coverage uses the normal **Completed**
-status. Successful writes and independent readback are required. Expected
-source-history differences remain
-informational, including saved history whose media no longer exists; uncertain
-records are still not assumed obsolete or migrated.
-Low coverage, failed writes/readback, uncertain operations and unclassified warnings
+A migration shows **Completed** when Jellyfin accepted the writes and independent
+readback verified the intended changes or preserved newer activity. The report
+shows skipped and ambiguous titles separately so you can see exactly how much
+history matched. Coverage alone does not decide the outcome.
+Failed writes or readback, uncertain operations and unclassified warnings
 retain **Needs review** or **Failed**. Activity's **Completed** filter includes these
 verified migrations alongside other completed work. Raw persisted statuses stay
 compatible; old partial reports without the new structured execution evidence

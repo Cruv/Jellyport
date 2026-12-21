@@ -1,5 +1,11 @@
 # Jellyport changelog
 
+## [0.34.0] - 2026-12-20
+
+- Try account setup and household migration with simulated Discord members and Stripe subscriptions in the local demo.
+- See completed migrations and skipped titles separately. Verified accounts stay out of the retry list.
+- Sign in through the local development UI with the same origin checks as the built app.
+
 ## [0.33.7] - 2026-11-24
 
 - Remove the workspace-wide Operations tray. Follow jobs in Activity and recover pending submissions there when a response is lost.

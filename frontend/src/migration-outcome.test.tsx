@@ -83,27 +83,12 @@ describe('identifiable-source matching coverage', () => {
       unmatched: 1,
       ambiguous: 12,
       total: 2991,
-      meetsTarget: true,
     });
     expect(coverage.ratio).toBeCloseTo(2978 / 2991, 10);
     source.migration_outcome!.unresolved_source_history = 1000;
     source.applied = 1;
     expect(matchingCoverage(source)).toEqual(coverage);
   });
-
-  it.each([
-    [95, 5, true],
-    [9499, 501, false],
-    [0, 1, false],
-    [1, 0, true],
-  ])(
-    'evaluates the unrounded coverage threshold for %i matched and %i skipped',
-    (matched, skipped, meetsTarget) => {
-      expect(
-        matchingCoverage({ ...result(), matched, unmatched: skipped, ambiguous: 0 })?.meetsTarget,
-      ).toBe(meetsTarget);
-    },
-  );
 
   it('treats zero identifiable source items as unavailable percentage rather than 100%', () => {
     expect(matchingCoverage({ ...result(), matched: 0, unmatched: 0, ambiguous: 0 })).toEqual({
@@ -112,7 +97,6 @@ describe('identifiable-source matching coverage', () => {
       ambiguous: 0,
       total: 0,
       ratio: null,
-      meetsTarget: false,
     });
   });
 
@@ -146,14 +130,15 @@ describe('migration execution display', () => {
     expect(source).toEqual(before);
   });
 
-  it.each([
-    [9500, 500, 'completed', false],
-    [9499, 501, 'partial', true],
-  ])(
-    'requires unrounded 95% coverage before classifying %i matched and %i unmatched as %s',
-    (matched, unmatched, value, needsReview) => {
-      const source = { ...result(), matched, unmatched, ambiguous: 0 };
-      expect(resultOutcome(source, 'watched_only')).toEqual({ value, needsReview });
+  it.each([0, 1, 501, 100_000])(
+    'shows verified work as completed even with %i unmatched titles',
+    (unmatched) => {
+      const source = { ...result(), unmatched };
+      expect(resultOutcome(source, 'watched_only')).toEqual({
+        value: 'completed',
+        needsReview: false,
+      });
+      expect(jobOutcome(job([source])).value).toBe('completed');
     },
   );
 
@@ -317,9 +302,9 @@ describe('migration execution display', () => {
       },
     ],
     [
-      'low matching coverage',
+      'invalid matching counts',
       (value: JobResult) => {
-        value.unmatched = 200;
+        value.unmatched = -1;
       },
     ],
   ])('retains Needs review for %s even when other matching coverage is high', (_name, change) => {

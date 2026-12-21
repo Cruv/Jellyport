@@ -425,7 +425,8 @@ describe('private Stripe integration HTTP boundary', () => {
     expect(store.subscriptions()).toEqual([]);
   });
   it('blocks demo credentials and rejects unknown configuration fields', async () => {
-    const { app, headers, configure } = await fixture(true);
+    const { app, headers, configure, snapshot } = await fixture(true);
+    const before = app.jellyport.stripe.status();
     expect((await configure()).statusCode).toBe(400);
     const response = await app.inject({
       method: 'POST',
@@ -439,7 +440,14 @@ describe('private Stripe integration HTTP boundary', () => {
       },
     });
     expect(response.statusCode).toBe(422);
-    expect(app.jellyport.stripe.status().configured).toBe(false);
+    expect(before).toMatchObject({
+      configured: true,
+      subscription_count: 3,
+      automation_enabled: false,
+      sync_enabled: false,
+    });
+    expect(app.jellyport.stripe.status()).toEqual(before);
+    expect(snapshot).not.toHaveBeenCalled();
   });
 
   it.each(['linked', 'replacement', 'unlinked'] as const)(

@@ -1,12 +1,7 @@
 import { num, type JobResult } from './types';
 import { matchingCoverage } from '../../server/job-outcome';
 
-export {
-  jobOutcome,
-  resultOutcome,
-  matchingCoverage,
-  MATCHING_COVERAGE_TARGET,
-} from '../../server/job-outcome';
+export { jobOutcome, resultOutcome, matchingCoverage } from '../../server/job-outcome';
 
 const historyCapabilityWarning =
   'Skipped history updates. Jellyfin’s update API could not be verified.';

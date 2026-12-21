@@ -28,15 +28,12 @@ type OutcomeJob = Pick<Job, 'kind' | 'status' | 'error'> & {
   outcome_status?: string;
 };
 
-export const MATCHING_COVERAGE_TARGET = 0.95;
-
 export interface MatchingCoverage {
   matched: number;
   unmatched: number;
   ambiguous: number;
   total: number;
   ratio: number | null;
-  meetsTarget: boolean;
 }
 
 export interface OutcomeDisplay {
@@ -61,7 +58,6 @@ export function matchingCoverage(result: OutcomeResult): MatchingCoverage | unde
     ambiguous,
     total,
     ratio,
-    meetsTarget: ratio !== null && ratio >= MATCHING_COVERAGE_TARGET,
   };
 }
 
@@ -131,7 +127,7 @@ export function resultOutcome(
   if (
     result.status === 'partial' &&
     scope !== 'complete' &&
-    matchingCoverage(result)?.meetsTarget &&
+    matchingCoverage(result) &&
     verifiedExecution(result)
   )
     return originalOutcome('completed');

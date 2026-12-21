@@ -36,9 +36,9 @@ export class DemoServers {
   };
   users: Record<MediaKind, MediaUser[]> = {
     emby: [
-      { Id: 'e-alex', Name: 'alex', Policy: {} },
-      { Id: 'e-river', Name: 'river', Policy: {} },
-      { Id: 'e-sam', Name: 'sam', Policy: {} },
+      { Id: 'e-alex', Name: 'alex', Policy: { IsAdministrator: false, IsDisabled: false } },
+      { Id: 'e-river', Name: 'river', Policy: { IsAdministrator: false, IsDisabled: false } },
+      { Id: 'e-sam', Name: 'sam', Policy: { IsAdministrator: false, IsDisabled: false } },
     ],
     jellyfin: [
       {

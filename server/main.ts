@@ -1,3 +1,4 @@
+import { resultOutcome } from './job-outcome.js';
 import Fastify, {
   type FastifyError,
   type FastifyInstance,
@@ -46,8 +47,9 @@ import { startPeriodicUpkeep } from './periodic-upkeep.js';
 import { IdentityReview } from './identity-review.js';
 import { registerIdentityReviewRoutes } from './identity-review-routes.js';
 import { DemoServers } from './demo.js';
+import { DemoBot, demoBillingClient, initializeDemoBilling } from './demo-community.js';
 import { ServiceError, MediaError } from './errors.js';
-import { DEFAULT_SETTINGS, DEMO_SETTINGS, type Settings } from './types.js';
+import { DEFAULT_SETTINGS, DEMO_COMMUNITY_SETTINGS, type Settings } from './types.js';
 import { reviewSettings, SECRET_FIELDS, validateSettings } from './settings.js';
 import { DiscordAuthorityReviews } from './discord-authority-routes.js';
 import {
@@ -239,7 +241,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
   let clientFactory = options.clientFactory;
   if (demo) {
     const servers = new DemoServers();
-    store.saveSettings(structuredClone(DEMO_SETTINGS));
+    store.saveSettings(structuredClone(DEMO_COMMUNITY_SETTINGS));
     clientFactory = servers.factory;
   }
   const service = new Service(store, { demo, clientFactory });
@@ -266,11 +268,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
     createHash('sha256')
       .update(JSON.stringify(cloneSettings(store.settings())))
       .digest('hex');
-  const bot = new BotManager(service);
+  const bot = demo ? new DemoBot(service) : new BotManager(service);
   service.bot = bot;
   const stripe: StripeIntegration = new StripeIntegration(store, {
     onEntitlement: (fact) => service.recordStripeEntitlement(fact),
-    clientFactory: options.stripeClientFactory,
+    clientFactory: demo ? demoBillingClient() : options.stripeClientFactory,
     resolveDiscordMember: async (id) => {
       const identity = await service.bot!.recipientIdentity(id, false);
       if (identity.id !== id)
@@ -326,6 +328,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
           .digest('hex'),
     },
   });
+  if (demo) await initializeDemoBilling(stripe);
   service.verifyStripeEntitlement = (fact, check) => stripe.assertEntitlement(fact, check);
   service.currentStripeAccountEntitlement = (owner) => stripe.currentAccountEntitlement(owner);
   service.finishStripePriceReview = (fact) => stripe.finishPriceReview(fact);
@@ -1297,7 +1300,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
       );
     const completed = new Set(
       job.results
-        .filter(({ status }) => status === 'completed')
+        .filter((result) => resultOutcome(result, job.migration_scope).value === 'completed')
         .map(({ source_user_id }) => source_user_id),
     );
     const source_user_ids = original.ids.filter((id) => !completed.has(id));

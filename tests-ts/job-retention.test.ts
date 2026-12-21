@@ -7,6 +7,7 @@ import { Service, type Job } from '../server/service.js';
 import { DEFAULT_SETTINGS } from '../server/types.js';
 import { validateActivityRetentionDays } from '../server/settings.js';
 import { jobRetentionTimestamp } from '../server/job-retention.js';
+import { migrationDetails } from '../server/migration.js';
 import { DemoServers } from '../server/demo.js';
 
 const now = Date.parse('2026-10-17T12:00:00.000Z');
@@ -48,6 +49,43 @@ describe('automatic local activity retention', () => {
     store = new Store(path);
     service = new Service(store, { clientFactory });
   }
+
+  it('reclassifies verified low-coverage summaries once without rewriting historical reports', async () => {
+    const saved = report('verified', 'partial');
+    Object.assign(saved.results[0]!, {
+      matched: 3,
+      unmatched: 1,
+      ambiguous: 0,
+      migration_outcome: { version: 1, execution: 'verified', unresolved_source_history: 0 },
+      data: {
+        ...migrationDetails(),
+        items_updated: 3,
+        write_metrics: { attempts: 3, succeeded: 3, failed: 0 },
+        verification: {
+          checked: 3,
+          verified: 3,
+          preserved_newer: 0,
+          missing: 0,
+          mismatched: 0,
+          unsupported_fields: 0,
+        },
+      },
+    });
+    store.saveJob(saved);
+    store.saveJob(report('unverified', 'partial'));
+    store.db.exec(`ALTER TABLE job_summaries DROP COLUMN outcome_version;
+      UPDATE job_summaries SET outcome='partial',payload=json_set(payload,'$.outcome_status','partial')`);
+    await reopen();
+    expect(store.jobSummaries({ status: 'completed', limit: 5 }).jobs.map((job) => job.id)).toEqual(
+      ['verified'],
+    );
+    expect(store.jobSummary('unverified')?.outcome_status).toBe('partial');
+    expect(store.job('verified')).toEqual(saved);
+    store.db.exec(`CREATE TRIGGER no_rebuild BEFORE INSERT ON job_summaries
+      BEGIN SELECT RAISE(ABORT,'already migrated'); END`);
+    await reopen();
+    expect(store.jobSummary('verified')?.outcome_status).toBe('completed');
+  });
 
   it('defaults to disabled for existing installations and enabling saves independently without inline cleanup', async () => {
     const settings = store.settings();

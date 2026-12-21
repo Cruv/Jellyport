@@ -24,6 +24,7 @@ export interface MigrationPlanRow {
   target_user_id: string | null;
   mapping_revision: string | null;
   history_only: boolean;
+  cut_over?: true;
   owner: { id: string; username: string | null; slot: number; joined_at?: string } | null;
   owner_required?: true;
   basis:
@@ -469,6 +470,7 @@ function applyChoice(
   choice: Choice | undefined,
   record: AccountLifecycle | undefined,
   destination: string,
+  disabled:boolean,
   exists: (job: string) => boolean,
 ): MigrationPlanRow {
   const result: MigrationPlanRow = { ...row, decision: 'pending', revision: '' };
@@ -477,9 +479,21 @@ function applyChoice(
   const job = lifecycle?.state === 'migrating' ? choice?.job_id : lifecycle?.last_job_id;
   if (job && exists(job)) result.job_id = job;
   const sameOwner = choice?.owner === (row.basis === 'confirmed' ? ownerKey(row) : undefined);
-  if (lifecycle?.pendingCutover || (lifecycle?.cutover && lifecycle.cutover.phase !== 'enabled')) {
+  const cutover=lifecycle?.cutover;
+  if(disabled && lifecycle && !lifecycle.pendingCutover && lifecycle.state==='cut_over' && cutover?.phase==='disabled'
+    && row.confidence!=='blocked' && lifecycle.last_synced_at && lifecycle.last_outcome==='completed'
+    && cutover.job_id===lifecycle.last_job_id && cutover.job_id===lifecycle.verified_job_id
+    && cutover.target_server_id===destination && lifecycle.target_server_id===destination
+    && cutover.target_id===row.target_user_id && lifecycle.target_id===row.target_user_id
+    && cutover.target_username===row.username && lifecycle.target_username===row.username
+    && cutover.owner===(row.basis==='confirmed'?row.owner?.id:undefined)
+    && cutover.slot===(row.basis==='confirmed'?row.owner?.slot:undefined)){
+    result.decision='accepted';
+    result.cut_over=true;
+    result.reason=undefined;
+  }else if (lifecycle?.pendingCutover || (cutover && cutover.phase !== 'enabled')) {
     result.confidence = 'blocked';
-    result.reason = 'Manage Emby access under Sync & cutover.';
+    result.reason = lifecycle?.pendingCutover?'Final sync in progress.':'Review Emby access under Sync & cutover.';
   } else if (lifecycle?.state === 'migrating') {
     if (choice?.decision === 'accepted' && sameOwner) {
       result.decision = 'accepted';
@@ -554,6 +568,7 @@ function revise(row: MigrationPlanRow, scope: string, policy: string, generation
     row.decision,
     row.job_id,
     !!row.without_owner,
+    !!row.cut_over,
     generation,
   ]);
 }
@@ -597,6 +612,7 @@ export async function discoverMigrationPlan(
   const choices = previous?.data.choices ?? [];
   const byId = new Map(choices.map((choice) => [choice.source_user_id, choice]));
   const lifecycle = lifecycleRoster(store, source.id);
+  const disabled=new Set(source.users.filter(u=>u.Policy?.IsDisabled===true).map(u=>u.Id));
   const retained = store.db.prepare('SELECT 1 FROM job_summaries WHERE id=?');
   const rows = buildRows(
     service,
@@ -612,6 +628,7 @@ export async function discoverMigrationPlan(
       choice,
       lifecycle.get(row.source_user_id),
       target.id,
+      disabled.has(row.source_user_id),
       (id) => !!retained.get(id),
     );
     revise(result, scope, policy, choice?.generation);

@@ -14,7 +14,13 @@ test('daily sync, final live cutover and restore stay on the reviewed account', 
   const button = (name: string) => page.getByRole('button', { name, exact: true });
   const dialog = page.getByRole('dialog', { name: /Sync & cutover/ });
   const action = async (label: string, expected: string, bulk = false) => {
-    await button(bulk ? 'Sync & cutover (2)' : 'Sync & cutover for river').click();
+    await button(
+      expected === 'undo'
+        ? 'Undo for river'
+        : bulk
+          ? 'Sync & cutover (2)'
+          : 'Sync & cutover for river',
+    ).click();
     if (expected === 'cutover') {
       await expect(dialog).toContainText('final live sync');
       await expect(dialog).toContainText('disables Emby access');
@@ -60,6 +66,9 @@ test('daily sync, final live cutover and restore stay on the reviewed account', 
   await selected('river').check();
   await selected('sam').check();
   await action('Pause daily sync (1)', 'pause', true);
+  await expect(selected('river')).not.toBeChecked();
+  await expect(selected('sam')).not.toBeChecked();
+  await expect(button('Preview migration')).toBeDisabled();
   await expect(row).toContainText('Daily sync paused');
 
   // Emby advanced since the first sync. The cutover job must copy the new play.
@@ -68,10 +77,13 @@ test('daily sync, final live cutover and restore stay on the reviewed account', 
   await expect(row).toContainText('Cut over', { timeout: 12000 });
   expect(servers.played['j-river']).toEqual(new Set(['1', '2', '3']));
   expect(river.Policy).toEqual({ ...originalPolicy, IsDisabled: true });
-  await page.reload();
-  await expect(row).toContainText('Cut over');
+  await expect(row).not.toContainText('Blocked');
+  await expect(button('Undo for river')).toBeVisible();
   await action('Re-enable Emby', 'undo');
   await expect(row).toContainText('Migrated');
+  await page.reload();
+  await expect(row).toContainText('Migrated');
+  await expect(button('Undo for river')).toHaveCount(0);
   expect(river.Policy).toEqual(originalPolicy);
   expect(admin.writes.filter(({ kind }) => kind === 'emby')).toEqual([
     { kind: 'emby', method: 'setPolicy', id: 'e-river' },

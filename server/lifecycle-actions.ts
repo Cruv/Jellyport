@@ -48,6 +48,17 @@ const safe = (error: unknown) =>
     ? error.message
     : 'Could not verify the media accounts. Refresh the roster and try again.';
 
+// A sync can finish before the access write and its private notification. Keep
+// these in the existing live poll without sending any account or job identities.
+const cutovers=new WeakMap<Service,{active:Set<string>;revision:number}>();
+export function cutoverProgress(service:Service){
+  const current=cutovers.get(service);
+  return current ? { pending:current.active.size>0,revision:current.revision } : undefined;
+}
+export function finalizingCutover(service:Service,job?:string){
+  return !!job && !!cutovers.get(service)?.active.has(job);
+}
+
 // Only the job admitted with this explicit cutover can authorize disabling.
 // A completed sync from an older attempt is never sufficient.
 export async function finishCutover(service: Service, job: string, running: () => boolean) {
@@ -60,6 +71,10 @@ export async function finishCutover(service: Service, job: string, running: () =
   if (!row) return;
   const record = store.decrypt<AccountLifecycle>(row.encrypted as Uint8Array);
   if (record.pendingCutover?.job_id !== job || record.state === 'migrating' || !running()) return;
+  const state=cutovers.get(service)??{active:new Set<string>(),revision:0};
+  cutovers.set(service,state);
+  if(state.active.has(job))return;
+  state.active.add(job);
   const guard = () => {
     if (!running() || store.serverIdentity('emby')?.id !== record.source.server_id) throw stale();
   };
@@ -82,6 +97,9 @@ export async function finishCutover(service: Service, job: string, running: () =
     delete current.pendingCutover;
     current.cutover_error = safe(error);
     saveLifecycle(store, current);
+  }finally{
+    state.active.delete(job);
+    state.revision++;
   }
 }
 

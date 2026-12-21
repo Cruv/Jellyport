@@ -2,10 +2,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
-import { DemoServers } from '../server/demo.js';
+import { DemoClient, DemoServers } from '../server/demo.js';
 import { createApp, type JellyportApp } from '../server/main.js';
 import type { MigrationPlan } from '../server/migration-plan.js';
-import { ServiceError } from '../server/errors.js';
+import { MediaError, ServiceError } from '../server/errors.js';
 
 const url = '/api/migrations/plan';
 let app: JellyportApp | undefined;
@@ -55,6 +55,223 @@ async function fixture() {
   };
   return { ...(await start()), start };
 }
+
+async function interruptedCreation(mode?: 'mapped' | 'linked') {
+  const f = await fixture();
+  const name = mode === 'mapped' ? 'custom.04' : 'guest04',
+    source = 'e-guest04';
+  const { servers, read, submit, store, site, headers } = f;
+  servers.users.emby = [
+    { Name: 'guest04', Id: source, Policy: { IsAdministrator: false, IsDisabled: false } },
+  ];
+  const roles = ['310001', '310002', '310003'];
+  if (mode === 'linked') {
+    const settings = store.settings();
+    store.saveSettings({
+      ...settings,
+      new_subscriber_source: 'mee6_roles',
+      onboarding_roles: {
+        guild_id: settings.discord_guild_id,
+        verified_role_id: roles[0]!,
+        tos_role_id: roles[1]!,
+        tiers: [{ tier_id: 'sloop', role_id: roles[2]! }],
+      },
+    });
+    const member = { username: 'guest04', id: '111111111111111111', roles };
+    f.service.bot!.onboardingMember = async () => member;
+    f.service.bot!.recipientIdentity = async () => member;
+    f.service.bot!.listIdentityMembers = async () => ({
+      complete: true,
+      members: [member],
+      fetched_at: new Date().toISOString(),
+    });
+  }
+  if (mode === 'mapped')
+    f.service.mappings.save(
+      {
+        source_user_id: source,
+        source_username: 'guest04',
+        target_user_id: null,
+        target_username: name,
+        discord_user_id: null,
+        discord_username: null,
+      },
+      store.settings(),
+    );
+  servers.played[source] = new Set(['1']);
+  servers.userData[source] = { '2': { IsFavorite: true } };
+  const original = DemoClient.prototype.createUser;
+  const created = vi.spyOn(DemoClient.prototype, 'createUser').mockImplementation(async function (
+    this: DemoClient,
+    username,
+    generated,
+  ) {
+    await original.call(this, username, generated);
+    throw new MediaError('Synthetic lost create response');
+  });
+  const reset = vi.spyOn(DemoClient.prototype, 'setPassword');
+  const plan = await read();
+  const accepted = await submit({
+    action: 'accept',
+    revision: plan.revision,
+    source_user_id: source,
+    row_revision: plan.rows[0]!.revision,
+  });
+  expect(accepted.statusCode, accepted.body).toBe(202);
+  const job = accepted.json().jobs[0] as string;
+  await vi.waitFor(() => expect(store.activeJobCount()).toBe(0));
+  const target = servers.users.jellyfin.find((row) => row.Name === name)!;
+  expect(target).toBeTruthy();
+  expect(store.account(name)).toMatchObject({ status: 'uncertain', remote_id: null });
+  const report = await site.inject({ url: '/api/jobs/' + job, headers });
+  expect(report.json().results[0]).toMatchObject({ status: 'failed', can_continue: true });
+  expect(report.body).not.toContain(created.mock.calls[0]![1]);
+  const route = '/api/jobs/' + job + '/continue';
+  const resume = () =>
+    site.inject({ url: route, headers, method: 'POST', payload: { source_user_id: source } });
+  return { ...f, roles, name, job, source, target, created, reset, route, resume };
+}
+
+it('checks a lost creation and continues the exact history once without resetting a password', async () => {
+  const f = await interruptedCreation();
+  expect(
+    (await f.site.inject({ url: f.route, method: 'POST', payload: { source_user_id: f.source } }))
+      .statusCode,
+  ).toBeGreaterThanOrEqual(400);
+  expect(
+    (
+      await f.site.inject({
+        url: f.route,
+        method: 'POST',
+        headers: { cookie: f.headers.cookie },
+        payload: { source_user_id: f.source },
+      })
+    ).statusCode,
+  ).toBe(403);
+  const accepted = await f.resume();
+  expect(accepted.statusCode, accepted.body).toBe(202);
+  const next = accepted.json().id;
+  expect(accepted.json().follow_up_job_id).toBe(f.job);
+  await vi.waitFor(() => expect(f.store.activeJobCount()).toBe(0));
+  const final = f.store.job(next)!;
+  expect(final.results[0]).toMatchObject({
+    source_user_id: f.source,
+    target_user_id: f.target.Id,
+    status: 'completed',
+  });
+  expect(f.servers.played[f.target.Id]).toEqual(new Set(['1']));
+  expect(f.servers.userData[f.target.Id]?.['2']?.IsFavorite).toBe(true);
+  expect(f.created).toHaveBeenCalledOnce();
+  expect(f.reset).not.toHaveBeenCalled();
+  expect(f.store.takeCredentials(f.job)).toEqual([]);
+  expect(f.store.takeCredentials(next)[0]?.password).toBe(f.created.mock.calls[0]![1]);
+  const replay = await f.resume();
+  expect(replay.json().id).toBe(next);
+  expect(f.store.jobs()).toHaveLength(2);
+});
+
+it('retains the mapped destination, scope and encrypted creation journal across a restart', async () => {
+  const f = await interruptedCreation('mapped');
+  expect(f.service.clearJobHistory([f.job]).skipped[0]?.reason).toBe('recovery_required');
+  await f.site.close();
+  const next = await f.start();
+  const accepted = await next.site.inject({
+    url: f.route,
+    headers: next.headers,
+    method: 'POST',
+    payload: { source_user_id: f.source },
+  });
+  expect(accepted.statusCode, accepted.body).toBe(202);
+  await vi.waitFor(() => expect(next.store.activeJobCount()).toBe(0));
+  expect(next.store.job(accepted.json().id)).toMatchObject({
+    migration_scope: 'played_favorites',
+    results: [{ status: 'completed', username: 'custom.04', target_user_id: f.target.Id }],
+  });
+  expect(next.service.mappings.getForSource(f.source, next.store.settings())?.target_user_id).toBe(
+    f.target.Id,
+  );
+  expect(f.reset).not.toHaveBeenCalled();
+});
+
+it('shares a concurrent continuation proof and admits the account once', async () => {
+  const f = await interruptedCreation();
+  const original = DemoClient.prototype.verifyCreatedAccount;
+  const proof = vi
+    .spyOn(DemoClient.prototype, 'verifyCreatedAccount')
+    .mockImplementation(async function (this: DemoClient, ...args) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return original.apply(this, args);
+    });
+  const [left, right] = await Promise.all([f.resume(), f.resume()]);
+  expect(left.statusCode, left.body).toBe(202);
+  expect(right.statusCode, right.body).toBe(202);
+  expect(left.json().id).toBe(right.json().id);
+  expect(proof).toHaveBeenCalledOnce();
+  expect(f.store.jobCount()).toBe(2);
+  await vi.waitFor(() => expect(f.store.activeJobCount()).toBe(0));
+});
+
+it('rejects continuation when the verified MEE6 owner loses the paid role', async () => {
+  const f = await interruptedCreation('linked');
+  f.roles.pop();
+  const denied = await f.resume();
+  expect(denied.statusCode, denied.body).toBe(400);
+  expect(f.store.jobCount()).toBe(1);
+  expect(f.reset).not.toHaveBeenCalled();
+  expect(f.store.links()).toEqual([]);
+  f.roles.push('310003');
+  const ready = await f.resume();
+  expect(ready.statusCode, ready.body).toBe(202);
+  await vi.waitFor(() => expect(f.store.activeJobCount()).toBe(0));
+  expect(f.store.link('111111111111111111')?.remote_id).toBe(f.target.Id);
+  expect(f.store.job(ready.json().id)?.results[0]?.status).toBe('completed');
+});
+
+it('requires the submitting administrator session through the final read', async () => {
+  const f = await interruptedCreation();
+  vi.spyOn(DemoClient.prototype, 'verifyCreatedAccount').mockImplementationOnce(async () => {
+    await f.site.inject({ method: 'POST', url: '/api/logout', headers: f.headers });
+    return true;
+  });
+  const response = await f.resume();
+  expect(response.statusCode, response.body).toBe(401);
+  expect(f.store.jobCount()).toBe(1);
+  expect(f.reset).not.toHaveBeenCalled();
+});
+
+it.each([
+  'replacement',
+  'new password',
+  'protected',
+  'renamed source',
+  'expired password',
+  'different creation',
+  'legacy',
+  'competing owner',
+])('holds a lost create when proof fails for %s', async (change) => {
+  const f = await interruptedCreation();
+  if (change === 'replacement') f.target.Id = 'different-account';
+  if (change === 'new password')
+    await new DemoClient(f.servers, 'jellyfin').setPassword(f.target.Id, 'new-synthetic-value');
+  f.reset.mockClear();
+  if (change === 'protected') f.target.Policy!.IsAdministrator = true;
+  if (change === 'renamed source') f.servers.users.emby[0]!.Name = 'another-name';
+  if (change === 'expired password') f.store.db.exec('UPDATE accounts SET expires=0');
+  if (change === 'different creation')
+    f.store.saveAccount(f.name, null, 'uncertain', 'other-synthetic-value');
+  if (change === 'legacy') f.store.db.exec('DELETE FROM pending_migration_creations');
+  if (change === 'competing owner')
+    f.store.saveLink('222222222222222222', f.name, f.target.Id, false, 1);
+  const result = await f.resume();
+  expect(result.statusCode, result.body).toBe(400);
+  expect(result.body).not.toContain(f.created.mock.calls[0]![1]);
+  expect(f.store.jobs()).toHaveLength(1);
+  expect(f.created).toHaveBeenCalledOnce();
+  expect(f.reset).not.toHaveBeenCalled();
+  if (change !== 'competing owner') expect(f.store.links()).toEqual([]);
+  expect(f.store.takeCredentials(f.job)).toEqual([]);
+  expect(f.servers.played[f.target.Id]).toBeUndefined();
+});
 
 it('binds a unique case-only Jellyfin name to the exact reviewed ID through bulk execution', async () => {
   const { service, servers, read, submit, store } = await fixture();

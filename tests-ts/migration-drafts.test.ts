@@ -207,6 +207,7 @@ it('requires fresh session-owned evidence and rejects writes against changed bin
     ...input,
     preview_id: await other.preview(),
     revision: original.draft.revision,
+    replace_selection: true,
   });
   expect(changed.statusCode).toBe(409);
   expect((await first.read()).json()).toEqual(original);
@@ -366,4 +367,36 @@ it('keeps ready decisions beyond ten minutes until the administrator leaves or c
   tasks.cancelOwner('session');
   expect(tasks.get('session', 'context', preview.id)).toBeUndefined();
   tasks.close();
+});
+
+it('atomically replaces a different selection without transferring its choices or overwriting another tab', async () => {
+  const { session } = await fixture();
+  const first = await session();
+  const peer = await session();
+  const input = { preview_id: await first.preview(), revision: null, choices };
+  const original = (await first.save(input)).json().draft;
+  const replacement = {
+    preview_id: await first.preview(['e-alex']),
+    replace_selection: true,
+    revision: original.revision,
+    choices: { 'e-alex': { slot: 1 } },
+  };
+  const changed = (
+    await peer.save({
+      ...input,
+      preview_id: await peer.preview(),
+      revision: original.revision,
+      choices: { 'e-alex': { slot: 3 } },
+    })
+  ).json().draft;
+  expect((await first.save(replacement)).statusCode).toBe(409);
+  expect((await first.read()).json().draft).toEqual(changed);
+  const fresh = { ...replacement, revision: changed.revision };
+  const response = await first.save(fresh);
+  expect(response.statusCode, response.body).toBe(200);
+  expect(response.json().draft.users).toHaveLength(1);
+  expect(response.json().draft.choices).toEqual({ 'e-alex': { slot: 1 } });
+  expect((await first.save(fresh)).json()).toEqual(response.json());
+  expect((await peer.discard(changed.revision)).statusCode).toBe(409);
+  expect(app!.jellyport.store.jobCount()).toBe(0);
 });

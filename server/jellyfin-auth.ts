@@ -286,6 +286,47 @@ export class JellyfinAuthClient implements JellyfinAuthentication {
     }
   }
 
+  // A lost create response supplies no target ID. Establish continuity with
+  // the one generated secret held in the encrypted create journal. This is
+  // separate from administrator login and never returns a member session.
+  async verifyCreatedAccount(
+    baseUrl: string,
+    serverId: string,
+    userId: string,
+    username: string,
+    generated: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (!identifier(serverId) || !identifier(userId) || !identifier(username) || !generated)
+      return false;
+    const info = await this.request(baseUrl, 'GET', 'System/Info/Public', { signal });
+    if (!isObject(info) || info.Id !== serverId) return false;
+    const result = await this.request(baseUrl, 'POST', 'Users/AuthenticateByName', {
+      signal,
+      deviceId: `${this.devicePrefix}-${randomUUID()}`,
+      body: { Username: username, Pw: generated },
+    });
+    if (!isObject(result) || !token(result.AccessToken)) return false;
+    const accessToken = result.AccessToken;
+    const matches = (user: unknown) =>
+      isObject(user) &&
+      user.Id === userId &&
+      user.Name === username &&
+      (user.ServerId === undefined || user.ServerId === serverId) &&
+      isObject(user.Policy) &&
+      user.Policy.IsAdministrator === false &&
+      user.Policy.IsDisabled === false;
+    try {
+      return (
+        result.ServerId === serverId &&
+        matches(result.User) &&
+        matches(await this.request(baseUrl, 'GET', 'Users/Me', { accessToken, signal }))
+      );
+    } finally {
+      await this.signOut(baseUrl, accessToken);
+    }
+  }
+
   async authenticate(
     baseUrl: string,
     username: string,

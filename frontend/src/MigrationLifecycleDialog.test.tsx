@@ -125,6 +125,12 @@ it('scopes bulk cutover to migrated rows across filters, holds reviewed revision
     />,
   );
   click('Cut over to Jellyfin (2)');
+  expect(post).not.toHaveBeenCalled();
+  expect(dialog.getByText('alex, sam')).toBeTruthy();
+  click('Cancel');
+  expect(post).not.toHaveBeenCalled();
+  click('Cut over to Jellyfin (2)');
+  click('Confirm cutover (2)');
   expect(await dialog.findByText('The account pair changed.')).toBeTruthy();
   expect(post).toHaveBeenCalledWith({
     action: 'cutover',
@@ -134,6 +140,7 @@ it('scopes bulk cutover to migrated rows across filters, holds reviewed revision
     ],
   });
   expect(props.queued).toHaveBeenCalledOnce();
+  expect(props.select).toHaveBeenCalledWith(new Set());
   click('Open report');
   expect(props.openJob).toHaveBeenCalledWith('exact-job');
   expect(screen.queryByRole('dialog')).toBeNull();
@@ -150,7 +157,7 @@ it.each([
       user('sam', { state, cutover_pending, cutover_error: 'Access not confirmed.' }),
     ]);
     expect(screen.getByText('Access not confirmed.')).toBeTruthy();
-    click('Sync & cutover for sam');
+    click(state === 'cut_over' && !cutover_pending ? 'Undo for sam' : 'Sync & cutover for sam');
     const dialog = within(screen.getByRole('dialog'));
     expect(dialog.getAllByRole('button').map((button) => button.textContent)).toEqual([
       '',
@@ -188,4 +195,59 @@ it('locks an in-flight cutover, refreshes after a lost response and never resubm
   expect(post).toHaveBeenCalledOnce();
   expect(props.refreshRoster).toHaveBeenCalledOnce();
   expect(props.queued).toHaveBeenCalledOnce();
+});
+
+it('clears a completed bulk selection after enabling sync even when search hides part of it', async () => {
+  const { props, post } = fixture([user('alex'), user('river')], true, 'alex');
+  click('Sync & cutover (2)');
+  click('Enable daily sync (2)');
+  await screen.findByText('Applied');
+  expect(post).toHaveBeenCalledWith({
+    action: 'enable',
+    users: [
+      { id: 'source-alex', revision: 'revision-alex' },
+      { id: 'source-river', revision: 'revision-river' },
+    ],
+  });
+  expect(props.select).toHaveBeenCalledWith(new Set());
+});
+
+it('offers cutover and undo in the same dialog only after the exact job has settled at a new revision', async () => {
+  const { props, post, rerender } = fixture([user('river')]);
+  post
+    .mockResolvedValueOnce({ results: [{ id: 'source-river', job_id: 'sync' }] })
+    .mockResolvedValueOnce({ results: [{ id: 'source-river', job_id: 'cut' }] });
+  const refresh = (value: Partial<MigrationLifecycle>) =>
+    rerender(
+      <MigratePage
+        {...props}
+        users={{ emby: [user('river', { last_outcome: 'completed', ...value })], jellyfin: [] }}
+      />,
+    );
+  click('Sync & cutover for river');
+  click('Sync now');
+  await screen.findByText('Sync queued');
+  refresh({ last_job_id: 'other', revision: 'other' });
+  expect(screen.queryByRole('button', { name: 'Cut over to Jellyfin' })).toBeNull();
+  refresh({ last_job_id: 'sync', revision: 'verified' });
+  click('Cut over to Jellyfin');
+  await screen.findByText('Sync queued');
+  expect(post).toHaveBeenLastCalledWith({
+    action: 'cutover',
+    users: [{ id: 'source-river', revision: 'verified' }],
+  });
+  refresh({
+    state: 'cut_over',
+    last_job_id: 'cut',
+    pending_cutover_sync: true,
+    revision: 'notifying',
+  });
+  expect(screen.queryByRole('button', { name: 'Re-enable Emby' })).toBeNull();
+  refresh({ state: 'cut_over', last_job_id: 'cut', revision: 'final' });
+  click('Re-enable Emby');
+  await screen.findByText('Applied');
+  expect(post).toHaveBeenLastCalledWith({
+    action: 'undo',
+    users: [{ id: 'source-river', revision: 'final' }],
+  });
 });

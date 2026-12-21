@@ -350,7 +350,7 @@ export function MigratePage({
     void refreshRoster?.();
     plan.reload();
   }
-  const [syncUsers, setSyncUsers] = useState<MediaUser[]>();
+  const [syncUsers, setSyncUsers] = useState<{users:MediaUser[];bulk:boolean}>();
   const checked = users.emby.filter((user) => selected.has(user.Id));
   const plan = useMigrationPlan(
     api,
@@ -397,7 +397,9 @@ export function MigratePage({
       {api && syncUsers && (
         <MigrationLifecycleDialog
           api={api}
-          users={syncUsers}
+          users={syncUsers.users}
+          currentUsers={users.emby}
+          applied={syncUsers.bulk?()=>select(new Set()):undefined}
           close={() => setSyncUsers(undefined)}
           disabled={disabled}
           openJob={openJob}
@@ -584,7 +586,7 @@ export function MigratePage({
                       type="button"
                       className="btn btn-quiet"
                       disabled={disabled || checked.length > 100}
-                      onClick={() => setSyncUsers(checked)}
+                      onClick={() => setSyncUsers({users:checked,bulk:true})}
                     >
                       Sync &amp; cutover ({checked.length})
                     </button>
@@ -620,6 +622,7 @@ export function MigratePage({
                     <tbody>
                       {pagination.items.map((user) => {
                         const proposal = plan.rows?.get(user.Id);
+                        const undo=user.migration?.state==='cut_over' && !user.migration.cutover_pending;
                         return (
                           <tr key={user.Id}>
                             <td className="check-col">
@@ -671,10 +674,10 @@ export function MigratePage({
                                   type="button"
                                   className="text-button"
                                   disabled={disabled}
-                                  aria-label={`Sync & cutover for ${user.Name}`}
-                                  onClick={() => setSyncUsers([user])}
+                                  aria-label={`${undo?'Undo':'Sync & cutover'} for ${user.Name}`}
+                                  onClick={() => setSyncUsers({users:[user],bulk:false})}
                                 >
-                                  Sync &amp; cutover
+                                  {undo?'Undo':'Sync & cutover'}
                                 </button>
                               )}
                             </td>

@@ -55,6 +55,11 @@ export interface Account {
   password: Uint8Array | null;
   expires: number | null;
 }
+export interface PendingMigrationCreation {
+  job_id: string;
+  request: JobRequest;
+  context: string;
+}
 export interface AccountIdentityBinding {
   server_url: string;
   server_id: string;
@@ -231,6 +236,7 @@ export class Store {
       CREATE TRIGGER IF NOT EXISTS job_retention_delete AFTER DELETE ON jobs BEGIN DELETE FROM job_retention WHERE job_id=OLD.id; END;
       CREATE TABLE IF NOT EXISTS job_retention_config (id INTEGER PRIMARY KEY CHECK(id=1),days INTEGER NOT NULL CHECK(typeof(days)='integer' AND days BETWEEN 0 AND 3650));
       CREATE TABLE IF NOT EXISTS accounts (name_key TEXT PRIMARY KEY, username TEXT NOT NULL, remote_id TEXT, status TEXT NOT NULL, password BLOB, expires REAL);
+      CREATE TABLE IF NOT EXISTS pending_migration_creations (name_key TEXT PRIMARY KEY, encrypted BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS credentials (job_id TEXT NOT NULL, username TEXT NOT NULL, encrypted BLOB NOT NULL, expires REAL NOT NULL, reveal_session TEXT, PRIMARY KEY (job_id,username));
       CREATE TABLE IF NOT EXISTS bot_message_history (id TEXT PRIMARY KEY, job_id TEXT NOT NULL, created_ms REAL NOT NULL, status TEXT NOT NULL, encrypted BLOB NOT NULL);
       CREATE INDEX IF NOT EXISTS bot_message_history_job ON bot_message_history(job_id,created_ms);
@@ -352,6 +358,7 @@ export class Store {
         .prepare(
           `SELECT 1 FROM settings
       UNION ALL SELECT 1 FROM jobs UNION ALL SELECT 1 FROM accounts
+      UNION ALL SELECT 1 FROM pending_migration_creations
       UNION ALL SELECT 1 FROM credentials UNION ALL SELECT 1 FROM links
       UNION ALL SELECT 1 FROM subscriptions UNION ALL SELECT 1 FROM job_queue
       UNION ALL SELECT 1 FROM household_access_history
@@ -1297,6 +1304,7 @@ export class Store {
     remoteId: string | null,
     status: string,
     password?: string | null,
+    creation?: PendingMigrationCreation,
   ): void {
     this.db.exec('SAVEPOINT jellyport_save_account');
     try {
@@ -1311,6 +1319,16 @@ export class Store {
           password ? Date.now() / 1000 + 86400 : null,
         );
       this.saveAccountIdentityBinding('account', nameKey(username), remoteId, username);
+      // Only the exact journal written before a migration's create request can
+      // authorize a continuation. Every later account write retires that proof.
+      if (creation && status === 'uncertain' && !remoteId && password)
+        this.db
+          .prepare('INSERT OR REPLACE INTO pending_migration_creations VALUES(?,?)')
+          .run(nameKey(username), this.encrypt(creation));
+      else
+        this.db
+          .prepare('DELETE FROM pending_migration_creations WHERE name_key=?')
+          .run(nameKey(username));
       this.db.exec('RELEASE jellyport_save_account');
     } catch (error) {
       this.db.exec('ROLLBACK TO jellyport_save_account; RELEASE jellyport_save_account');
@@ -1321,6 +1339,27 @@ export class Store {
     return account.password && (account.expires ?? 0) > Date.now() / 1000
       ? this.decrypt<string>(account.password)
       : null;
+  }
+  pendingMigrationCreation(username: string): PendingMigrationCreation | null {
+    const row = this.db
+      .prepare(
+        `SELECT p.encrypted FROM pending_migration_creations AS p
+      JOIN accounts AS a USING(name_key)
+      WHERE a.name_key=? AND a.username=? AND a.remote_id IS NULL AND a.status='uncertain'
+      AND a.password IS NOT NULL AND a.expires>?`,
+      )
+      .get(nameKey(username), username, Date.now() / 1000);
+    return row ? this.decrypt<PendingMigrationCreation>(row.encrypted as Uint8Array) : null;
+  }
+  transferPendingCreation(username: string, previous: PendingMigrationCreation, jobId: string) {
+    if (
+      !this.db.isTransaction ||
+      !isDeepStrictEqual(previous, this.pendingMigrationCreation(username))
+    )
+      throw new Error('Creation changed before continuation.');
+    this.db
+      .prepare('UPDATE pending_migration_creations SET encrypted=? WHERE name_key=?')
+      .run(this.encrypt({ ...previous, job_id: jobId }), nameKey(username));
   }
   saveCredentials(
     jobId: string,
@@ -1371,6 +1410,21 @@ export class Store {
       .prepare('INSERT OR REPLACE INTO bot_message_history VALUES (?,?,?,?,?)')
       .run(message.id, jobId, timestamp, message.status, this.encrypt(message));
   }
+  // Keep the encrypted attempt for the report. Remove the retried refusal
+  // from the inbox index only when its replacement is durably journaled.
+  beginRedelivery(jobId: string, previous: string, pending: BotMessageHistory) {
+    this.transaction(() => {
+      if (
+        !this.db
+          .prepare(
+            "UPDATE bot_message_history SET status='retried' WHERE job_id=? AND id=? AND status='failed'",
+          )
+          .run(jobId, previous).changes
+      )
+        throw new Error('This message was already retried.');
+      this.saveBotMessage(jobId, pending);
+    });
+  }
   botMessages(jobId: string): BotMessageHistory[] {
     return this.db
       .prepare(
@@ -1391,6 +1445,24 @@ export class Store {
           'DELETE FROM bot_message_history WHERE id IN (SELECT id FROM bot_message_history WHERE created_ms<=? LIMIT 500)',
         )
         .run(Date.now() - days * 86400_000);
+  }
+  unclaimedCredentialNames(jobId: string) {
+    return new Set(
+      this.db
+        .prepare(
+          'SELECT username FROM credentials WHERE job_id=? AND expires>? AND reveal_session IS NULL',
+        )
+        .all(jobId, Date.now() / 1000)
+        .map((r) => String(r.username)),
+    );
+  }
+  deliveryCredential(jobId: string, username: string) {
+    const row = this.db
+      .prepare(
+        'SELECT encrypted FROM credentials WHERE job_id=? AND username=? AND expires>? AND reveal_session IS NULL',
+      )
+      .get(jobId, username, Date.now() / 1000);
+    return row ? this.decrypt<Credentials>(row.encrypted as Uint8Array) : undefined;
   }
   deleteCredentials(jobId: string, username: string): void {
     this.db.prepare('DELETE FROM credentials WHERE job_id=? AND username=?').run(jobId, username);
@@ -1699,6 +1771,13 @@ export class Store {
     const time = Date.now() / 1000;
     this.transaction(() => {
       this.db.prepare('DELETE FROM credentials WHERE expires<=?').run(time);
+      this.db
+        .prepare(
+          `DELETE FROM pending_migration_creations WHERE NOT EXISTS (
+        SELECT 1 FROM accounts WHERE accounts.name_key=pending_migration_creations.name_key AND accounts.expires>?
+      )`,
+        )
+        .run(time);
       this.db.prepare('UPDATE accounts SET password=NULL,expires=NULL WHERE expires<=?').run(time);
     });
     this.pruneBotMessages();

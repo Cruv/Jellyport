@@ -77,7 +77,7 @@ function verifiedExecution(result: OutcomeResult): boolean {
     proof.execution !== 'verified' ||
     !count(proof.unresolved_source_history) ||
     result.error ||
-    result.delivery_error ||
+    (!proof.separate_delivery && result.delivery_error) ||
     result.warnings?.length
   )
     return false;
@@ -86,6 +86,7 @@ function verifiedExecution(result: OutcomeResult): boolean {
       ? result.discord_delivery?.status
       : result.discord_delivery;
   if (
+    !proof.separate_delivery &&
     delivery !== undefined &&
     !['not_requested', 'sent', 'skipped_existing_account'].includes(delivery)
   )

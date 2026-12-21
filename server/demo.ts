@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { MediaError } from './errors.js';
 import { caseFold } from './matching.js';
 import { hasMigrationState, type MigrationScope } from './migration.js';
@@ -16,6 +16,7 @@ import type {
 
 /** Isolated simulated servers for local preview; never contacts real services. */
 export class DemoServers {
+  readonly generatedCredentials = new Map<string, string>();
   userData: Record<string, Record<string, MediaUserDataPatch>> = {};
   playlists: Record<string, Array<MediaPlaylist & { items: string[] }>> = {};
   images: Record<string, MediaUserImage> = {};
@@ -129,7 +130,7 @@ export class DemoClient implements MediaAPI {
       };
     return values;
   }
-  async createUser(name: string, _password: string): Promise<MediaUser> {
+  async createUser(name: string, password: string): Promise<MediaUser> {
     if (this.servers.users[this.kind].some((user) => caseFold(user.Name) === caseFold(name)))
       throw new MediaError('Demo username already exists.');
     const user = {
@@ -139,10 +140,28 @@ export class DemoClient implements MediaAPI {
       Configuration: {},
     };
     this.servers.users[this.kind].push(user);
+    this.servers.generatedCredentials.set(
+      user.Id,
+      createHash('sha256').update(password).digest('hex'),
+    );
     return structuredClone(user);
+  }
+  async verifyCreatedAccount(
+    serverId: string,
+    userId: string,
+    username: string,
+    generated: string,
+  ) {
+    return (
+      (await this.systemInfo()).Id === serverId &&
+      this.findUser(userId).Name === username &&
+      this.servers.generatedCredentials.get(userId) ===
+        createHash('sha256').update(generated).digest('hex')
+    );
   }
   async setPassword(id: string, _password: string): Promise<void> {
     this.findUser(id);
+    this.servers.generatedCredentials.delete(id);
   }
   async setPolicy(id: string, policy: JsonObject): Promise<void> {
     this.findUser(id).Policy = structuredClone(policy);

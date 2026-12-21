@@ -277,6 +277,7 @@ beforeEach(() => {
         let data: unknown;
         if (url.pathname === '/api/jobs/live') {
           data = {
+            cutover: responses['/api/jobs/live/cutover'],
             active: active.slice(0, 12),
             active_count: active.length,
             recent: all.slice(0, 6),
@@ -959,6 +960,16 @@ describe('React account safeguards', () => {
     await tick([quick, ...completed]);
     await tick([quick, ...completed]);
     expect(calls('/api/users')).toBe(before + 3);
+    // Final access changes and the private notice happen after the report finishes.
+    responses['/api/jobs/live/cutover'] = { pending: true, revision: 0 };
+    await tick([quick, ...completed]);
+    expect(calls('/api/users')).toBe(before + 3);
+    responses['/api/users'] = roster('cut_over');
+    responses['/api/jobs/live/cutover'] = { pending: false, revision: 1 };
+    await tick([quick, ...completed]);
+    await tick([quick, ...completed]);
+    expect(calls('/api/users')).toBe(before + 4);
+    expect(screen.getByText('Cut over')).toBeTruthy();
     expect(screen.getByRole('checkbox', { name: 'Select sam' })).toHaveProperty('checked', true);
   });
 
@@ -3702,6 +3713,62 @@ describe('React account safeguards', () => {
     expect(ui.queryByText('Review user mappings')).toBeNull();
     expect(ui.getByRole('button', { name: 'Review remaining accounts' })).toBeTruthy();
     expect(ui.getByText('Synthetic source-history diagnostic.').className).toBe('info-block');
+  });
+
+  it('F-8 ranks two refused messages first in 89 verified outcomes and resends only the selected one', async () => {
+    const failed = verifiedHistoryMigration();
+    const original = failed.results![0]!;
+    failed.results = Array.from({ length: 89 }, (_, i) => ({
+      ...original,
+      username: 'account' + i,
+      source_user_id: 'source' + i,
+      created: true,
+      discord_delivery: i >= 87 ? 'failed' : 'sent',
+      can_resend: i >= 87,
+      migration_outcome: { ...original.migration_outcome!, separate_delivery: true },
+    }));
+    responses['/api/jobs/job-1'] = failed;
+    responses['/api/jobs/job-1/resend'] = { id: 'job-1' };
+    const modal = await openJob();
+    const ui = within(modal);
+    expect(ui.queryByText('Needs review')).toBeNull();
+    expect(ui.getByText('87 done · 2 to resend')).toBeTruthy();
+    const actions = ui.getAllByRole('button', { name: 'Resend private message' });
+    expect(actions).toHaveLength(2);
+    expect(modal.querySelector('.job-result h3')?.textContent).toBe('account87');
+    fireEvent.click(actions[1]!);
+    await waitFor(() => expect(requests.filter((r) => r.path.endsWith('/resend'))).toHaveLength(1));
+    expect(
+      JSON.parse(String(requests.find((r) => r.path.endsWith('/resend'))!.options?.body)),
+    ).toEqual({ username: 'account88' });
+    expect(requests.some((r) => r.path === '/api/migrations')).toBe(false);
+  });
+  it('F-6 uses the retained source to open the continued operation without retyping', async () => {
+    responses['/api/jobs/job-1'] = {
+      ...job,
+      kind: 'migrate',
+      status: 'failed',
+      migration_scope: 'played_favorites',
+      results: [
+        {
+          username: 'alex',
+          source_user_id: 'first-source',
+          status: 'failed',
+          can_continue: true,
+          error: 'Uncertain',
+        },
+      ],
+      migration_actions: { reviewable: false, reselect: false, recover: ['alex'] },
+    };
+    responses['/api/jobs/job-1/continue'] = { ...verifiedHistoryMigration(), id: 'continued' };
+    const ui = within(await openJob());
+    expect(ui.queryByText('Inspect interrupted creation')).toBeNull();
+    fireEvent.click(ui.getByRole('button', { name: 'Check and continue' }));
+    await waitFor(() => expect(requests.some((r) => r.path.endsWith('/continue'))).toBe(true));
+    expect(
+      JSON.parse(String(requests.find((r) => r.path.endsWith('/continue'))!.options?.body)),
+    ).toEqual({ source_user_id: 'first-source' });
+    await screen.findByText('Synthetic source-history diagnostic.');
   });
 
   it('routes an interrupted creation to recovery instead of repeating a migration', async () => {

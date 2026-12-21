@@ -8,6 +8,7 @@ import {
   type OnboardingRequest,
   type OnboardingDelivery,
 } from './role-onboarding.js';
+import { finishCutover } from './lifecycle-actions.js';
 import {
   assertMigrationSource,
   migrationSourceScope,
@@ -16,6 +17,7 @@ import {
   verifiedRosters,
 } from './media-server-identity.js';
 import { migrationAccess } from './migration-entitlement.js';
+import { assertCatchUpOwner } from './catch-up.js';
 import {
   carryMigrationFamily,
   confirmMigrationSuggestions,
@@ -40,6 +42,7 @@ import {
 } from './bot-messages.js';
 import { finishJob } from './job-recovery.js';
 import { MediaError, ServiceError, StripePriceReviewRequired } from './errors.js';
+import { releaseCutover } from './cutover.js';
 import {
   caseFold,
   createMatcher,
@@ -82,7 +85,8 @@ import {
 } from './media.js';
 import type { MigrationSubmission, Store } from './store.js';
 import type { MediaServerObservation, Settings } from './types.js';
-import type { DiscordMemberSearchResult } from './discord-members.js';
+import type { BotAdapter } from './bot-adapter.js';
+export type { BotAdapter } from './bot-adapter.js';
 import { AccountRoles, type AccountRole, type RoleAssignment } from './account-roles.js';
 import { mergeRoleSection, type RoleSection } from './role-parameters.js';
 import {
@@ -145,7 +149,6 @@ import type {
   StripeMigrationMembershipReview,
 } from './stripe-integration.js';
 import { automaticAccountNameCandidates, parseAccountUsername } from './account-naming.js';
-import type { IdentityRoster } from './identity-review-types.js';
 import {
   JOB_RETENTION_INTERVAL_SECONDS,
   JOB_RETENTION_BATCH_LIMIT,
@@ -173,6 +176,7 @@ export interface JobRequest {
   clone_source?: ReviewedCloneSource;
   clone_profile?: { family: boolean; owner_name: string; notes: string };
   history_only_target?: ReviewedHistoryTarget;
+  catch_up?: string;
   source_snapshot_id?: string;
   migration_scope?: MigrationScope;
   username?: string;
@@ -444,49 +448,6 @@ export interface SubscriptionInput {
   detail?: string | null;
   emitted_at?: string | null;
 }
-export interface BotAdapter {
-  onboardingRoles?(): Promise<{ guild_id: string; roles: Array<{ id: string; name: string }> }>;
-  onboardingMember?(id: string): Promise<{ id: string; username: string; roles: string[] }>;
-  status(): Record<string, unknown>;
-  authority?(): string;
-  recipientIdentity(
-    id: string,
-    requireMembership?: boolean,
-  ): Promise<{ id?: string; username: string; joined_at?: string }>;
-  validateRecipient(id: string, requireMembership?: boolean): Promise<unknown>;
-  sendCredentials(
-    id: string,
-    username: string,
-    password: string,
-    url: string,
-    requireMembership?: boolean,
-    message?: string,
-    onboarding?: OnboardingDelivery,
-  ): Promise<BotMessageReceipt | void>;
-  listTagRoles?(): Promise<{
-    roles: Array<{ id: string; name: string; manageable: boolean }>;
-    can_manage_roles: boolean;
-  }>;
-  memberTagState?(id: string): Promise<{ id: string; username: string; roles: string[] } | null>;
-  updateTagRoles?(id: string, add: string[], remove: string[], guard?: () => void): Promise<void>;
-  listSubscriberRoles?(): Promise<{
-    roles: Array<{ id: string; name: string; manageable: boolean }>;
-    can_manage_roles: boolean;
-  }>;
-  removeSubscriberRole?(
-    id: string,
-    roleId: string,
-    allowedRoleIds: string[],
-    guard: () => void,
-  ): Promise<void>;
-  membershipActive(id: string): Promise<boolean | null>;
-  activeMemberPage?(after?: string): Promise<{
-    members: Array<{ id: string; username: string }>;
-    next?: string;
-  } | null>;
-  searchMembers?(query: string): Promise<DiscordMemberSearchResult>;
-  listIdentityMembers?(): Promise<IdentityRoster>;
-}
 export interface ServiceOptions {
   clientFactory?: ClientFactory;
   demo?: boolean;
@@ -512,6 +473,7 @@ interface ProvisioningDefaults extends MediaUser {
   accountRole?: AccountRole;
 }
 interface MigrationPreviewOptions {
+  skip_owner_suggestions?: boolean;
   signal?: AbortSignal;
   progress?: (processed: number, total: number) => void;
   migration_scope?: MigrationScope;
@@ -866,7 +828,10 @@ export class Service {
         `Configure the ${kind === 'emby' ? 'Emby' : 'Jellyfin'} server URL and API key in Settings first.`,
       );
   }
-  private async withClient<T>(
+  withAccountMutation<T>(action: () => Promise<T>) {
+    return this.mutationMutex.run(action);
+  }
+  async withClient<T>(
     settings: Settings,
     kind: MediaKind,
     action: (client: MediaAPI) => Promise<T>,
@@ -1520,7 +1485,10 @@ export class Service {
                 target.Policy?.IsAdministrator === true),
             );
             const registeredIdentity =
-              !mapping?.discord_user_id && !historyOnly && registeredOwner
+              !options.skip_owner_suggestions &&
+              !mapping?.discord_user_id &&
+              !historyOnly &&
+              registeredOwner
                 ? await this.bot
                     ?.recipientIdentity(registeredOwner.discord_user_id, false)
                     .catch(() => null)
@@ -1606,12 +1574,9 @@ export class Service {
             options.progress?.(users.length, sourceUserIds.length);
             checkCanceled();
           }
-          const suggestions = await migrationOwnerSuggestions(
-            this,
-            users,
-            settings,
-            options.signal,
-          );
+          const suggestions = options.skip_owner_suggestions
+            ? undefined
+            : await migrationOwnerSuggestions(this, users, settings, options.signal);
           checkCanceled();
           const ownerAssignmentSources: Record<
             string,
@@ -1623,7 +1588,7 @@ export class Service {
               source_username: user.source_username,
               server_id: sourceServerId,
             };
-            const suggestion = suggestions[user.source_user_id];
+            const suggestion = suggestions?.[user.source_user_id];
             if (suggestion) user.suggested_owner = suggestion;
           }
           return {
@@ -2353,7 +2318,7 @@ export class Service {
       });
     });
   }
-  private accountAccessOwner(
+  accountAccessOwner(
     kind: MediaKind,
     serverId: string,
     id: string,
@@ -2397,7 +2362,7 @@ export class Service {
       throw new ServiceError('Account ownership changed or conflicts. Review the linked account.');
     return match;
   }
-  private async accountAccessServer(
+  async accountAccessServer(
     client: MediaAPI,
     kind: MediaKind,
     settings: Settings,
@@ -2417,7 +2382,7 @@ export class Service {
       throw new ServiceError('The media server changed. Review account access again.');
     return info.Id;
   }
-  private householdAccessAllowance(owner: string, settings: Settings) {
+  householdAccessAllowance(owner: string, settings: Settings) {
     const membership = this.memberships.get(owner, settings);
     const tiers = settings.membership_tiers ?? DEFAULT_MEMBERSHIP_TIERS;
     let limit = membership?.account_limit ?? 1;
@@ -2667,6 +2632,8 @@ export class Service {
                   throw new ServiceError('The linked account access changed.');
                 authorize();
                 signal?.throwIfAborted();
+                if (kind === 'emby')
+                  releaseCutover(this.store, current.servers.emby!, user_id, username);
                 if (account.disabled !== input.disabled) {
                   try {
                     await client.setPolicy(user_id, {
@@ -2734,6 +2701,7 @@ export class Service {
         };
         guard(target);
         this.checkStopped();
+        if (input.kind === 'emby') releaseCutover(this.store, server, target.Id, target.Name);
         if (target.Policy!.IsDisabled !== input.disabled)
           await client.setPolicy(target.Id, { ...target.Policy!, IsDisabled: input.disabled });
         const confirmed = await client.user(target.Id);
@@ -4579,6 +4547,7 @@ export class Service {
     followUpJob?: string,
     linkOwnersOnly = false,
     ownerSuggestions: Record<string, MigrationOwnerSuggestion> = {},
+    catchUpProofs?: Record<string, string>,
   ): Promise<Job> {
     admissionGuard?.();
     if (linkOwnersOnly && (reviewedMemberships || householdTargets))
@@ -4868,6 +4837,7 @@ export class Service {
         );
       return {
         migration_scope: scope,
+        ...(catchUpProofs ? { catch_up: catchUpProofs[id] } : {}),
         ...(historyOnly ? { history_only_target: structuredClone(historyOnly) } : {}),
         ...(sourceSnapshotIds ? { source_snapshot_id: sourceSnapshotIds[id] } : {}),
         source_user_id: id,
@@ -5702,6 +5672,10 @@ export class Service {
           ? this.migrationMutex.run(() => this.run(job, requests, settings), controller.signal)
           : this.run(job, requests, settings),
       )
+      .then(async () => {
+        if (!this.stopping && requests.some((r) => r.catch_up))
+          await finishCutover(this, job.id, () => !this.stopping && !controller.signal.aborted);
+      })
       .catch((error: unknown) => {
         if (!controller.signal.aborted) throw error;
       });
@@ -6512,6 +6486,15 @@ export class Service {
   ): Promise<void> {
     const migrationPin = request.migration_destination;
     const sourcePin = request.migration_source;
+    if (
+      request.catch_up &&
+      (!sourcePin ||
+        !migrationPin?.target_user_id ||
+        request.discord_user_id ||
+        request.recover_target_id ||
+        request.role_id)
+    )
+      throw new ServiceError('Sync requires the exact existing accounts and cannot manage access.');
     if (request.source_user_id && !migrationPin)
       throw new ServiceError(
         'This queued account has no reviewed Jellyfin destination. Prepare a new migration review.',
@@ -6583,6 +6566,8 @@ export class Service {
     };
     const guard = () => {
       checkSource();
+      if (request.catch_up && sourcePin)
+        assertCatchUpOwner(this, sourcePin, request.catch_up, job.id);
       if (
         bindsMigrationIdentity &&
         this.mediaOwnerships.scope(this.store.settings()) !== migrationIdentityScope
@@ -7122,38 +7107,43 @@ export class Service {
               'The approved owner’s Jellyfin account slot changed. Prepare a new migration review.',
             );
         }
-        const [target, created, password] = historyOnly
-          ? ([currentTarget!, false, null] as const)
-          : await this.provision(
-              jellyfin,
-              settings,
-              template,
-              username,
-              Boolean(request.source_user_id),
-              request.recover_target_id,
-              mapping,
-              () => {
-                guard();
-                access?.assertCurrent();
-              },
-              pinCreatedTarget,
-              false,
-              Boolean(request.new_subscriber_policy_revision || request.role_onboarding),
-              assertNewSourceBeforeCreate,
-              migrationPin,
-              source ? confirmSourceAtBoundary : undefined,
-              request.role_onboarding
-                ? () =>
-                    requireOnboardingRoles(
-                      this,
-                      request.discord_user_id!,
-                      settings,
-                      request.role_onboarding!.tier,
-                      slot,
-                      guard,
-                    )
-                : undefined,
-            );
+        // A repeat sync must never provision, resume an interrupted password
+        // reset or change ownership, even if the original migration created a user.
+        if (request.catch_up && !historyOnly)
+          await validateLiveDestination(migrationPin!.target_user_id!);
+        const [target, created, password] =
+          historyOnly || request.catch_up
+            ? ([currentTarget!, false, null] as const)
+            : await this.provision(
+                jellyfin,
+                settings,
+                template,
+                username,
+                Boolean(request.source_user_id),
+                request.recover_target_id,
+                mapping,
+                () => {
+                  guard();
+                  access?.assertCurrent();
+                },
+                pinCreatedTarget,
+                false,
+                Boolean(request.new_subscriber_policy_revision || request.role_onboarding),
+                assertNewSourceBeforeCreate,
+                migrationPin,
+                source ? confirmSourceAtBoundary : undefined,
+                request.role_onboarding
+                  ? () =>
+                      requireOnboardingRoles(
+                        this,
+                        request.discord_user_id!,
+                        settings,
+                        request.role_onboarding!.tier,
+                        slot,
+                        guard,
+                      )
+                  : undefined,
+              );
         Object.assign(result, { created, target_user_id: target.Id });
         destinationId = target.Id;
         const publicUrl = settings.jellyfin_public_url || settings.jellyfin_url;
@@ -7171,7 +7161,7 @@ export class Service {
           this.store.saveAccount(username, target.Id, 'ready');
         }
         guard();
-        if (!historyOnly && mapping && !mapping.target_user_id)
+        if (!historyOnly && !request.catch_up && mapping && !mapping.target_user_id)
           mapping = this.mappings.bindTarget(mapping.id, mapping.revision, target.Id, settings);
         // Recheck the stable identity and protection flags after provisioning, before personal data.
         const liveTarget =
@@ -7368,7 +7358,13 @@ export class Service {
               slot,
             );
         }
-        if (source && !historyOnly && request.migration_source && request.migration_destination) {
+        if (
+          source &&
+          !historyOnly &&
+          !request.catch_up &&
+          request.migration_source &&
+          request.migration_destination
+        ) {
           guard();
           carryMigrationFamily(this, settings, source.user.Id, target.Id);
         }

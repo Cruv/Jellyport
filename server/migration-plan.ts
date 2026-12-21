@@ -446,7 +446,10 @@ function applyChoice(
   const job = lifecycle?.state === 'migrating' ? choice?.job_id : lifecycle?.last_job_id;
   if (job && exists(job)) result.job_id = job;
   const sameOwner = choice?.owner === (row.basis === 'confirmed' ? ownerKey(row) : undefined);
-  if (lifecycle?.state === 'migrating') {
+  if (lifecycle?.pendingCutover || (lifecycle?.cutover && lifecycle.cutover.phase !== 'enabled')) {
+    result.confidence = 'blocked';
+    result.reason = 'Manage Emby access under Sync & cutover.';
+  } else if (lifecycle?.state === 'migrating') {
     if (choice?.decision === 'accepted' && sameOwner) {
       result.decision = 'accepted';
     } else {

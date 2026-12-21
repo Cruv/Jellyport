@@ -28,8 +28,13 @@ export interface SetupConnection {
 }
 export type MigrationLifecycle = Pick<
   import('../../server/household-lifecycle').AccountLifecycle,
-  'state' | 'last_synced_at' | 'coverage' | 'last_outcome'
->;
+  'state' | 'last_synced_at' | 'coverage' | 'last_outcome' | 'catch_up'
+> & {
+  revision?: string;
+  cutover_pending?: 'disabling' | 'enabling';
+  cutover_error?: string;
+  pending_cutover_sync?: boolean;
+};
 export interface MediaUser {
   migration?: MigrationLifecycle;
   Id: string;

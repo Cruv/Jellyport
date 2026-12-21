@@ -1997,6 +1997,49 @@ export class BotManager {
     }
   }
 
+  async sendCutover(
+    owner: string,
+    guildId: string,
+    username: string,
+    publicUrl: string,
+    guard: () => void,
+  ): Promise<void> {
+    const settings = this.settings;
+    if (snowflake(owner) !== owner || guildId !== settings.discord_guild_id)
+      throw new BotError('Review the confirmed Discord owner and server.');
+    const member = await this.fetchMember(owner);
+    if (
+      settings !== this.settings ||
+      member.guild.id !== guildId ||
+      member.id !== owner ||
+      member.user.id !== owner ||
+      member.user.bot !== false ||
+      member.partial ||
+      member.user.partial
+    )
+      throw new BotError('The Discord owner could not be verified for this cutover.');
+    const content = discordCredentialContent(
+      'Your Emby access is now off. Sign in to Jellyfin as ' +
+        username +
+        '.' +
+        (publicUrl ? '\n' + publicUrl : ''),
+    );
+    this.checkActive();
+    guard();
+    try {
+      await this.wait(
+        member.send({
+          content,
+          allowedMentions: { parse: [], repliedUser: false },
+          flags: MessageFlags.SuppressEmbeds,
+        }),
+        20_000,
+      );
+    } catch {
+      throw new BotError('Discord did not confirm the cutover message.');
+    }
+  }
+
   async handleMemberRemove(member: GuildMember | PartialGuildMember): Promise<void> {
     if (
       !this.settings.discord_role_events ||

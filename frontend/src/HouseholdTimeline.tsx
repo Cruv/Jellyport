@@ -44,6 +44,17 @@ export function AccountMigration({ migration }: { migration?: MigrationLifecycle
       {coverage !== null && (
         <small className="section-note">{(coverage * 100).toFixed(1)}% matched</small>
       )}
+      {migration.pending_cutover_sync ? (
+        <small className="section-note">Final sync in progress</small>
+      ) : migration.cutover_pending ? (
+        <small className="section-note">Emby recovery needed</small>
+      ) : (
+        state === 'migrated' &&
+        migration.revision && (
+          <small className="section-note">Daily sync {migration.catch_up ? 'on' : 'paused'}</small>
+        )
+      )}
+      {migration.cutover_error && <small className="section-note">{migration.cutover_error}</small>}
       {warning && <small className="section-note">{warning}</small>}
     </div>
   );

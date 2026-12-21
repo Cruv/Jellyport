@@ -14,6 +14,23 @@ every guide. Implementation establishes behavior, while owner instructions and
 documented safeguards establish policy. Preserve an ambiguous material safeguard
 and record the specific uncertainty instead of silently removing it.
 
+For the onboarding redesign, preserve the following twelve safeguards. A manual
+review is required only where automation cannot preserve them. Remove redundant
+steps and test the resulting behavior, including rejected or interrupted work.
+
+1. Keep administrator authentication, CSRF, origin, hostname and pairing checks. Member actions have no access to admin routes.
+2. Encrypt stored secrets and keep secrets, sessions and operator data out of logs, fixtures and commits.
+3. Add only positive played and favorite flags, preserve newer activity and read back independently.
+4. Skip ambiguous media and never infer media identity from a title.
+5. Require proof for automatic identity links. Keep guesses as proposals until accepted.
+6. Journal uncertain operations and never blindly replay them.
+7. Bind destinations to reviewed IDs or expected absence.
+8. Protect administrators and template accounts.
+9. Keep billing evidence rules. Automation may disable access and must never delete accounts.
+10. Upgrade operating data in place without requiring new links.
+11. Respect the [source workload limits](performance-safety.md).
+12. Obtain separate authorization for production deployments, live migration trials, production load tests and server restarts.
+
 | Area                       | Entrypoints and useful references                                                                                           |
 | -------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | API and lifecycle          | `server/index.ts`, `server/main.ts`, `server/startup.ts`, `server/service.ts`                                               |

@@ -291,8 +291,16 @@ test('verified high matching coverage succeeds while failed writes stay in revie
   await failedRow.getByRole('button', { name: 'View operation details', exact: true }).click();
   const failedDetails = page.getByRole('dialog', { name: 'Migration details', exact: true });
   await expect(
-    failedDetails.getByText('Review this operation before retrying.', { exact: true }),
+    failedDetails.getByText('Review failed history updates', { exact: true }),
   ).toBeVisible();
+  await expect(
+    failedDetails.getByRole('button', { name: 'Select affected Emby accounts' }),
+  ).toBeVisible();
+  await expect(
+    failedDetails.getByRole('button', { name: 'Review remaining accounts' }),
+  ).toHaveCount(0);
+  await expect(failedDetails.getByText('Review user mappings')).toHaveCount(0);
+  await expect(failedDetails.getByText('Check Jellyfin connection')).toHaveCount(0);
   await failedDetails.getByRole('button', { name: 'Close', exact: true }).click();
   await status.selectOption('completed');
   await expect(failedRow).toHaveCount(0);
@@ -307,9 +315,7 @@ test('verified high matching coverage succeeds while failed writes stay in revie
   const details = page.getByRole('dialog', { name: 'Migration details', exact: true });
   await expect(details.getByText('Completed', { exact: true })).toHaveCount(2);
   await expect(details.getByText('Succeeded with warnings', { exact: true })).toHaveCount(0);
-  await expect(
-    details.getByText('Review this operation before retrying.', { exact: true }),
-  ).toHaveCount(0);
+  await expect(details.getByText('Review failed history updates', { exact: true })).toHaveCount(0);
   const coverage = details.getByRole('region', { name: 'Matching coverage', exact: true });
   await expect(coverage).toContainText('96.0% matched');
   await expect(coverage).toContainText('480 of 500 identifiable source items');

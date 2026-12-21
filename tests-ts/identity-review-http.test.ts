@@ -427,7 +427,7 @@ describe('identity review HTTP authorization and validation', () => {
       customers: [
         {
           id: 'cus_Crew0',
-          linked_discord_id: null,
+          linked_discord_id: crew,
           proposed_discord_id: crew,
           active_subscription: true,
           tier_id: 'brigantine',
@@ -449,7 +449,7 @@ describe('identity review HTTP authorization and validation', () => {
           {
             row_id: `discord:${crew}`,
             discord_user_id: crew,
-            stripe_customer_ids: ['cus_Crew0'],
+            stripe_customer_ids: [],
             accounts,
           },
         ],
@@ -467,6 +467,48 @@ describe('identity review HTTP authorization and validation', () => {
     });
     expect(store.jobs()).toEqual([]);
     expect(calls).toEqual([]);
+  });
+
+  it('migrates the paid demo household from one ownership-only submission without changing billing', async () => {
+    const { app, headers, store } = await fixture(true);
+    const { service, stripe } = app.jellyport;
+    const crew = '111111111111111111';
+    const billing = stripe.status();
+    const source_user_ids = ['e-alex', 'e-sam'];
+    const start = await app.inject({
+      method: 'POST',
+      url: '/api/migrations/preview',
+      headers,
+      payload: { source_user_ids },
+    });
+    expect(start.statusCode).toBe(202);
+    const preview_id = start.json().id;
+    await vi.waitFor(async () => {
+      const task = await app.inject({ url: '/api/migrations/preview/' + preview_id, headers });
+      expect(task.json().status).toBe('ready');
+    });
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/migrations',
+      headers,
+      payload: {
+        source_user_ids,
+        preview_id,
+        link_owners_only: true,
+        discord_recipients: { 'e-alex': crew, 'e-sam': crew },
+        membership_slots: { 'e-alex': 1, 'e-sam': 2 },
+      },
+    });
+    expect(response.statusCode).toBe(202);
+    const id = response.json().id;
+    await service.jobTasks.get(id);
+    expect(service.getJob(id).results.map((row) => [row.username, row.discord_delivery])).toEqual([
+      ['alex', 'sent'],
+      ['sam', 'sent'],
+    ]);
+    expect(store.linksForMember(crew).map((link) => link.membership_slot)).toEqual([1, 2]);
+    expect(store.membershipRecords()).toEqual([]);
+    expect(stripe.status()).toEqual(billing);
   });
 
   it('offers exact-name suggestions and a new subscriber without sending credentials off-device', async () => {

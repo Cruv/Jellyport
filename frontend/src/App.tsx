@@ -4,7 +4,13 @@ import { useClientLayout, useVisualViewport } from './client-layout';
 import { navigateWorkspace, useWorkspaceRoute, workspaceRouteHash } from './routing';
 import { WorkspaceDraftProvider } from './workspace-drafts';
 import { WorkspaceNotice, WorkspaceNoticeProvider } from './workspace-notices';
-import { jobOutcome, migrationReport, resultOutcome, MigrationCoverage } from './migration-outcome';
+import {
+  jobOutcome,
+  migrationGuidance,
+  migrationReport,
+  resultOutcome,
+  MigrationCoverage,
+} from './migration-outcome';
 import {
   DEFAULT_CREDENTIAL_MESSAGE_TEMPLATE,
   renderCredentialMessage,
@@ -26,6 +32,12 @@ import AuthScreen from './AuthScreen';
 import ChangelogDialog from './ChangelogDialog';
 import UserMappingsPage from './UserMappingsPage';
 import MigrationPreviewDialog from './MigrationPreviewDialog';
+import {
+  SavedMigrationBanner,
+  sameAccounts,
+  restoredChoices,
+  type SavedMigration,
+} from './migration-draft';
 import AccountRolesPage from './AccountRolesPage';
 import MemberManagementPage from './MemberManagementPage';
 import UserDirectoryPage from './UserDirectoryPage';
@@ -103,7 +115,7 @@ type Dialog =
       kind: 'preview';
       preview: Preview;
       previewId: string;
-      reviewElapsedMs?: number;
+      draft?: SavedMigration;
       followUpJob?: string;
     }
   | { kind: 'job'; job: Job; submissionReceipt?: string }
@@ -1036,6 +1048,7 @@ export default function App() {
     savedSource = useSnapshots,
     scope: 'played_favorites' | 'watched_only' = 'played_favorites',
     followUpJob?: string,
+    draft?: SavedMigration,
   ) {
     if (busyRef.current.has('preview')) return;
     if (!sourceChosen.current && sourceDefaults !== 'ready') {
@@ -1134,10 +1147,30 @@ export default function App() {
           throw new Error(
             'The saved snapshot preview is incomplete. Refresh saved snapshots in Settings or choose live Emby reads.',
           );
+        if (!draft && task.preview.source_server_id) {
+          const result = await api<{ draft: SavedMigration | null }>('/api/migrations/draft', {
+            signal: controller.signal,
+          });
+          if (!active()) return;
+          if (result.draft) draft = result.draft;
+        }
+        if (draft && !sameAccounts(draft, task.preview))
+          throw new Error(
+            'These accounts or settings differ from your saved migration. Resume the original draft or discard it to start again.',
+          );
+        if (draft) {
+          const { choices, reset } = restoredChoices(draft, task.preview);
+          draft = { ...draft, choices };
+          if (reset)
+            notify(
+              'A Discord match changed. The affected account is now unlinked in this draft.',
+              true,
+            );
+        }
         showDialog({
           kind: 'preview',
           previewId: task.id,
-          reviewElapsedMs: task.elapsed_ms,
+          draft,
           followUpJob,
           preview: {
             ...task.preview,
@@ -1208,13 +1241,33 @@ export default function App() {
       await openJob(result.job_id, { submissionReceipt: receipt });
     });
   }
-  function refreshPreview() {
+  function resumeMigration(draft: SavedMigration) {
+    const ids = draft.users.map((user) => user.source_user_id);
+    setSelected(new Set(ids));
+    chooseHistorySource(draft.use_snapshots);
+    preview(ids, draft.use_snapshots, draft.migration_scope, draft.follow_up_job_id, draft);
+  }
+  async function refreshPreview() {
     if (dialog?.kind !== 'preview' || busyRef.current.has('migration')) return;
     const ids = dialog.preview.users.map((user) => user.source_user_id);
     const saved = !!dialog.preview.source_snapshot_ids;
     const scope =
       dialog.preview.migration_scope === 'played_favorites' ? 'played_favorites' : 'watched_only';
     const originalJob = dialog.followUpJob;
+    if (dialog.preview.source_server_id) {
+      const current = dialog;
+      try {
+        const { draft } = await api<{ draft: SavedMigration | null }>('/api/migrations/draft');
+        if (dialogRef.current !== current) return;
+        if (!draft || !sameAccounts(draft, current.preview))
+          throw new Error('This draft changed. Reopen your saved migration.');
+        closeDialog();
+        resumeMigration(draft);
+      } catch (error) {
+        notify(message(error), true);
+      }
+      return;
+    }
     closeDialog();
     setSelected(new Set(ids));
     chooseHistorySource(saved);
@@ -1226,7 +1279,7 @@ export default function App() {
     const values = new FormData(event.currentTarget);
     const recipients: Record<string, string> = {};
     const membershipSlots: Record<string, number> = {};
-    const membershipReviewTokens: Record<string, string> = {};
+
     const accountReviewTokens: Record<string, string> = {};
     const mappingRevisions: Record<string, string | null> = {};
     dialog.preview.users.forEach((user) => {
@@ -1240,8 +1293,6 @@ export default function App() {
           ).trim();
       if (value) {
         recipients[user.source_user_id] = value;
-        const token = String(values.get(`membership-review-${value}`) || '').trim();
-        if (token) membershipReviewTokens[value] = token;
         const locked = !!user.discord_user_id && (!!user.mapping_id || !!user.owner_basis);
         const slot = Number(values.get(`slot-${user.source_user_id}`));
         if (!locked && [1, 2, 3].includes(slot)) membershipSlots[user.source_user_id] = slot;
@@ -1267,9 +1318,7 @@ export default function App() {
             : {}),
           discord_recipients: recipients,
           ...(Object.keys(membershipSlots).length ? { membership_slots: membershipSlots } : {}),
-          ...(Object.keys(membershipReviewTokens).length
-            ? { membership_review_tokens: membershipReviewTokens }
-            : {}),
+          link_owners_only: true,
           ...(Object.keys(accountReviewTokens).length
             ? { account_review_tokens: accountReviewTokens }
             : {}),
@@ -1853,6 +1902,13 @@ export default function App() {
                     </div>
                   )}
                   <WorkspaceNotice />
+                  {page === 'migrate' && !dialog && !previewProgress && (
+                    <SavedMigrationBanner
+                      api={api}
+                      busy={busy.has('preview')}
+                      resume={resumeMigration}
+                    />
+                  )}
                   {page === 'migrate' && previewProgress && (
                     <div className="setup-server preview-progress mb-17" role="status">
                       <span>
@@ -2170,18 +2226,13 @@ function DialogContent({
       result,
       report: migrationReport(result),
     }));
-    const onlyHistoryBlocked =
-      migrationJob &&
-      results.some(({ report }) => report.blocked) &&
-      results.every(
-        ({ result, report }) =>
-          report.blocked || !resultOutcome(result, job.migration_scope).needsReview,
-      );
     const mayHaveCredentials =
       !activeJob(job) &&
       (job.credential_availability
         ? job.credential_availability.available > 0
         : job.results?.some((result) => result.created && result.discord_delivery !== 'sent'));
+    const guidance = migrationJob && migrationGuidance(job, !!mayHaveCredentials);
+    const actions = migrationJob ? job.migration_actions : undefined;
     return (
       <Modal
         title={
@@ -2211,7 +2262,7 @@ function DialogContent({
                 Delete report…
               </button>
             )}
-            {migrationJob && finishedJob(job) && jobOutcome(job).value !== 'completed' && (
+            {finishedJob(job) && actions?.reviewable && (
               <button
                 className="btn btn-quiet"
                 disabled={busy.has('follow-up')}
@@ -2255,46 +2306,49 @@ function DialogContent({
           </Callout>
         )}
         <JobProgressDetails job={job} />
-        {jobOutcome(job).needsReview && !onlyHistoryBlocked && (
-          <Callout warning title="Review this operation before retrying.">
-            <div className="button-row mt-12">
-              {job.kind === 'create' && (
-                <button
-                  type="button"
-                  className="btn btn-quiet"
-                  onClick={() => {
-                    close();
-                    navigateWorkspace({ page: 'accounts', tab: 'recover' });
-                  }}
-                >
-                  Inspect interrupted creation
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn btn-quiet"
-                onClick={() => {
-                  close();
-                  navigateWorkspace({ page: 'settings', tab: 'media', subtab: 'jellyfin' });
-                }}
-              >
-                Check Jellyfin connection
-              </button>
-              {migrationJob && (
-                <button
-                  type="button"
-                  className="btn btn-quiet"
-                  onClick={() => {
-                    close();
-                    navigateWorkspace({ page: 'mappings' });
-                  }}
-                >
-                  Review user mappings
-                </button>
-              )}
-            </div>
+        {guidance && (
+          <Callout warning title={guidance.title}>
+            {guidance.text}
           </Callout>
         )}
+        {(!!actions?.recover.length || (job.kind === 'create' && jobOutcome(job).needsReview)) && (
+          <button
+            type="button"
+            className="btn btn-quiet"
+            onClick={() => {
+              close();
+              navigateWorkspace({ page: 'accounts', tab: 'recover' });
+            }}
+          >
+            Inspect interrupted creation
+          </button>
+        )}
+        {actions?.reselect && (
+          <button
+            type="button"
+            className="btn btn-quiet"
+            onClick={() => {
+              close();
+              navigateWorkspace({ page: 'migrate' });
+            }}
+          >
+            Select affected Emby accounts
+          </button>
+        )}
+        {migrationJob &&
+          finishedJob(job) &&
+          results.some(({ result }) => result.role_id && result.warnings?.length) && (
+            <button
+              type="button"
+              className="btn btn-quiet"
+              onClick={() => {
+                close();
+                navigateWorkspace({ page: 'roles', tab: 'apply' });
+              }}
+            >
+              Review account role
+            </button>
+          )}
         {activeJob(job) && (
           <p className="subtle text-small mt-15">
             Cancel stops remaining work. Completed changes stay in place.
@@ -2476,7 +2530,7 @@ function DialogContent({
               <div
                 className={
                   result.status === 'partial' &&
-                  resultOutcome(result, job.migration_scope).value === 'completed'
+                  !resultOutcome(result, job.migration_scope).needsReview
                     ? 'info-block'
                     : 'error-block'
                 }

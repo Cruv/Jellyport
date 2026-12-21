@@ -4,14 +4,12 @@ import type { Locator } from '@playwright/test';
 async function assignCrewOwner(review: Locator) {
   await review.getByRole('searchbox', { name: 'Discord owner', exact: true }).fill('crew_owner');
   await review.getByRole('button', { name: 'Select @crew_owner', exact: true }).click();
-  await review
-    .getByRole('button', { name: 'Assign owner to selected accounts', exact: true })
-    .click();
-  await review.getByRole('button', { name: 'Next: Billing', exact: true }).click();
+  await expect(review.getByText('Confirm membership & billing')).toHaveCount(0);
+  await expect(review.getByRole('button', { name: 'Start migration' })).toBeEnabled();
 }
 
 for (const subscriptionSource of ['stripe', 'trusted_messages'] as const)
-  test(`migration review finds a selected owner’s verified Stripe tier with ${subscriptionSource} automation and enrolls three custom accounts on approval`, async ({
+  test(`migration uses existing Stripe authority with ${subscriptionSource} automation and leaves membership policy intact`, async ({
     page,
     admin,
   }, info) => {
@@ -73,20 +71,15 @@ for (const subscriptionSource of ['stripe', 'trusted_messages'] as const)
     await page.getByRole('button', { name: 'Preview migration (3)', exact: true }).click();
     const review = page.getByRole('dialog', { name: 'Review your migration', exact: true });
     await assignCrewOwner(review);
-    await expect(review.getByText('Galleon · 3 accounts', { exact: true })).toBeVisible();
-    expect(ownerReviews).toEqual([{ discord_user_id: paidOwner }]);
+    expect(ownerReviews).toEqual([]);
     expect(service.memberships.get(paidOwner, store.settings())).toBeNull();
     expect(accepted).toEqual([]);
     expect(admin.writes).toEqual([]);
-    await expect(review.getByRole('button', { name: 'Start migration', exact: true })).toHaveCount(
-      0,
-    );
     await expectContainedLayout(page);
     await page.screenshot({
-      path: info.outputPath('stripe-membership-in-migration-review.png'),
+      path: info.outputPath('stripe-owner-in-migration-review.png'),
       fullPage: true,
     });
-    await review.getByRole('button', { name: 'Next: Accounts', exact: true }).click();
     await expect(
       review.getByRole('combobox', { name: 'Membership account slot for alex', exact: true }),
     ).toHaveValue('1');
@@ -97,7 +90,6 @@ for (const subscriptionSource of ['stripe', 'trusted_messages'] as const)
       review.getByRole('combobox', { name: 'Membership account slot for sam', exact: true }),
     ).toHaveValue('3');
     await expect(review.getByRole('alert')).toHaveCount(0);
-    await review.getByRole('button', { name: 'Next: Review', exact: true }).click();
     await expect(review.locator('.preview-user')).toHaveCount(3);
     await expect(
       review.getByRole('button', { name: 'Start migration', exact: true }),
@@ -122,16 +114,14 @@ for (const subscriptionSource of ['stripe', 'trusted_messages'] as const)
       source_user_ids: ['e-alex', 'e-river', 'e-sam'],
       discord_recipients: { 'e-alex': paidOwner, 'e-river': paidOwner, 'e-sam': paidOwner },
       membership_slots: { 'e-alex': 1, 'e-river': 2, 'e-sam': 3 },
-      membership_review_tokens: { [paidOwner]: expect.any(String) },
+      link_owners_only: true,
     });
     expect(accepted[0]).not.toHaveProperty('tier_id');
     expect(accepted[0]).not.toHaveProperty('account_limit');
-    expect(service.memberships.get(paidOwner, store.settings())).toMatchObject({
-      tier_id: 'galleon',
-      account_limit: 3,
-      active: true,
-      provision_jellyfin: false,
-    });
+    expect(accepted[0]).not.toHaveProperty('membership_review_tokens');
+    expect(service.memberships.get(paidOwner, store.settings())).toBeNull();
+    expect(stripe.status().linked_customer_count).toBe(1);
+    expect(stripe.status().price_tiers).toEqual([{ price_id: 'price_Crew', tier_id: 'galleon' }]);
     expect(
       store
         .linksForMember(paidOwner)
@@ -159,7 +149,7 @@ for (const subscriptionSource of ['stripe', 'trusted_messages'] as const)
     await page.goto('/#/users');
     const ownerRow = page
       .getByRole('row')
-      .filter({ has: page.getByText('@crew_owner', { exact: true }) });
+      .filter({ has: page.getByText('Linked Discord member', { exact: true }) });
     await expect(ownerRow.locator('[data-label="Emby accounts"] strong')).toHaveText([
       'alex',
       'river',
@@ -214,10 +204,7 @@ test('differently named migration accounts can be explicitly grouped under one D
   await page.getByRole('button', { name: 'Preview migration (2)', exact: true }).click();
   const review = page.getByRole('dialog', { name: 'Review your migration', exact: true });
   await assignCrewOwner(review);
-  await expect(review.getByText('Brigantine · 2 accounts', { exact: true })).toBeVisible();
-  await expect(review.getByRole('button', { name: 'Start migration', exact: true })).toHaveCount(0);
   expect(accepted).toEqual([]);
-  await review.getByRole('button', { name: 'Next: Accounts', exact: true }).click();
   await expect(
     review.getByRole('combobox', { name: 'Membership account slot for alex', exact: true }),
   ).toHaveValue('1');
@@ -228,7 +215,7 @@ test('differently named migration accounts can be explicitly grouped under one D
     .getByRole('combobox', { name: 'Membership account slot for river', exact: true })
     .selectOption('1');
   await expect(review.getByRole('alert')).toHaveCount(2);
-  await expect(review.getByRole('button', { name: 'Next: Review', exact: true })).toBeDisabled();
+  await expect(review.getByRole('button', { name: 'Start migration', exact: true })).toBeDisabled();
   await review
     .getByRole('combobox', { name: 'Membership account slot for river', exact: true })
     .selectOption('2');
@@ -238,7 +225,6 @@ test('differently named migration accounts can be explicitly grouped under one D
     path: info.outputPath('reviewed-arbitrary-account-slots.png'),
     fullPage: true,
   });
-  await review.getByRole('button', { name: 'Next: Review', exact: true }).click();
   await expect(review.getByRole('button', { name: 'Start migration', exact: true })).toBeEnabled();
   let releaseHistory!: () => void;
   const delayedHistory = new Promise<void>((resolve) => {
@@ -302,6 +288,7 @@ test('differently named migration accounts can be explicitly grouped under one D
     .toMatch(/^(completed|partial)$/);
   expect(accepted).toHaveLength(1);
   expect(accepted[0]).toMatchObject({
+    link_owners_only: true,
     source_user_ids: ['e-alex', 'e-river'],
     discord_recipients: { 'e-alex': paidOwner, 'e-river': paidOwner },
     membership_slots: { 'e-alex': 1, 'e-river': 2 },
@@ -373,7 +360,7 @@ test('differently named migration accounts can be explicitly grouped under one D
   });
 });
 
-test('one wizard reviews a missing Stripe identity, price mapping, account slots and a differently named Jellyfin destination', async ({
+test('a differently named Jellyfin destination survives draft reload without adopting an unlinked customer or mapping a price', async ({
   page,
   admin,
 }, info) => {
@@ -393,6 +380,17 @@ test('one wizard reviews a missing Stripe identity, price mapping, account slots
     sync_enabled: false,
     automation_enabled: false,
   });
+  const prior = service.memberships.save(
+    {
+      discord_user_id: paidOwner,
+      base_username: 'crew_owner',
+      tier_id: 'galleon',
+      account_limit: 3,
+      active: true,
+      provision_jellyfin: false,
+    },
+    store.settings(),
+  );
   const accepted: Record<string, unknown>[] = [];
   page.on('request', (request) => {
     if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/migrations')
@@ -404,51 +402,10 @@ test('one wizard reviews a missing Stripe identity, price mapping, account slots
     await page.getByRole('checkbox', { name: `Select ${name}`, exact: true }).check();
   await page.getByRole('button', { name: 'Preview migration (3)', exact: true }).click();
   const review = page.getByRole('dialog', { name: 'Review your migration', exact: true });
-  await review.getByRole('searchbox', { name: 'Discord owner', exact: true }).fill('crew_owner');
-  await review.getByRole('button', { name: 'Select @crew_owner', exact: true }).click();
-  await review
-    .getByRole('button', { name: 'Assign owner to selected accounts', exact: true })
-    .click();
-  await expectContainedLayout(page);
-  await review.locator('.modal-body').evaluate((element) => {
-    element.scrollTop = 0;
-  });
-  await page.screenshot({ path: info.outputPath('wizard-owner-group.png'), fullPage: true });
-  await review.getByRole('button', { name: 'Next: Billing', exact: true }).click();
-  await expect(review.getByText('Stripe identity not linked', { exact: true })).toBeVisible();
-  await review.getByRole('button', { name: 'Refresh Stripe customers', exact: true }).click();
-  const customer = review.getByRole('checkbox', {
-    name: 'Stripe customer Synthetic crew owner',
-    exact: true,
-  });
-  await expect(customer).toBeVisible();
-  await customer.check();
-  const tier = review.getByRole('combobox', { name: /^Membership tier for / });
-  await tier.selectOption('galleon');
-  await expect(
-    review.getByRole('button', { name: 'Confirm billing & check membership', exact: true }),
-  ).toBeDisabled();
-  await review
-    .getByRole('checkbox', {
-      name: 'I confirm these Stripe customers belong to @crew_owner',
-      exact: true,
-    })
-    .check();
-  await expectContainedLayout(page);
-  await page.screenshot({
-    path: info.outputPath('wizard-customer-and-price-review.png'),
-    fullPage: true,
-  });
-  await review
-    .getByRole('button', { name: 'Confirm billing & check membership', exact: true })
-    .click();
-  await expect(
-    review.getByRole('heading', { name: 'Confirm accounts & slots', exact: true }),
-  ).toBeVisible();
-  await expect(review.getByText('Galleon · 3 accounts', { exact: true })).toBeVisible();
+  await assignCrewOwner(review);
   expect(stripe.status().linked_customer_count).toBe(0);
   expect(stripe.status().price_tiers).toEqual([]);
-  expect(service.memberships.get(paidOwner, store.settings())).toBeNull();
+  expect(service.memberships.get(paidOwner, store.settings())).toEqual(prior);
   expect(store.linksForMember(paidOwner)).toEqual([]);
   expect(admin.writes).toEqual([]);
   expect(accepted).toEqual([]);
@@ -459,9 +416,8 @@ test('one wizard reviews a missing Stripe identity, price mapping, account slots
   await expect(target).toBeEnabled();
   await expect(target.getByRole('option', { name: 'Member template', exact: true })).toHaveCount(0);
   await target.selectOption('j-other');
-  await expect(
-    review.getByText('Jellyfin: other_member · Merge into existing account', { exact: true }),
-  ).toBeVisible();
+  await expect(review.locator('input[name="account-review-e-alex"]')).toHaveCount(1);
+  await expect(review.getByRole('button', { name: 'Start migration' })).toBeEnabled();
   await expect(
     review.getByRole('combobox', { name: 'Membership account slot for alex', exact: true }),
   ).toHaveValue('1');
@@ -479,15 +435,11 @@ test('one wizard reviews a missing Stripe identity, price mapping, account slots
     path: info.outputPath('wizard-account-slots-and-alias.png'),
     fullPage: true,
   });
-  await review.getByRole('button', { name: 'Back', exact: true }).click();
-  await expect(review.getByText('Galleon · 3 accounts', { exact: true })).toBeVisible();
-  await review.getByRole('button', { name: 'Next: Accounts', exact: true }).click();
-  await expect(
-    review.getByRole('combobox', { name: 'Jellyfin destination for alex', exact: true }),
-  ).toHaveValue('j-other');
-  await review.getByRole('button', { name: 'Next: Review', exact: true }).click();
-  await expect(review.getByText(/Link Stripe customer:/)).toBeVisible();
-  await expect(review.getByText(/This price mapping applies globally/)).toBeVisible();
+  await page.reload();
+  await page.getByRole('button', { name: 'Resume migration' }).click();
+  await expect(target).toHaveValue('j-other');
+  await expect(review.locator('input[name="account-review-e-alex"]')).toHaveCount(1);
+  await expect(review.getByRole('button', { name: 'Start migration' })).toBeEnabled();
   await expect(review.locator('.preview-user')).toHaveCount(3);
   await expectContainedLayout(page);
   await expect
@@ -517,20 +469,15 @@ test('one wizard reviews a missing Stripe identity, price mapping, account slots
     .toMatch(/^(completed|partial)$/);
   expect(accepted).toHaveLength(1);
   expect(accepted[0]).toMatchObject({
-    membership_review_tokens: { [paidOwner]: expect.any(String) },
+    link_owners_only: true,
     account_review_tokens: { 'e-alex': expect.any(String) },
     membership_slots: { 'e-alex': 1, 'e-river': 2, 'e-sam': 3 },
   });
   expect(accepted[0]).not.toHaveProperty('billing');
   expect(accepted[0]).not.toHaveProperty('tier_id');
-  expect(stripe.status().linked_customer_count).toBe(1);
-  expect(stripe.status().price_tiers).toEqual([{ price_id: 'price_Crew', tier_id: 'galleon' }]);
-  expect(service.memberships.get(paidOwner, store.settings())).toMatchObject({
-    tier_id: 'galleon',
-    account_limit: 3,
-    active: true,
-    provision_jellyfin: false,
-  });
+  expect(stripe.status().linked_customer_count).toBe(0);
+  expect(stripe.status().price_tiers).toEqual([]);
+  expect(service.memberships.get(paidOwner, store.settings())).toEqual(prior);
   expect(
     store.linksForMember(paidOwner).map((link) => [link.username, link.membership_slot]),
   ).toEqual([
@@ -550,7 +497,7 @@ test('one wizard reviews a missing Stripe identity, price mapping, account slots
   ).resolves.toEqual({ local: {}, session: {} });
 });
 
-test('complimentary household approval stays inside the wizard and cancellation leaves access unchanged', async ({
+test('cancellation and resume preserve a preapproved complimentary household', async ({
   page,
   admin,
 }, info) => {
@@ -561,58 +508,40 @@ test('complimentary household approval stays inside the wizard and cancellation 
     discord_enabled: true,
     discord_guild_id: '333333333333333333',
   });
-  const reviewFamily = async () => {
-    await page.getByRole('button', { name: 'Preview migration (3)', exact: true }).click();
-    const review = page.getByRole('dialog', { name: 'Review your migration', exact: true });
-    await review
-      .getByRole('searchbox', { name: 'Discord owner', exact: true })
-      .fill('family_guest');
-    await review.getByRole('button', { name: 'Select @family_guest', exact: true }).click();
-    await review
-      .getByRole('button', { name: 'Assign owner to selected accounts', exact: true })
-      .click();
-    await review.getByRole('button', { name: 'Next: Billing', exact: true }).click();
-    const mode = review.getByRole('combobox', { name: 'Access source', exact: true });
-    await expect(mode).toBeEnabled();
-    await mode.selectOption('complimentary');
-    await review
-      .getByRole('combobox', { name: 'Complimentary account allowance', exact: true })
-      .selectOption('3');
-    await expect(
-      review.getByRole('button', { name: 'Confirm complimentary access', exact: true }),
-    ).toBeDisabled();
-    await review
-      .getByRole('checkbox', {
-        name: 'I approve complimentary, administrator-managed access for @family_guest',
-        exact: true,
-      })
-      .check();
-    await review.getByRole('button', { name: 'Confirm complimentary access', exact: true }).click();
-    await expect(review.getByText('Complimentary · 3 accounts', { exact: true })).toBeVisible();
-    return review;
-  };
+  const prior = service.memberships.save(
+    {
+      discord_user_id: familyOwner,
+      base_username: 'family_guest',
+      tier_id: 'complimentary',
+      access_mode: 'complimentary',
+      account_limit: 3,
+      active: true,
+      provision_jellyfin: false,
+    },
+    store.settings(),
+  );
   await page.goto('/#/migrate');
   await page.getByRole('checkbox', { name: 'Use saved Emby snapshot', exact: true }).uncheck();
   for (const name of ['alex', 'river', 'sam'])
     await page.getByRole('checkbox', { name: `Select ${name}`, exact: true }).check();
-  let review = await reviewFamily();
-  expect(service.memberships.get(familyOwner, store.settings())).toBeNull();
+  await page.getByRole('button', { name: 'Preview migration (3)' }).click();
+  const review = page.getByRole('dialog', { name: 'Review your migration' });
+  await review.getByRole('searchbox', { name: 'Discord owner' }).fill('family_guest');
+  await review.getByRole('button', { name: 'Select @family_guest' }).click();
+  await expect(review.getByRole('button', { name: 'Start migration' })).toBeEnabled();
+  expect(service.memberships.get(familyOwner, store.settings())).toEqual(prior);
   expect(store.linksForMember(familyOwner)).toEqual([]);
   expect(admin.writes).toEqual([]);
   await review.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(review).toHaveCount(0);
-  expect(service.memberships.get(familyOwner, store.settings())).toBeNull();
+  expect(service.memberships.get(familyOwner, store.settings())).toEqual(prior);
   expect(store.jobs()).toEqual([]);
-  review = await reviewFamily();
-  await review.getByRole('button', { name: 'Next: Accounts', exact: true }).click();
+  await page.reload();
+  await page.getByRole('button', { name: 'Resume migration' }).click();
   await expect(
     review.getByRole('combobox', { name: 'Membership account slot for sam', exact: true }),
   ).toHaveValue('3');
-  await review.getByRole('button', { name: 'Next: Review', exact: true }).click();
-  await expect(review.getByText('Complimentary · 3 accounts', { exact: true })).toBeVisible();
-  await expect
-    .poll(() => review.evaluate((element) => element.contains(document.activeElement)))
-    .toBe(true);
+  await expect(review.getByRole('button', { name: 'Start migration' })).toBeEnabled();
   await expectContainedLayout(page);
   await page.screenshot({
     path: info.outputPath('complimentary-household-final-review.png'),
@@ -632,12 +561,7 @@ test('complimentary household approval stays inside the wizard and cancellation 
       timeout: 15_000,
     })
     .toMatch(/^(completed|partial)$/);
-  expect(service.memberships.get(familyOwner, store.settings())).toMatchObject({
-    access_mode: 'complimentary',
-    active: true,
-    account_limit: 3,
-    provision_jellyfin: false,
-  });
+  expect(service.memberships.get(familyOwner, store.settings())).toEqual(prior);
   expect(store.linksForMember(familyOwner).map((link) => link.membership_slot)).toEqual([1, 2, 3]);
   expect(admin.createdCredentials.map((entry) => entry.username).sort()).toEqual(['alex', 'sam']);
   expect(admin.writes.filter((write) => write.kind === 'emby')).toEqual([]);

@@ -461,8 +461,10 @@ export interface SourceSnapshotStatus extends ImportWorkflowStatus {
   records: SourceSnapshotMetadata[];
 }
 export interface Job {
+  migration_actions?: import('../../server/job-outcome').MigrationActions;
   credential_availability?: { available: number; claimed_elsewhere: number };
   outcome_status?: string;
+  outcome_label?: string;
   preview_timing?: {
     preview_id: string;
     started_at: string;
@@ -531,6 +533,7 @@ export interface Overview {
   backup_verification?: { verified_at: string; encrypted_records: number } | null;
 }
 export interface PreviewUser {
+  suggested_owner?: { id: string; username: string; slot: number };
   membership_slot?: number;
   owner_basis?: 'mapping' | 'approved' | 'numbered_suggestion';
   owner_search?: string;
@@ -570,6 +573,9 @@ export interface ReviewedHistoryTarget {
   template_user_id: string;
 }
 export interface Preview {
+  follow_up_job_id?: string;
+  source_server_id?: string;
+  destination_server_id?: string;
   history_only_targets?: Record<string, ReviewedHistoryTarget>;
   users: PreviewUser[];
   migration_scope?: HistoricalMigrationScope;

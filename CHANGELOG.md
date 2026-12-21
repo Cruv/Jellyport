@@ -1,5 +1,11 @@
 # Jellyport changelog
 
+## [0.35.0] - 2026-12-20
+
+- Review migration destinations and optional Discord owners on one screen. Exact usernames and eligible numbered accounts appear as suggestions.
+- Resume saved migrations after closing the browser or restarting Jellyport. Family status carries over to the corresponding Jellyfin account.
+- Move history without editing a subscription. Activity now points to the account or operation that needs attention.
+
 ## [0.34.0] - 2026-12-20
 
 - Try account setup and household migration with simulated Discord members and Stripe subscriptions in the local demo.

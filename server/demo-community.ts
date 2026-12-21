@@ -4,8 +4,8 @@ import type { StripeSubscription } from './stripe-client.js';
 import type { StripeIntegration, StripeIntegrationOptions } from './stripe-integration.js';
 import { DEMO_COMMUNITY_SETTINGS } from './types.js';
 
-// Crew has two unrelated media usernames. Keep these as hints so the demo exercises
-// the same explicit account and customer approvals as a real household.
+// Crew has a paid plan but its two media usernames still need an owner.
+// The new member has no approved billing or media links.
 const households = [
   {
     id: '111111111111111111',
@@ -165,7 +165,8 @@ export function demoBillingClient(): NonNullable<StripeIntegrationOptions['clien
 }
 
 export async function initializeDemoBilling(stripe: StripeIntegration) {
-  if (!stripe.status().configured)
+  const firstRun = !stripe.status().configured;
+  if (firstRun)
     await stripe.configure({
       api_key: 'rk_live_SyntheticDemoOnly',
       sync_enabled: false,
@@ -180,5 +181,11 @@ export async function initializeDemoBilling(stripe: StripeIntegration) {
         { price_id: 'price_Crew', tier_id: 'brigantine' },
         { price_id: 'price_New', tier_id: 'sloop' },
       ],
+    });
+  if (firstRun)
+    await stripe.linkCustomer({
+      customer_id: 'cus_Crew0',
+      discord_user_id: households[0]!.id,
+      expected_revision: stripe.status().revision,
     });
 }

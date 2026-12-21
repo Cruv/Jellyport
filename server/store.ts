@@ -14,6 +14,7 @@ import {
 } from './types.js';
 import { jobRetentionTimestamp, type JobRetentionCursor } from './job-retention.js';
 import { finishJob } from './job-recovery.js';
+import { removeAcceptedMigrationDraft } from './migration-drafts.js';
 import { jobOutcome } from './job-outcome.js';
 import { legacyJobSummaryInput } from './job-summary-upgrade.js';
 import { NewSubscriberPolicy } from './new-subscriber-policy.js';
@@ -90,6 +91,7 @@ export type JobSummary = Pick<
   | 'cancel_requested'
 > & {
   outcome_status: string;
+  outcome_label?: string;
   results: Pick<Job['results'][number], 'username' | 'status'>[];
 };
 export interface JobSummaryQuery {
@@ -246,6 +248,7 @@ export class Store {
       CREATE TRIGGER IF NOT EXISTS migration_source_bindings_delete AFTER DELETE ON jobs
         BEGIN DELETE FROM migration_source_bindings WHERE job_id=OLD.id; END;
       CREATE TABLE IF NOT EXISTS migration_playlists (id TEXT PRIMARY KEY, encrypted BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS migration_drafts (owner TEXT PRIMARY KEY, encrypted BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS user_mappings (id TEXT PRIMARY KEY, encrypted BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS account_roles (id TEXT PRIMARY KEY, encrypted BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS account_role_assignments (id TEXT PRIMARY KEY, encrypted BLOB NOT NULL);
@@ -331,6 +334,7 @@ export class Store {
       UNION ALL SELECT 1 FROM subscriptions UNION ALL SELECT 1 FROM job_queue
       UNION ALL SELECT 1 FROM household_access_history
       UNION ALL SELECT 1 FROM migration_playlists UNION ALL SELECT 1 FROM user_mappings
+      UNION ALL SELECT 1 FROM migration_drafts
       UNION ALL SELECT 1 FROM account_roles UNION ALL SELECT 1 FROM account_role_assignments
       UNION ALL SELECT 1 FROM memberships UNION ALL SELECT 1 FROM account_profiles
       UNION ALL SELECT 1 FROM account_renames
@@ -811,7 +815,7 @@ export class Store {
     const cancel_requested =
       job.cancel_requested == null ? undefined : Boolean(job.cancel_requested);
     const results = (job.results ?? []).map(({ username, status }) => ({ username, status }));
-    const outcome_status = jobOutcome(job).value;
+    const { value: outcome_status, label: outcome_label } = jobOutcome(job);
     const summary: JobSummary = {
       id,
       kind,
@@ -823,6 +827,7 @@ export class Store {
       progress,
       results,
       outcome_status,
+      ...(outcome_label ? { outcome_label } : {}),
       cancel_requested,
     };
     this.db
@@ -1113,6 +1118,8 @@ export class Store {
             JSON.stringify(sources),
             sourceScope ?? null,
           );
+      if (job.kind === 'migrate' && submission && job.preview_timing)
+        removeAcceptedMigrationDraft(this, submission.owner, job.preview_timing.preview_id);
       const bindings = requests.flatMap(({ migration_source }) =>
         migration_source ? [[migration_source.user_id, migration_source] as const] : [],
       );

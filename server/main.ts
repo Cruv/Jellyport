@@ -1,4 +1,4 @@
-import { resultOutcome } from './job-outcome.js';
+import { migrationActions, remainingMigrationIds } from './job-outcome.js';
 import Fastify, {
   type FastifyError,
   type FastifyInstance,
@@ -37,6 +37,7 @@ import {
 } from './service.js';
 import { WorkflowReadiness } from './workflow-readiness.js';
 import { WorkflowReviews } from './workflow-reviews.js';
+import { registerMigrationDrafts } from './migration-drafts.js';
 import { PreviewTasks } from './preview-tasks.js';
 import { CloneReviews, type CloneAccountsInput } from './account-cloning.js';
 import type { MigrationScope } from './migration.js';
@@ -105,6 +106,7 @@ interface RecoveryRequest extends AccountRequest {
 }
 interface MigrationRequest {
   preview_id?: string;
+  link_owners_only?: boolean;
   submission_receipt?: string;
   follow_up_job_id?: string;
   source_user_ids: string[];
@@ -165,10 +167,11 @@ const migrationSchema = {
   required: ['source_user_ids'],
   properties: {
     preview_id: snapshotId,
+    link_owners_only: { type: 'boolean' },
     submission_receipt: { type: 'string', format: 'uuid' },
     follow_up_job_id: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,128}$' },
     source_user_ids: { type: 'array', minItems: 1, maxItems: 100, uniqueItems: true, items: id },
-    migration_scope: { type: 'string', enum: ['complete', 'watched_only', 'played_favorites'] },
+    migration_scope: { type: 'string', enum: ['watched_only', 'played_favorites'] },
     use_snapshots: { type: 'boolean' },
     source_snapshot_ids: {
       type: 'object',
@@ -1298,14 +1301,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
       throw new ServiceError(
         'This older operation has no verified source selection. Select the affected Emby accounts in Migrate users.',
       );
-    const completed = new Set(
-      job.results
-        .filter((result) => resultOutcome(result, job.migration_scope).value === 'completed')
-        .map(({ source_user_id }) => source_user_id),
-    );
-    const source_user_ids = original.ids.filter((id) => !completed.has(id));
+    const source_user_ids = remainingMigrationIds(job, original.ids);
     if (!source_user_ids.length)
-      throw new ServiceError('All originally selected accounts completed.');
+      throw new ServiceError('No selected accounts need another history transfer.');
     return {
       scope: original.scope,
       bindings: original.bindings,
@@ -1656,6 +1654,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
       )
       .digest('hex');
   };
+  const migrationDrafts = registerMigrationDrafts(app, store, submissionOwner, (request, id) => {
+    if (acceptingPreviews.has(id)) return;
+    const task = previews.get(request.cookies[COOKIE]!, previewContext(), id);
+    return task?.status === 'ready' ? task.preview : undefined;
+  });
   const submissionKey = (owner: string, receipt: string) =>
     createHash('sha256')
       .update(JSON.stringify([owner, receipt]))
@@ -1775,7 +1778,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
       const receipt = request.body.submission_receipt;
       if (receipt && receipt !== request.body.preview_id)
         throw new ServiceError('The migration receipt must match the approved review.');
-      const owner = receipt ? submissionOwner(request) : undefined;
+      const owner = receipt || request.body.preview_id ? submissionOwner(request) : undefined;
       const submission =
         receipt && owner
           ? {
@@ -1999,7 +2002,20 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
         if (reviewed?.preview) migrationArguments[14] = reviewed.preview.source_server_id;
         if (reviewed?.preview?.follow_up_job_id)
           migrationArguments[15] = reviewed.preview.follow_up_job_id;
+        if (request.body.link_owners_only) {
+          if (!reviewed?.preview || reviewedMemberships)
+            throw new ServiceError(
+              'Open a migration preview to link owners without billing changes.',
+            );
+          migrationArguments[16] = true;
+          migrationArguments[17] = Object.fromEntries(
+            reviewed.preview.users.flatMap((user) =>
+              user.suggested_owner ? [[user.source_user_id, user.suggested_owner]] : [],
+            ),
+          );
+        }
         const job = await service.migrateUsers(...migrationArguments);
+        if (owner && reviewed && !submission) migrationDrafts.remove(owner, reviewed.id);
         // The duration is now copied into the durable job; release session-owned review data.
         if (reviewed) previews.cancel(request.cookies[COOKIE]!, reviewed.id);
         return reply.code(202).send(job);
@@ -2320,6 +2336,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
       ...job,
       ...(!['queued', 'running'].includes(job.status)
         ? {
+            migration_actions: migrationActions(job, store),
             credential_availability: store.jobCredentialAvailability(
               job.id,
               request.cookies[COOKIE]!,
@@ -2337,9 +2354,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Jellypo
   app.get<{ Params: { job_id: string } }>('/api/jobs/:job_id/follow-up', async (request) => {
     return followUpSelection(request.params.job_id).selection;
   });
-  app.post<{ Params: { job_id: string } }>('/api/jobs/:job_id/cancel', async (request) =>
-    service.cancelJob(request.params.job_id),
-  );
+  app.post<{ Params: { job_id: string } }>('/api/jobs/:job_id/cancel', async (request) => {
+    const job = await service.cancelJob(request.params.job_id);
+    return { ...job, migration_actions: migrationActions(job, store) };
+  });
   app.post<{ Params: { job_id: string }; Body?: { recoverable?: boolean } }>(
     '/api/jobs/:job_id/credentials',
     async (request) => {

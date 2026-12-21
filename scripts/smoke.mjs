@@ -110,7 +110,7 @@ assert.equal(adminAlerts.pending_count, 0);
 const directory = await request('/api/user-directory');
 assert(directory.users.some((user) => user.access_mode === 'standalone'));
 assert(directory.users.every((user) => user.discord_user_id === null));
-assert(directory.users.some((user) => user.requires_review));
+assert(directory.users.every((user) => !user.requires_review));
 assert(directory.users.every((user) => user.family === false));
 assert(!JSON.stringify(directory).includes('Configuration'));
 for (const [path, body] of [
@@ -197,9 +197,17 @@ assert.equal(
   404,
   'A cancelled history review must no longer be available.',
 );
+for (const path of ['/api/migrations/preview', '/api/migrations']) {
+  const response = await fetch(new URL(path, base), {
+    method: 'POST',
+    headers: { Cookie: cookie, 'X-CSRF-Token': csrf, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source_user_ids: ['e-river'], migration_scope: 'complete' }),
+  });
+  assert.equal(response.status, 422);
+}
 const job = await request('/api/migrations', 'POST', {
   source_user_ids: users.emby.map((user) => user.Id),
-  migration_scope: 'complete',
+  migration_scope: 'watched_only',
 });
 let finished;
 for (let attempt = 0; attempt < 100; attempt++) {
@@ -242,13 +250,13 @@ assert((await request(`/api/jobs/${job.id}/credentials`, 'POST')).credentials.le
 assert.equal(
   finished.migration_scope,
   'watched_only',
-  'Legacy complete requests must normalize to played-state migration.',
+  'Played-only requests must preserve their exact scope.',
 );
 assert(Number.isFinite(Date.parse(finished.started_at)));
 assert(Number.isFinite(Date.parse(finished.finished_at)));
 let quickPreview = await request('/api/migrations/preview', 'POST', {
   source_user_ids: ['e-river'],
-  migration_scope: 'complete',
+  migration_scope: 'watched_only',
 });
 for (let attempt = 0; attempt < 100 && quickPreview.status === 'running'; attempt++) {
   await delay(100);
@@ -319,5 +327,5 @@ assert.equal(
   401,
 );
 console.log(
-  'Container smoke passed: React assets, authentication/CSRF, private history review, played/favorites default and independent readback, normalized legacy scope, no-op reruns, preserved accounts, and one-time credentials.',
+  'Container smoke passed: React assets, authentication/CSRF, private history review, played/favorites default and independent readback, explicit played-only scope, no-op reruns, preserved accounts, and one-time credentials.',
 );

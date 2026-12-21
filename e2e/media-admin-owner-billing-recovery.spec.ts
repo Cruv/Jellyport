@@ -2,7 +2,7 @@ import type { Locator } from '@playwright/test';
 import { test, expect, paidOwner, expectContainedLayout } from './media-admin-fixtures';
 import type { StripeSubscription } from '../server/stripe-client';
 
-test('migration billing hides canceled-only duplicate customers while preserving the confirmed owner and review safeguards', async ({
+test('migration keeps confirmed owners and optional draft links separate from duplicate Stripe candidates', async ({
   page,
   admin,
 }, info) => {
@@ -130,139 +130,62 @@ test('migration billing hides canceled-only duplicate customers while preserving
   await expect(
     review.getByRole('checkbox', { name: 'Assign media_crew_2', exact: true }),
   ).toHaveCount(0);
-  await expect(
-    review.getByText('Confirmed owner · @crew_owner. Included in this migration.', { exact: true }),
-  ).toBeVisible();
-  await review.getByRole('searchbox', { name: 'Discord owner', exact: true }).fill('crew_owner');
-  await activate(review.getByRole('button', { name: 'Select @crew_owner', exact: true }));
-  await expectContainedLayout(page);
-  await review.locator('.modal-body').evaluate((element) => {
-    element.scrollTop = 0;
+  const confirmed = review.getByText('Confirmed owner · @crew_owner · Account 2', { exact: true });
+  await expect(confirmed).toBeVisible();
+  const start = review.getByRole('button', { name: 'Start migration' });
+  await expect(start).toBeEnabled();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
   });
-  await page.screenshot({ path: info.outputPath('confirmed-owner-included.png'), fullPage: true });
-  await expectReachableFooter();
-  // Next applies the explicit picker choice. There is no separate below-fold
-  // assignment button to remember before the wizard advances.
-  await activate(review.getByRole('button', { name: 'Next: Billing', exact: true }));
-  await expect(
-    review.getByRole('heading', { name: 'Confirm membership & billing', exact: true }),
-  ).toBeVisible();
-  await expect(
-    review.getByText('media_crew, media_crew_2 · 2 selected accounts', { exact: true }),
-  ).toBeVisible();
-  await expect(review.getByText('Stripe identity not linked', { exact: true })).toBeVisible();
-  await expect(
-    review
-      .locator('.migration-account-choice')
-      .filter({ has: page.getByRole('checkbox', { name: /^Stripe customer / }) }),
-  ).toHaveCount(5);
-  const activeCustomer = review
-    .locator('.migration-account-choice')
-    .filter({ hasText: 'cus_RecoveryActive' });
-  const oldCustomer = review
-    .locator('.migration-account-choice')
-    .filter({ hasText: 'cus_RecoveryHistorical' });
-  await expect(activeCustomer).toContainText('Synthetic duplicate owner');
-  await expect(activeCustomer).toContainText('active');
-  await expect(oldCustomer).toHaveCount(0);
-  await activate(activeCustomer.getByRole('checkbox'));
-  const approval = review.getByRole('checkbox', {
-    name: 'I confirm these Stripe customers belong to @crew_owner',
-    exact: true,
-  });
-  await expect(approval).not.toBeChecked();
-  const pages = review.getByRole('navigation', { name: 'Stripe customer results', exact: true });
-  await expect(pages.getByRole('status')).toHaveText('1–5 of 6');
-  await activate(pages.getByRole('button', { name: 'Next page', exact: true }));
-  await expect(
-    review.locator('.migration-account-choice').filter({
-      has: page.getByRole('checkbox', { name: /^Stripe customer / }),
-    }),
-  ).toHaveCount(1);
-  await expect(oldCustomer).toHaveCount(0);
-  await activate(pages.getByRole('button', { name: 'Previous page', exact: true }));
-  await expect(activeCustomer.getByRole('checkbox')).toBeChecked();
-  await expect(oldCustomer).toHaveCount(0);
-  const checksBeforeApproval = membershipChecks.length;
-  await activate(review.getByRole('button', { name: 'Next: Accounts', exact: true }));
-  await expect(
-    review.getByRole('heading', { name: 'Confirm membership & billing', exact: true }),
-  ).toBeVisible();
-  await expect(approval).toBeFocused();
-  await expectReachableFooter();
-  expect(membershipChecks).toHaveLength(checksBeforeApproval);
-  expect(stripe.status().linked_customer_count).toBe(0);
-  expect(admin.writes).toEqual([]);
-  expect(accepted).toEqual([]);
-  await expectContainedLayout(page);
-  await page.screenshot({
-    path: info.outputPath('required-billing-confirmation.png'),
-    fullPage: true,
-  });
-  await activate(approval);
-  let releaseMembershipResponse!: () => void;
-  let membershipResponseHeld = false;
-  const membershipResponseGate = new Promise<void>((resolve) => {
-    releaseMembershipResponse = resolve;
-  });
-  await page.route('**/api/migrations/preview/*/membership', async (route) => {
+  let pending = false;
+  await page.route('**/api/migrations/draft', async (route) => {
     expect(new URL(route.request().url()).origin).toBe(admin.url);
-    if (!route.request().postDataJSON()?.billing) return route.continue();
-    // The real local API verifies the selected customers and paid period. Hold
-    // only delivery of its unmodified response to inspect the waiting interface.
+    if (route.request().method() !== 'PUT' || pending) return route.continue();
     const response = await route.fetch();
     expect(response.ok()).toBe(true);
-    membershipResponseHeld = true;
-    await membershipResponseGate;
+    pending = true;
+    await gate;
     await route.fulfill({ response });
   });
   try {
-    await activate(
-      review.getByRole('button', { name: 'Confirm billing & check membership', exact: true }),
-    );
-    await expect.poll(() => membershipResponseHeld).toBe(true);
-    const checking = review.getByRole('button', { name: 'Checking membership…', exact: true });
-    await expect(checking).toBeDisabled();
-    await expect(checking).toBeInViewport({ ratio: 1 });
-    const pendingStatus = review.getByRole('status', { name: 'Billing confirmation result' });
-    await expect(pendingStatus).toHaveText(
-      'Checking current Stripe subscriptions and paid invoices…',
-    );
-    await expect(pendingStatus).toBeInViewport({ ratio: 1 });
+    await review.getByRole('searchbox', { name: 'Discord owner', exact: true }).fill('crew_owner');
+    await activate(review.getByRole('button', { name: 'Select @crew_owner', exact: true }));
+    await expect.poll(() => pending).toBe(true);
+    await expect(start).toBeDisabled();
+    await expect(review.getByText('Saving draft…')).toBeVisible();
     await expectReachableFooter();
     await expectContainedLayout(page);
-    await page.screenshot({
-      path: info.outputPath('billing-verification-pending.png'),
-      fullPage: true,
-    });
-    expect(membershipChecks.filter((request) => request.billing)).toHaveLength(1);
-    expect(stripe.status().linked_customer_count).toBe(0);
     expect(admin.writes).toEqual([]);
     expect(accepted).toEqual([]);
   } finally {
-    releaseMembershipResponse();
+    release();
   }
-  await expect(
-    review.getByRole('heading', { name: 'Confirm accounts & slots', exact: true }),
-  ).toBeVisible();
-  await expect(review.getByText('Brigantine · 2 accounts', { exact: true })).toBeVisible();
-  await expect(
-    review.getByRole('combobox', { name: 'Membership account slot for media_crew', exact: true }),
-  ).toHaveValue('1');
-  const confirmedSlot = review.getByRole('combobox', {
-    name: 'Membership account slot for media_crew_2',
+  await expect(start).toBeEnabled();
+  const slot = review.getByRole('combobox', {
+    name: 'Membership account slot for media_crew',
     exact: true,
   });
-  await expect(confirmedSlot).toHaveValue('2');
-  await expect(confirmedSlot).toBeDisabled();
+  await expect(slot).toHaveValue('1');
+  await expect(confirmed).toBeVisible();
+  await expect(review.getByText('Synthetic duplicate owner')).toHaveCount(0);
+  await expect(review.getByText(/cus_Recovery/)).toHaveCount(0);
   await expectReachableFooter();
-  expect(membershipChecks.at(-1)).toMatchObject({
-    discord_user_id: paidOwner,
-    billing: {
-      customer_ids: ['cus_RecoveryActive'],
-      price_tiers: [],
-    },
-  });
+  await expectContainedLayout(page);
+  await page.screenshot({ path: info.outputPath('two-accounts-one-owner.png'), fullPage: true });
+  await activate(review.getByRole('button', { name: 'Cancel', exact: true }));
+  await expect(review).toHaveCount(0);
+  await page.reload();
+  await activate(page.getByRole('button', { name: 'Resume migration' }));
+  await expect(slot).toHaveValue('1');
+  await expect(confirmed).toBeVisible();
+  await activate(review.getByRole('button', { name: 'Skip optional links' }));
+  await expect(slot).toHaveCount(0);
+  await expect(confirmed).toBeVisible();
+  await expect(start).toBeEnabled();
+  await activate(review.getByRole('button', { name: 'Cancel', exact: true }));
+  await expect(review).toHaveCount(0);
+  expect(membershipChecks).toEqual([]);
   expect(stripe.status().linked_customer_count).toBe(0);
   expect(service.mediaOwnerships.list(store.settings())).toEqual(originalOwnership);
   expect(service.memberships.get(paidOwner, store.settings())).toBeNull();
@@ -270,16 +193,6 @@ test('migration billing hides canceled-only duplicate customers while preserving
   expect(admin.writes).toEqual([]);
   expect(admin.servers.users).toEqual(originalMedia);
   expect(accepted).toEqual([]);
-  await expectContainedLayout(page);
-  await page.screenshot({
-    path: info.outputPath('two-accounts-one-reviewed-owner.png'),
-    fullPage: true,
-  });
-  await activate(review.getByRole('button', { name: 'Cancel', exact: true }));
-  await expect(review).toHaveCount(0);
-  expect(stripe.status().linked_customer_count).toBe(0);
-  expect(service.mediaOwnerships.list(store.settings())).toEqual(originalOwnership);
-  expect(store.jobs()).toEqual([]);
   expect(
     await page.evaluate(() => ({ local: { ...localStorage }, session: { ...sessionStorage } })),
   ).toEqual({ local: {}, session: {} });

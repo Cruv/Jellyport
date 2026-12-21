@@ -170,6 +170,8 @@ export class UserOrganization {
           account_limit: membership?.account_limit ?? (discordId ? 1 : null),
           protected: false,
           family: false,
+          // Automatic billing acts only on verified links. A standalone account
+          // never needs a Discord owner or a Family exemption to retain access.
           requires_review: false,
         };
         byRow.set(rowId, row);
@@ -196,7 +198,6 @@ export class UserOrganization {
       });
       row.protected ||= protectedAccount;
       row.family ||= profile?.family === true;
-      row.requires_review ||= !row.discord_user_id && !profile?.family && !protectedAccount;
       (kind === 'emby' ? usedEmby : usedJellyfin).add(user.Id);
     };
     for (const member of memberships) getRow(member.discord_user_id, '');

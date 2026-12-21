@@ -760,13 +760,13 @@ async function selectAndPreview() {
   await screen.findByText('Preparing migration review… 0 of 2 users complete.');
 }
 async function finishMigrationWizard(dialog = screen.getByRole('dialog')) {
-  for (let phase = 0; phase < 4; phase++) {
-    if (within(dialog).queryByRole('heading', { name: 'Final migration review' })) return;
-    const next = within(dialog).getByRole('button', { name: /^Next:/ });
-    await waitFor(() => expect(next).toHaveProperty('disabled', false));
-    fireEvent.click(next);
-  }
-  expect(within(dialog).getByRole('heading', { name: 'Final migration review' })).toBeTruthy();
+  expect(within(dialog).queryByRole('button', { name: /^Next:/ })).toBeNull();
+  await waitFor(() =>
+    expect(within(dialog).getByRole('button', { name: 'Start migration' })).toHaveProperty(
+      'disabled',
+      false,
+    ),
+  );
 }
 async function selectAndPreviewReady() {
   fireEvent.click(await screen.findByRole('button', { name: 'Migrate users' }));
@@ -2330,9 +2330,6 @@ describe('React account safeguards', () => {
       target: { value: 'river' },
     });
     fireEvent.click(await within(dialog).findByRole('button', { name: 'Select @river' }));
-    fireEvent.click(
-      within(dialog).getByRole('button', { name: 'Assign owner to selected accounts' }),
-    );
     await finishMigrationWizard(dialog);
     expect(within(dialog).getByText('Merge into existing account')).toBeTruthy();
     expect(
@@ -2352,7 +2349,7 @@ describe('React account safeguards', () => {
       migration_scope: 'watched_only',
       discord_recipients: { 'e-river': '123456789012345678' },
       membership_slots: { 'e-river': 1 },
-      membership_review_tokens: { '123456789012345678': 'review-token-123456789012345678' },
+      link_owners_only: true,
     });
   });
   it('submits reviewed distinct slots for differently named accounts sharing one selected Discord owner', async () => {
@@ -2401,12 +2398,6 @@ describe('React account safeguards', () => {
       target: { value: 'shared_owner' },
     });
     fireEvent.click(await within(dialog).findByRole('button', { name: 'Select @shared_owner' }));
-    fireEvent.click(
-      within(dialog).getByRole('button', { name: 'Assign owner to selected accounts' }),
-    );
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Next: Billing' }));
-    await within(dialog).findByText('Galleon · 3 accounts');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Next: Accounts' }));
     expect(
       within(dialog).getByLabelText('Membership account slot for personal-name'),
     ).toHaveProperty('value', '1');
@@ -2417,7 +2408,7 @@ describe('React account safeguards', () => {
     fireEvent.change(within(dialog).getByLabelText('Membership account slot for other-name'), {
       target: { value: '1' },
     });
-    expect(within(dialog).getByRole('button', { name: 'Next: Review' })).toHaveProperty(
+    expect(within(dialog).getByRole('button', { name: 'Start migration' })).toHaveProperty(
       'disabled',
       true,
     );
@@ -2441,7 +2432,7 @@ describe('React account safeguards', () => {
       migration_scope: 'watched_only',
       discord_recipients: { 'source-a': '123456789012345678', 'source-b': '123456789012345678' },
       membership_slots: { 'source-a': 1, 'source-b': 2 },
-      membership_review_tokens: { '123456789012345678': 'review-token-123456789012345678' },
+      link_owners_only: true,
     });
   });
   it('shows deferred played flags without invented zero counts and narrows legacy approval', async () => {
@@ -2592,9 +2583,7 @@ describe('React account safeguards', () => {
     const dialog = await screen.findByRole('dialog');
     await finishMigrationWizard(dialog);
     expect(within(dialog).getByText('2 accounts selected · played status only')).toBeTruthy();
-    expect(
-      within(dialog).getByText(/New accounts still use your account role or template defaults/),
-    ).toBeTruthy();
+    expect(within(dialog).getAllByText('Create new account')).toHaveLength(2);
     expect(within(dialog).getAllByText('Played in Emby')).toHaveLength(2);
     expect(within(dialog).queryByText('Favorites in Emby')).toBeNull();
     expect(within(dialog).queryByText('Resume positions')).toBeNull();
@@ -2615,6 +2604,7 @@ describe('React account safeguards', () => {
       submission_receipt: 'preview-task-1',
       migration_scope: 'watched_only',
       discord_recipients: {},
+      link_owners_only: true,
     });
   });
 
@@ -2647,11 +2637,7 @@ describe('React account safeguards', () => {
         /Matched Emby favorites are added even when they have not been watched/,
       ),
     ).toBeTruthy();
-    expect(
-      within(dialog).getByText(
-        /Existing Jellyfin progress and other personal state stay unchanged/,
-      ),
-    ).toBeTruthy();
+    expect(within(dialog).queryByText(/Review build/)).toBeNull();
     expect(requests.some((request) => request.path === '/api/migrations')).toBe(false);
     expect(
       JSON.parse(
@@ -2814,7 +2800,7 @@ describe('React account safeguards', () => {
     render(<App />);
     await selectAndPreviewReady();
     const dialog = screen.getByRole('dialog');
-    expect(within(dialog).getByText(/Review build: 1.3 seconds/)).toBeTruthy();
+    expect(within(dialog).queryByText(/Review build/)).toBeNull();
     expect(requests.some(({ options }) => options?.method === 'DELETE')).toBe(false);
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -2874,7 +2860,7 @@ describe('React account safeguards', () => {
     responses['/api/migrations/preview'] = { ...readyPreviewTask, id: 'refreshed-preview' };
     fireEvent.click(
       within(screen.getByRole('dialog')).getByRole('button', {
-        name: 'Discard this draft and refresh the review',
+        name: 'Refresh accounts',
       }),
     );
     await screen.findByRole('dialog');
@@ -2898,7 +2884,12 @@ describe('React account safeguards', () => {
       preview: { ...readyPreviewTask.preview, migration_scope: 'watched_only' },
     };
     responses['/api/migrations/preview'] = watched;
-    responses['/api/jobs/job-1'] = { ...job, kind: 'migrate', status: 'failed' };
+    responses['/api/jobs/job-1'] = {
+      ...job,
+      kind: 'migrate',
+      status: 'failed',
+      migration_actions: { reviewable: true, reselect: false, recover: [] },
+    };
     responses['/api/jobs/job-1/follow-up'] = {
       source_user_ids: ['e-alex', 'e-river'],
       migration_scope: 'watched_only',
@@ -2913,7 +2904,7 @@ describe('React account safeguards', () => {
     responses['/api/migrations/preview'] = { ...watched, id: 'refreshed-follow-up' };
     fireEvent.click(
       within(screen.getByRole('dialog')).getByRole('button', {
-        name: 'Discard this draft and refresh the review',
+        name: 'Refresh accounts',
       }),
     );
     await screen.findByRole('dialog');
@@ -3150,20 +3141,6 @@ describe('React account safeguards', () => {
     expect(requests.some((request) => request.path === '/api/migrations')).toBe(false);
   });
   it('shows approved identity exceptions and submits the preview mapping revision with its verified recipient', async () => {
-    const originalFetch = fetch;
-    let releaseMembership!: () => void;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn((path: string, options?: RequestInit) => {
-        if (path === '/api/migrations/preview/preview-mapped/membership')
-          return new Promise<Response>((resolve, reject) => {
-            releaseMembership = () => {
-              void originalFetch(path, options).then(resolve, reject);
-            };
-          });
-        return originalFetch(path, options);
-      }),
-    );
     responses['/api/users'] = { emby: [{ Id: 'complex', Name: 'Mr. Complex !' }], jellyfin: [] };
     responses['/api/migrations/preview'] = {
       id: 'preview-mapped',
@@ -3199,16 +3176,10 @@ describe('React account safeguards', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Preview migration (1)' }));
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).queryByRole('checkbox', { name: 'Assign simple' })).toBeNull();
-    expect(within(dialog).getByText(/Confirmed owner.*Included in this migration/)).toBeTruthy();
+    expect(within(dialog).getByText(/Confirmed owner/)).toBeTruthy();
     const recipient = dialog.querySelector('input[name="complex"]') as HTMLInputElement;
     expect(recipient.value).toBe('123456789012345678');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Next: Billing' }));
-    const next = within(dialog).getByRole('button', { name: 'Next: Accounts' });
-    expect(next).toHaveProperty('disabled', true);
-    fireEvent.click(next);
-    expect(requests.some((request) => request.path === '/api/migrations')).toBe(false);
-    await waitFor(() => expect(releaseMembership).toBeTypeOf('function'));
-    await act(async () => releaseMembership());
+    expect(requests.some(({ path }) => path.endsWith('/membership'))).toBe(false);
     await finishMigrationWizard(dialog);
     expect(
       within(dialog).getByText('Mapped Emby account: Mr. Complex ! → Jellyfin: simple'),
@@ -3232,7 +3203,7 @@ describe('React account safeguards', () => {
       submission_receipt: 'preview-mapped',
       migration_scope: 'watched_only',
       discord_recipients: { complex: '123456789012345678' },
-      membership_review_tokens: { '123456789012345678': 'review-token-123456789012345678' },
+      link_owners_only: true,
       mapping_revisions: { complex: 'approved-revision' },
     });
   });
@@ -3332,6 +3303,7 @@ describe('React account safeguards', () => {
         submission_receipt: 'protected-history-review',
         migration_scope: 'watched_only',
         discord_recipients: {},
+        link_owners_only: true,
       });
       expect(
         requests
@@ -3441,7 +3413,9 @@ describe('React account safeguards', () => {
       };
       const dialog = await openJob();
       expect(within(dialog).getByText('Historical migration')).toBeTruthy();
-      expect(within(dialog).getByText('Review this operation before retrying.')).toBeTruthy();
+      expect(within(dialog).getByText('History unverified')).toBeTruthy();
+      expect(within(dialog).queryByText('Check Jellyfin connection')).toBeNull();
+      expect(within(dialog).queryByText('Review user mappings')).toBeNull();
       expect(within(dialog).getByText('4 items updated')).toBeTruthy();
       expect(within(dialog).getByText('2 favorites')).toBeTruthy();
       expect(within(dialog).getByText('1 resume positions')).toBeTruthy();
@@ -3575,7 +3549,9 @@ describe('React account safeguards', () => {
       within(dialog).getByText(/Independent played-status verification: 2,976 verified/),
     ).toBeTruthy();
     expect(within(dialog).queryByText('Needs review')).toBeNull();
-    expect(within(dialog).queryByText('Review this operation before retrying.')).toBeNull();
+    expect(within(dialog).queryByText('Review remaining accounts')).toBeNull();
+    expect(within(dialog).queryByText('Review user mappings')).toBeNull();
+    expect(within(dialog).queryByText('Check Jellyfin connection')).toBeNull();
     expect(within(dialog).getByText('Synthetic source-history diagnostic.').className).toBe(
       'info-block',
     );
@@ -3585,6 +3561,65 @@ describe('React account safeguards', () => {
     ).toEqual([]);
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
+  });
+
+  it('separates an all-unmatched report from failure and keeps the optional later merge', async () => {
+    const noMatches = verifiedHistoryMigration();
+    const source = noMatches.results![0]!;
+    Object.assign(source, {
+      matched: 0,
+      unmatched: 2,
+      ambiguous: 0,
+      applied: 0,
+      already_played: 0,
+    });
+    source.data!.items_updated = 0;
+    Object.assign(source.data!.write_metrics!, { attempts: 0, succeeded: 0 });
+    Object.assign(source.data!.verification!, { checked: 0, verified: 0 });
+    noMatches.migration_actions = { reviewable: true, reselect: false, recover: [] };
+    responses['/api/jobs/job-1'] = noMatches;
+    const ui = within(await openJob());
+    expect(ui.getAllByText('No matching titles')).toHaveLength(2);
+    expect(ui.getByText('0.0% matched')).toBeTruthy();
+    expect(ui.queryByText('Needs review')).toBeNull();
+    expect(ui.queryByText('Review user mappings')).toBeNull();
+    expect(ui.getByRole('button', { name: 'Review remaining accounts' })).toBeTruthy();
+    expect(ui.getByText('Synthetic source-history diagnostic.').className).toBe('info-block');
+  });
+
+  it('routes an interrupted creation to recovery instead of repeating a migration', async () => {
+    responses['/api/jobs/job-1'] = {
+      ...job,
+      kind: 'migrate',
+      status: 'failed',
+      migration_scope: 'played_favorites',
+      results: [{ username: 'alex', status: 'failed', error: 'Synthetic failure.' }],
+      migration_actions: { reviewable: false, reselect: false, recover: ['alex'] },
+    };
+    const ui = within(await openJob());
+    expect(ui.getByText(/Open recovery for alex/)).toBeTruthy();
+    expect(ui.queryByText('Review remaining accounts')).toBeNull();
+    expect(ui.queryByText('Check Jellyfin connection')).toBeNull();
+    fireEvent.click(ui.getByRole('button', { name: 'Inspect interrupted creation' }));
+    expect(window.location.hash).toBe('#/accounts/recover');
+    expect(requests.some(({ path }) => path.includes('/follow-up'))).toBe(false);
+  });
+
+  it('offers credential delivery without replaying verified history after a failed DM', async () => {
+    const failed = verifiedHistoryMigration();
+    const account = failed.results![0]!;
+    account.created = true;
+    account.discord_delivery = 'failed';
+    account.migration_outcome!.execution = 'needs_review';
+    failed.credential_availability = { available: 1, claimed_elsewhere: 0 };
+    failed.migration_actions = { reviewable: false, reselect: false, recover: [] };
+    responses['/api/jobs/job-1'] = failed;
+    const ui = within(await openJob());
+    expect(ui.getByText('Review Discord delivery')).toBeTruthy();
+    expect(ui.getByRole('button', { name: 'Reveal new credentials' })).toBeTruthy();
+    expect(ui.queryByText('Review remaining accounts')).toBeNull();
+    expect(ui.queryByText('Review user mappings')).toBeNull();
+    expect(ui.queryByText('Check Jellyfin connection')).toBeNull();
   });
 
   it('puts skipped history first and keeps backup and timing details collapsed', async () => {
@@ -3739,7 +3774,9 @@ describe('React account safeguards', () => {
     };
     const dialog = await openJob();
     expect(within(dialog).getAllByText('Needs review')).toHaveLength(2);
-    expect(within(dialog).getByText('Review this operation before retrying.')).toBeTruthy();
+    expect(within(dialog).getByText('Review failed history updates')).toBeTruthy();
+    expect(within(dialog).queryByText('Check Jellyfin connection')).toBeNull();
+    expect(within(dialog).queryByText('Review user mappings')).toBeNull();
     expect(within(dialog).getByText('12 failed updates')).toBeTruthy();
     expect(
       within(dialog).getByText(

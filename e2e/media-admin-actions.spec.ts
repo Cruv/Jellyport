@@ -1,287 +1,182 @@
-import { discordAuthority } from '../server/discord-authority';
-import { test as base, type Page } from '@playwright/test';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { createApp, type JellyportApp } from '../server/main';
-import {
-  test,
-  expect,
-  navigate,
-  paidOwner,
-  guestOwner,
-  type AdminFixture,
-} from './media-admin-fixtures';
+import { test, expect } from '@playwright/test';
+import { navigate } from './fixtures';
+import { startCommunity } from '../tests-ts/fixtures/community';
+import { walkFromEmpty } from './community-walk';
 
-// Count deliberate inputs on the rendered page, including those in shared helpers.
-// One fill is one action regardless of length. Never record a field value.
-async function startCount(page: Page, origin: string) {
-  await page.goto(origin + '/#/overview');
-  await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
-  const counter = await page.evaluateHandle(() => {
-    const actions: string[] = [];
-    document.addEventListener(
-      'click',
-      (event) => {
-        const element = event.target as Element;
-        if (element.closest('button, a, summary')) actions.push('click');
-        else if (element.matches('input[type=checkbox], input[type=radio]')) actions.push('toggle');
-      },
-      true,
-    );
-    document.addEventListener(
-      'change',
-      (event) => {
-        if (event.target instanceof HTMLSelectElement) actions.push('select');
-      },
-      true,
-    );
-    let lastField: Element | null = null;
-    document.addEventListener(
-      'focusout',
-      () => {
-        lastField = null;
-      },
-      true,
-    );
-    document.addEventListener(
-      'input',
-      (event) => {
-        const input = event.target as Element;
-        if (
-          input.matches('textarea, input:not([type=checkbox]):not([type=radio])') &&
-          lastField !== input
-        ) {
-          actions.push('fill');
-          lastField = input;
-        }
-      },
-      true,
-    );
-    return actions;
-  });
-  return async (scenario: string, desktopLimit: number) => {
-    const actions = await counter.jsonValue();
-    const limit = desktopLimit + Number(test.info().project.name !== 'desktop');
-    console.log(`${scenario}: ${actions.length} administrator actions (${actions.join(', ')})`);
-    await test.info().attach('Administrator actions', {
-      body: JSON.stringify({ scenario, total: actions.length, actions }),
-      contentType: 'application/json',
-    });
-    expect(actions).toContain('click');
-    expect(actions.length).toBeLessThanOrEqual(limit);
-  };
-}
+test.use({ trace: 'off', screenshot: 'off' });
 
-async function prepare(admin: AdminFixture) {
-  const { service, store, stripe } = admin.app.jellyport;
-  store.saveSettings({
-    ...store.settings(),
-    discord_enabled: true,
-    discord_guild_id: '333333333333333333',
-    discord_member_role_id: '555555555555555555',
-    new_subscriber_source: 'trusted_messages',
-  });
-  for (const source of admin.servers.users.emby)
-    source.Policy = { IsAdministrator: false, IsDisabled: false };
-  const authority = discordAuthority(store.settings());
-  service.bot!.authority = () => authority;
-  const bot = service.bot!;
-  const members = [
-    { id: paidOwner, username: 'crew_owner' },
-    { id: guestOwner, username: 'new_member' },
-  ];
-  bot.recipientIdentity = async (id) => {
-    const member = members.find((member) => member.id === id);
-    if (!member) throw new Error('Unknown synthetic Discord member.');
-    return member;
-  };
-  bot.searchMembers = async (query) => ({
-    members: members
-      .filter((member) => member.username.includes(query.toLowerCase()))
-      .map((member) => ({
-        ...member,
-        membership_active: true,
-        display_name: null,
-        nickname: null,
-      })),
-    truncated: false,
-  });
-  const delivered: string[] = [];
-  bot.sendCredentials = async (id, username, password, _url, requireMembership) => {
-    if (
-      requireMembership &&
-      admin.createdCredentials.some(
-        (entry) => entry.username === username && entry.password === password,
-      )
-    )
-      delivered.push(`${id}:${username}`);
-  };
-  admin.activateStripeSubscription();
-  await stripe.configure({
-    expected_revision: stripe.status().revision,
-    api_key: 'rk_live_syntheticBrowserOnly123',
-    sync_enabled: false,
-    automation_enabled: false,
-  });
-  await stripe.sync();
-  await stripe.configure({
-    expected_revision: stripe.status().revision,
-    sync_enabled: true,
-    automation_enabled: false,
-    price_tiers: [{ price_id: 'price_Crew', tier_id: 'brigantine' }],
-  });
-  await stripe.linkCustomer({
-    customer_id: 'cus_Crew0',
-    discord_user_id: paidOwner,
-    expected_revision: stripe.status().revision,
-  });
-  return delivered;
-}
-
-// Give each extended demo scenario its own household state, even when all
-// browser profiles run in sequence or other specs have used the shared demo.
-const demo = base.extend<{ isolated: { app: JellyportApp; url: string } }>({
-  isolated: async ({ page }, use) => {
-    const directory = await mkdtemp(join(tmpdir(), 'jellyport-action-demo-'));
-    const inherited = Object.entries(process.env).filter(([name]) => name.startsWith('JELLYPORT_'));
-    let app: JellyportApp | undefined;
-    try {
-      for (const [name] of inherited) delete process.env[name];
-      app = await createApp({
-        demo: true,
-        dataDir: directory,
-        allowedHosts: ['127.0.0.1'],
-        secureCookie: false,
-      });
-      const url = await app.listen({ host: '127.0.0.1', port: 0 });
-      expect(new URL(url).hostname).toBe('127.0.0.1');
-      const failures: string[] = [];
-      await page.context().route('**/*', async (route) => {
-        if (new URL(route.request().url()).origin !== url) {
-          failures.push('Unexpected external browser request.');
-          await route.abort();
-        } else await route.continue();
-      });
-      page.on('pageerror', (error) => failures.push(error.message));
-      const session = await (await page.request.get(url + '/api/session')).json();
-      expect(session.demo).toBe(true);
-      const login = await page.request.post(url + '/api/login', {
-        headers: { 'X-CSRF-Token': session.csrf_token },
-        data: { username: 'admin', password: 'demo-jellyport' },
-      });
-      expect(login.ok()).toBe(true);
-      await use({ app, url });
-      expect(failures).toEqual([]);
-    } finally {
+for (const custom of [false, true]) {
+  test(
+    'from empty, manually deliver an account with ' +
+      (custom ? 'a custom' : 'the Discord') +
+      ' name',
+    async ({ page }, info) => {
+      const f = await startCommunity();
       try {
-        await app?.close();
+        const { gateway, signIn } = f;
+        const { sloop, verified, tos } = gateway.ids;
+        const owner = gateway.join('newmember', [sloop, verified, tos], { silent: true });
+        const record = await walkFromEmpty(page, f, info, false);
+        await navigate(page, 'Create account');
+        await page.getByRole('searchbox', { name: 'Discord member (optional)' }).fill('newmember');
+        await page.getByRole('button', { name: 'Select @newmember' }).click();
+        const name = custom ? 'RiverGuest' : 'newmember';
+        if (custom) await page.getByLabel('Username', { exact: true }).fill(name);
+        await page
+          .getByRole('main')
+          .getByRole('button', { name: 'Create account', exact: true })
+          .click();
+        await expect.poll(() => gateway.messages.length, { timeout: 10000 }).toBe(1);
+        expect(gateway.messages[0]!.recipient).toBe(owner);
+        expect(await signIn(gateway.messages[0]!)).toBe(name);
+        const cost = await record(custom ? 'Custom name and delivery' : 'Create and deliver');
+        expect(cost).toBeGreaterThanOrEqual(custom ? 5 : 4);
+        expect(cost).toBeLessThanOrEqual(custom ? 6 : 5);
       } finally {
-        for (const [name, value] of inherited) process.env[name] = value;
-        await rm(directory, { recursive: true, force: true });
+        await f.close();
       }
+    },
+  );
+}
+
+test('from empty, a Galleon household adds two children to a migrated primary', async ({
+  page,
+}, info) => {
+  const f = await startCommunity();
+  try {
+    const { gateway, signIn, media } = f;
+    const { galleon, verified, tos } = gateway.ids;
+    const owner = gateway.join('crew007', [galleon, verified, tos], { silent: true });
+    const names = ['crew007', 'kid_ava', 'kid_ben'];
+    media.users.emby = names.map((Name, i) => {
+      const Id = 'source' + i;
+      media.played[Id] = new Set(i === 1 ? ['1', '2', '3'] : ['3']);
+      return {
+        Name,
+        Id,
+        Policy: { IsAdministrator: false, IsDisabled: false, EnableAllFolders: true },
+      };
+    });
+    const record = await walkFromEmpty(page, f, info);
+    await page.getByRole('button', { name: 'Approve & migrate 1 match', exact: true }).click();
+    await expect.poll(() => gateway.messages.length, { timeout: 10000 }).toBe(1);
+    expect(await signIn(gateway.messages[0]!)).toBe(names[0]);
+    expect(await record('Migrate household primary')).toBe(1);
+    for (const name of names.slice(1))
+      await page.getByRole('checkbox', { name: 'Select ' + name, exact: true }).check();
+    await page.getByRole('button', { name: 'Preview migration (2)' }).click();
+    const review = page.getByRole('dialog', { name: 'Review your migration' });
+    await review.getByRole('searchbox', { name: 'Discord owner', exact: true }).fill('crew007');
+    await review.getByRole('button', { name: 'Select @crew007' }).click();
+    for (const [i, name] of names.slice(1).entries()) {
+      await expect(
+        review.getByRole('combobox', { name: 'Membership account slot for ' + name, exact: true }),
+      ).toHaveValue(String(i + 2));
     }
-  },
+    const submission = page.waitForResponse(
+      (r) => new URL(r.url()).pathname === '/api/migrations' && r.request().method() === 'POST',
+    );
+    await review.getByRole('button', { name: 'Start migration', exact: true }).click();
+    expect((await submission).status()).toBe(202);
+    await expect.poll(() => gateway.messages.length, { timeout: 10000 }).toBe(3);
+    expect(gateway.messages.every((m) => m.recipient === owner)).toBe(true);
+    expect((await Promise.all(gateway.messages.map(signIn))).sort()).toEqual(names.slice().sort());
+    for (const [i, name] of names.entries()) {
+      const account = media.users.jellyfin.find((u) => u.Name === name)!;
+      expect(media.played[account.Id]).toEqual(media.played['source' + i]);
+    }
+    expect(await record('Add two children and deliver both passwords')).toBe(6);
+    await review.getByRole('heading').first().waitFor({ state: 'hidden' });
+    const report = page.getByRole('dialog', { name: 'Migration details' });
+    await report.getByRole('button', { name: 'Close', exact: true }).click();
+    await navigate(page, 'Users');
+    await page.getByRole('searchbox', { name: 'Search users', exact: true }).fill('crew007');
+    const manage = page
+      .getByRole('row')
+      .filter({ hasText: '@crew007' })
+      .getByRole('button', { name: /^Manage / });
+    await expect(manage).toBeVisible();
+    await record('Close report, open Users and find household');
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const policies = () =>
+      [...media.users.emby, ...media.users.jellyfin]
+        .filter((u) => names.includes(u.Name))
+        .map((u) => u.Policy?.IsDisabled);
+    await manage.click();
+    await button('Disable household').click();
+    await expect(
+      page.getByRole('list', { name: 'Accounts to disable' }).getByRole('listitem'),
+    ).toHaveCount(6);
+    expect(policies()).toEqual(Array(6).fill(false));
+    await button('Confirm disable').click();
+    await expect.poll(policies).toEqual(Array(6).fill(true));
+    await expect(manage).toBeVisible();
+    expect(await record('Disable all six linked accounts')).toBe(3);
+    await manage.click();
+    await button('Enable household').click();
+    await expect.poll(policies).toEqual(Array(6).fill(false));
+    expect(await record('Restore the Galleon household')).toBe(2);
+    expect(gateway.messages.length).toBe(3);
+  } finally {
+    await f.close();
+  }
 });
 
-async function migrate(page: Page) {
-  await navigate(page, 'Migrate users');
-  await expect(page.getByRole('checkbox', { name: 'Use saved Emby snapshot' })).toHaveCount(0);
-  for (const username of ['alex', 'sam'])
-    await page.getByRole('checkbox', { name: 'Select ' + username, exact: true }).check();
-  await page.getByRole('button', { name: 'Preview migration (2)' }).click();
-  const review = page.getByRole('dialog', { name: 'Review your migration' });
-  await review.getByRole('searchbox', { name: 'Discord owner', exact: true }).fill('crew_owner');
-  await review.getByRole('button', { name: 'Select @crew_owner' }).click();
-  await expect(review.getByRole('button', { name: /^Next:/ })).toHaveCount(0);
-  await review.getByRole('button', { name: 'Start migration' }).click();
-}
-
-async function create(page: Page) {
-  await navigate(page, 'Create account');
-  await page.getByRole('searchbox', { name: 'Discord member (optional)' }).fill('new_member');
-  await page.getByRole('button', { name: 'Select @new_member' }).click();
-  await page.getByRole('main').getByRole('button', { name: 'Create account', exact: true }).click();
-}
-
-demo(
-  'creates a custom Jellyfin username for the selected Discord member',
-  async ({ page, isolated: { app, url } }) => {
-    const report = await startCount(page, url);
-    await navigate(page, 'Create account');
-    await page.getByRole('searchbox', { name: 'Discord member (optional)' }).fill('new_member');
-    await page.getByRole('button', { name: 'Select @new_member' }).click();
-    const username = page.getByLabel('Username', { exact: true });
-    await expect(username).toHaveValue('new_member');
-    await username.fill('RiverGuest');
-    await page
-      .getByRole('main')
-      .getByRole('button', { name: 'Create account', exact: true })
-      .click();
-    const { store } = app.jellyport;
+test('from empty, existing paid members approved together and one blocked message resent', async ({
+  page,
+}, info) => {
+  const f = await startCommunity();
+  try {
+    const { gateway, signIn, creates } = f;
+    const { sloop, verified, tos } = gateway.ids;
+    const [one, two] = ['existing1', 'existing2'].map((name) =>
+      gateway.join(name, [sloop, verified, tos], { silent: true }),
+    ) as [string, string];
+    const record = await walkFromEmpty(page, f, info);
+    await navigate(page, 'Memberships');
+    await expect(page.getByText('2 members already qualify', { exact: true })).toBeVisible();
+    expect(creates).toEqual([]);
+    expect(gateway.messages.length).toBe(0);
+    await record('Open Memberships with already qualified members');
+    const approval = page.waitForResponse(
+      (r) => r.url().endsWith('/api/discord/role-review') && r.request().method() === 'POST',
+    );
+    gateway.refused.add(two);
+    await page.getByRole('button', { name: 'Approve and welcome' }).click();
+    const response = await approval;
+    expect(response.status()).toBe(200);
+    await expect.poll(() => gateway.messages.length, { timeout: 15000 }).toBe(2);
+    const accepted = gateway.messages.find((x) => x.recipient === one)!;
+    expect(accepted.outcome).toBe('accepted');
+    expect(await signIn(accepted)).toBe('existing1');
+    expect(gateway.messages.find((x) => x.recipient === two)?.outcome).toBe('refused');
+    expect(creates.slice().sort()).toEqual(['existing1', 'existing2']);
     await expect
-      .poll(() => store.jobs()[0]?.results[0]?.discord_delivery, { timeout: 15000 })
-      .toBe('sent');
-    expect(store.jobs()).toHaveLength(1);
-    expect(store.botMessages(store.jobs()[0]!.id)).toMatchObject([
-      { recipient_id: guestOwner, account_username: 'RiverGuest', status: 'sent' },
-    ]);
-    expect(store.linksForMember(guestOwner)).toMatchObject([{ username: 'RiverGuest' }]);
-    await report('New subscriber with custom Jellyfin username', 5);
-  },
-);
-
-for (const { name, owner, usernames, run, limit } of [
-  {
-    name: 'Existing household',
-    owner: paidOwner,
-    usernames: ['alex', 'sam'],
-    run: migrate,
-    limit: 7,
-  },
-  { name: 'New subscriber', owner: guestOwner, usernames: ['new_member'], run: create, limit: 4 },
-]) {
-  async function measure(page: Page, { app, url }: { app: JellyportApp; url: string }) {
-    const { store, stripe } = app.jellyport;
-    const report = await startCount(page, url);
-    await run(page);
-    await expect
-      .poll(() => store.jobs()[0]?.results.map((r) => r.discord_delivery), { timeout: 15000 })
-      .toEqual(usernames.map(() => 'sent'));
-    const job = store.jobs()[0]!;
-    expect(
-      store
-        .botMessages(job.id)
-        .map((message) => [message.recipient_id, message.account_username, message.status])
-        .sort(),
-    ).toEqual(usernames.map((username) => [owner, username, 'sent']));
-    expect(
-      store
-        .linksForMember(owner)
-        .map((link) => link.username)
-        .sort(),
-    ).toEqual(usernames);
-    if (owner === paidOwner) {
-      expect(stripe.status().linked_customer_count).toBe(1);
-      expect(job.results.map((r) => r.data?.verification?.mismatched)).toEqual([0, 0]);
-      expect(job.results.map((r) => r.data?.verification?.verified).sort()).toEqual([1, 3]);
-    }
-    await report(name, limit);
+      .poll(() =>
+        f.app.jellyport.store.jobs().every((job) => !['queued', 'running'].includes(job.status)),
+      )
+      .toBe(true);
+    expect(await record('Approve both previously eligible people')).toBe(1);
+    await page.getByRole('tab', { name: /Events/ }).click();
+    const failed = page.getByRole('row').filter({ hasText: 'existing2' });
+    await failed.getByRole('button', { name: /operation/i }).click();
+    const resend = page.getByRole('button', { name: 'Resend private message', exact: true });
+    await expect(resend).toBeVisible();
+    await record('Open the failed private delivery');
+    gateway.refused.delete(two);
+    await resend.click();
+    await expect.poll(() => gateway.messages.length, { timeout: 10000 }).toBe(3);
+    const sent = gateway.messages[2]!;
+    expect(sent.recipient).toBe(two);
+    expect(sent.outcome).toBe('accepted');
+    expect(await signIn(sent)).toBe('existing2');
+    expect(creates.length).toBe(2);
+    expect(await record('Resend to the intended member')).toBe(1);
+    await expect(resend).toHaveCount(0);
+    await page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(page.getByRole('tab', { name: 'Events 0', exact: true })).toBeVisible();
+    await expect(failed).toHaveCount(0);
+  } finally {
+    await f.close();
   }
-
-  test(`prelinked administrator actions · ${name}`, async ({ page, admin }) => {
-    const delivered = await prepare(admin);
-    await measure(page, admin);
-    expect(delivered.sort()).toEqual(usernames.map((username) => `${owner}:${username}`));
-    if (owner === paidOwner) {
-      for (const link of admin.app.jellyport.store.linksForMember(owner))
-        expect(admin.servers.played[link.remote_id]).toEqual(
-          new Set(link.username === 'alex' ? ['1', '2', '3'] : ['3']),
-        );
-    }
-  });
-
-  demo(`extended demo administrator actions · ${name}`, async ({ page, isolated }) => {
-    await measure(page, isolated);
-  });
-}
+});

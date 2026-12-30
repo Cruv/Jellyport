@@ -9,6 +9,8 @@ export class JellyfinAuthError extends Error {
   constructor(
     message: string,
     public readonly statusCode: number,
+    /** Another Jellyfin server answers at this address. */
+    public readonly wrongServer?: true,
   ) {
     super(message);
     this.name = 'JellyfinAuthError';
@@ -103,6 +105,14 @@ function token(value: unknown): value is string {
 
 function invalidResponse(): JellyfinAuthError {
   return new JellyfinAuthError('Jellyfin returned an unexpected authentication response.', 502);
+}
+
+function wrongServer(): JellyfinAuthError {
+  return new JellyfinAuthError(
+    'The connected Jellyfin server does not match this installation.',
+    502,
+    true,
+  );
 }
 
 function administrator(
@@ -342,11 +352,7 @@ export class JellyfinAuthClient implements JellyfinAuthentication {
     // to an unrelated server that happens to appear at its previously configured address.
     const info = await this.request(baseUrl, 'GET', 'System/Info/Public');
     if (!isObject(info) || !identifier(info.Id)) throw invalidResponse();
-    if (expectedServerId !== undefined && info.Id !== expectedServerId)
-      throw new JellyfinAuthError(
-        'The connected Jellyfin server does not match this installation.',
-        502,
-      );
+    if (expectedServerId !== undefined && info.Id !== expectedServerId) throw wrongServer();
     const result = await this.request(baseUrl, 'POST', 'Users/AuthenticateByName', {
       body: { Username: username, Pw: password },
       // Jellyfin revokes earlier tokens for the same user/device ID on each authentication.
@@ -378,11 +384,8 @@ export class JellyfinAuthClient implements JellyfinAuthentication {
       throw new JellyfinAuthError('The Jellyfin session is invalid. Sign in again.', 401);
     // Check the pinned server before sending its token, including after a server URL changes.
     const info = await this.request(baseUrl, 'GET', 'System/Info/Public', { signal });
-    if (!isObject(info) || !identifier(info.Id) || info.Id !== expectedServerId)
-      throw new JellyfinAuthError(
-        'The connected Jellyfin server does not match this installation.',
-        502,
-      );
+    if (!isObject(info) || !identifier(info.Id)) throw invalidResponse();
+    if (info.Id !== expectedServerId) throw wrongServer();
     return this.currentIdentity(baseUrl, accessToken, expectedServerId, expectedUserId, signal);
   }
 
@@ -420,11 +423,7 @@ export class JellyfinAuthClient implements JellyfinAuthentication {
     // Pin the server before sending a secret, including during reset or key replacement.
     const info = await this.request(baseUrl, 'GET', 'System/Info/Public');
     if (!isObject(info) || !identifier(info.Id)) throw invalidResponse();
-    if (expectedServerId !== undefined && info.Id !== expectedServerId)
-      throw new JellyfinAuthError(
-        'The connected Jellyfin server does not match this installation.',
-        502,
-      );
+    if (expectedServerId !== undefined && info.Id !== expectedServerId) throw wrongServer();
     let authenticatedInfo: unknown;
     let result: unknown;
     try {

@@ -228,7 +228,14 @@ describe('reading', () => {
       protected: false,
       usable_as_template: false,
     });
-    expect(by.unclear).toMatchObject({ account_id: unclear.Id, protected: true });
+    // No flag is neither on nor off.
+    expect(by.unclear).toEqual({
+      account_id: unclear.Id,
+      name: 'unclear',
+      is_on: null,
+      protected: true,
+      usable_as_template: false,
+    });
     expect(jellyfin.writes()).toEqual([]);
   });
 

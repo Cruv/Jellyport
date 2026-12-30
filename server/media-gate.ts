@@ -486,13 +486,16 @@ class Gate implements MediaGate {
   }
 
   private describe<S extends MediaServer>(server: S, user: MediaUser): ReadAccount<S> {
-    const is_on = user.Policy?.IsDisabled === false;
+    // No flag is not "off": nobody turned such an account off.
+    const off = user.Policy?.IsDisabled;
+    const is_on = typeof off === 'boolean' ? !off : null;
     return {
       account_id: user.Id as ServerAccountId<S>,
       name: user.Name,
       is_on,
       protected: this.isProtected(server, user),
-      usable_as_template: server === 'jellyfin' && is_on && user.Policy?.IsAdministrator === false,
+      usable_as_template:
+        server === 'jellyfin' && is_on === true && user.Policy?.IsAdministrator === false,
     };
   }
 

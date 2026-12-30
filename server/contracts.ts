@@ -1055,7 +1055,11 @@ export type AccountOutcome = Outcome<
 export interface ReadAccount<S extends MediaServer = MediaServer> {
   readonly account_id: ServerAccountId<S>;
   readonly name: PlainText;
-  readonly is_on: boolean;
+  /**
+   * Null: the server's answer had no on/off flag. Such an account is protected, and nothing is
+   * concluded from it: a reading keeps what it knew and writes no line about on or off.
+   */
+  readonly is_on: boolean | null;
   /** An administrator, the template, or no administrator flag (4.1, 8). */
   readonly protected: boolean;
   /** On, not an administrator, with a permission set. Always false on Emby. */

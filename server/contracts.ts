@@ -707,8 +707,9 @@ export type CreatedWork =
   | { readonly how: 'observe_only' };
 
 /**
- * How work ends (D, F). `done` with a code is passed over: automatic work, held or waiting, that
- * has sent nothing. From 2.3 to 2.7 and 3.1. For 1.1.
+ * How work ends (D, F). `done` with a code is passed over: automatic work that has sent nothing,
+ * whether it is held, waiting, or running before its first step was sent. From 2.3 to 2.7 and 3.1.
+ * For 1.1.
  */
 export type WorkEnd =
   | { readonly state: 'done'; readonly code: PassedOverCode | null }

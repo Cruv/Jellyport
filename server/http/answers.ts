@@ -760,7 +760,11 @@ export interface NeedFacts {
   paid_but_off: { readonly accounts: readonly AccountFact[] };
   lost_plan: {
     readonly why: LostPlanCode;
-    /** On, and not covered by the plan. Empty in a question about several people. */
+    /**
+     * Every account the plan does not cover, whatever was last read about on or off: the turn-off
+     * names them all, and `is_on` of each says what was read. The question is asked because one of
+     * them is on. Empty in a question about several people.
+     */
     readonly accounts: readonly AccountFact[];
     readonly plan_was: PlainText | null;
     readonly plan: PlainText | null;
@@ -865,7 +869,10 @@ export interface ByHandFacts {
   /** What their plan had turned off, and free access turns on again (E). */
   give_free: { readonly turns_on: readonly AccountFact[] };
   keep_if_plan_ends: NoFacts;
-  /** Empty when they qualify: then nothing is turned off. */
+  /**
+   * Every account their plan does not cover, on or off as last read: all of them without a plan,
+   * the slots above the plan's number for somebody who pays. Empty when the plan covers them all.
+   */
   end_free: { readonly turns_off: readonly AccountFact[] };
   not_theirs: { readonly accounts: readonly AccountFact[] };
   stop_work: { readonly work_id: WorkId; readonly kind: WorkKind };

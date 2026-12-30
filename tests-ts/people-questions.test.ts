@@ -2320,10 +2320,15 @@ describe('a stopped End Emby and the last day', () => {
     });
     it('not when the other account is on and somebody else’s or nobody’s now', () => {
       const nobodys = { person_id: null, slot: null, linked_by: null } as const;
-      const gone = (first: ReturnType<typeof emby>) =>
-        change([{ ...first, ...nobodys } as typeof first, old]);
+      const gone = (first: ReturnType<typeof emby>) => ({
+        ...change([{ ...first, ...nobodys } as typeof first, old]),
+        // One step is done, so the engine goes pair by pair. The second was turned on again since.
+        steps: [step('turn_off', 'done', { n: 4, facts: { item: 1 } })],
+      });
       expect(answered(gone(emby()))).toEqual([[['leave'], []]]);
       expect(answered(gone(ended))).toEqual([[['again', 'leave'], []]]);
+      // Without one it checks every pair first, and stops at that account.
+      expect(answered({ ...gone(ended), steps: [] })).toEqual([[['leave'], []]]);
     });
     it('but when the step of the work for the other account is done, which is not sent again', () => {
       const steps = (state: 'done' | 'refused') => [
@@ -2354,6 +2359,62 @@ describe('a stopped End Emby and the last day', () => {
     });
     it('while both are named and on, it is', () => {
       expect(answered(change([emby(), old]))).toEqual([[['again', 'leave'], []]]);
+    });
+  });
+
+  describe('is not tried again while a pair that is not theirs stops all of the work', () => {
+    const nobodys = { person_id: null, slot: null, linked_by: null } as const;
+    const AGAIN = [[['again', 'leave'], []]];
+    const LEAVE = [[['leave'], []]];
+    const isOff = emby({ ...off(null), off_at: ago(5) });
+    /** The first pair is off, by somebody else. The second is on. */
+    const both = change([isOff, old]);
+    const without = (id: number, their: object = nobodys): Given => ({
+      ...both,
+      accounts: both.accounts!.map((account) =>
+        account.id === id ? ({ ...account, ...their } as typeof account) : account,
+      ),
+    });
+    const refusals = [
+      step('turn_off', 'refused', { code: 'media_refused' }),
+      step('turn_off', 'refused', { n: 4, facts: { item: 1 }, code: 'media_refused' }),
+    ];
+    it.each<[string, Given]>([
+      ['the Emby account is unlinked', without(10)],
+      ['the Jellyfin account is unlinked', without(20)],
+      ['the Emby account is somebody else’s', without(10, { person_id: personId(2) })],
+      ['the Jellyfin account is not in the records', change([isOff])],
+    ])('End Emby: %s', (_name, given_) => {
+      expect(answered({ ...both, steps: refusals })).toEqual(AGAIN);
+      expect(named({ ...given_, steps: refusals })).toEqual([11]);
+      expect(answered({ ...given_, steps: refusals })).toEqual(LEAVE);
+      // Once a step is done the engine goes pair by pair.
+      const done = [step('turn_off', 'done', { sent_at: null }), refusals[1]!];
+      expect(answered({ ...given_, steps: done })).toEqual(AGAIN);
+    });
+
+    it('a copy that never began', () => {
+      const copying = work('copy', { pairs: [FIRST, SECOND] }, { refusal: refused });
+      const given_ = (their: Given, ...steps: Step[]) => ({ ...their, work: [copying], steps });
+      const fresh = { ...both, accounts: [emby(), into({ at: T0 }), secondEmby(), second] };
+      const unlinked = {
+        ...fresh,
+        accounts: [emby(nobodys as object), into({ at: T0 }), secondEmby(), second],
+      };
+      expect(answered(given_(fresh))).toEqual(AGAIN);
+      expect(named(given_(unlinked))).toEqual([11]);
+      expect(answered(given_(unlinked))).toEqual(LEAVE);
+      const clean = step('copy', 'done', { facts: { item: 0, copy: copy() } });
+      expect(answered(given_(unlinked, clean))).toEqual(AGAIN);
+    });
+
+    it('but a move is, whose new account is not there yet', () => {
+      const pairs = [FIRST, { emby: SECOND.emby, jellyfin: { slot: 2 as Slot, typed_name: null } }];
+      const moving = work('move', { pairs }, { refusal: refused });
+      const accounts = [emby(), old, secondEmby()];
+      const given_ = { ...both, accounts, work: [moving] };
+      expect(answered(given_)).toEqual(AGAIN);
+      expect(answered({ ...given_, accounts: [emby(), secondEmby()] })).toEqual(LEAVE);
     });
   });
 

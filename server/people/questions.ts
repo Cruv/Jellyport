@@ -715,6 +715,18 @@ function stoppedWork(it: Situation, work: Work): Stopped | null {
    * `changed`. One that is off the engine passes as off already, and then waits for the next file.
    */
   const onlyChanged = toEnd.length > 0 && toEnd.every(({ is_on, switched }) => is_on && switched);
+  /**
+   * Until a step is `done` the engine checks every pair before the first one, so a pair that is not
+   * theirs any more stops all of the work with `not_linked` (7, "A2"). After that it goes pair by
+   * pair.
+   */
+  const isTheirs = (id: AccountId) => it.accounts.some((account) => account.id === id);
+  const stopsAtOther =
+    !steps.some((step) => step.state === 'done') &&
+    pairsOf(work).some(
+      ({ emby, jellyfin }) =>
+        !isTheirs(emby) || (typeof jellyfin !== 'object' && !isTheirs(jellyfin)),
+    );
   // While it is being checked it is open work itself.
   const canAgain =
     !it.open &&
@@ -723,6 +735,7 @@ function stoppedWork(it: Situation, work: Work): Stopped | null {
     filesFit &&
     !turnsOffUnnamed &&
     !onlyChanged &&
+    !stopsAtOther &&
     worthIt();
   const pairs = left.pairs.flatMap(({ emby, jellyfin }) => (jellyfin ? [{ emby, jellyfin }] : []));
   const { history } = world.files;

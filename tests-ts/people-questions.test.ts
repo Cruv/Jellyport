@@ -748,6 +748,7 @@ describe('lost_plan', () => {
       ['the baseline is erased', { readings: erased }],
       ['Discord is switched off', { settings: DISCORD_OFF }],
       ['no Discord server is chosen', { settings: NO_DISCORD_SERVER }],
+      ['Discord refused the last reading', { readings: discordRead({ code: 'discord_refused' }) }],
     ])('while %s', (_name, unclear) => {
       expect(answers({ people: [gone] })).toEqual(['give_free', 'turn_off', 'leave']);
       expect(answers({ people: [gone], ...unclear })).toEqual(['give_free', 'leave']);
@@ -1733,6 +1734,7 @@ describe('work_stopped', () => {
     const J = { server: 'jellyfin', server_id: JELLYFIN_SERVER, account_id: onJellyfin('j-river') };
     const J2 = { ...J, account_id: onJellyfin('j-river-2') };
     const roleMissing = discordRead({ code: 'role_missing' });
+    const refused = discordRead({ code: 'discord_refused' });
     const erased = discordRead({ baseline_at: null });
     const gone = lapsed(60);
     /** Of the account in slot 2, which Sloop does not cover. */
@@ -1761,6 +1763,7 @@ describe('work_stopped', () => {
         ['a chosen role is missing (D5)', { people: [loses] }, { readings: roleMissing }],
         ['Discord is switched off (T11)', { people: [loses] }, { settings: DISCORD_OFF }],
         ['no Discord server is chosen', { people: [loses] }, { settings: NO_DISCORD_SERVER }],
+        ['Discord refused the last reading (F1)', { people: [loses] }, { readings: refused }],
         [
           'the decrease no longer claims the account (D6)',
           { people: [loses] },
@@ -1791,6 +1794,7 @@ describe('work_stopped', () => {
       it.each<[string, Given]>([
         ['a chosen role is missing (D7)', { readings: roleMissing }],
         ['Discord is switched off', { settings: DISCORD_OFF }],
+        ['Discord refused the last reading', { readings: refused }],
         ['the baseline is erased', { readings: erased }],
         ['two plan roles', { people: [twoPlans()] }],
       ])('after free access ended: %s', (_name, after) => {
@@ -1828,6 +1832,21 @@ describe('work_stopped', () => {
         expect(answers({ ...given_, people: [loses] })).toEqual([again]);
         expect(answers({ ...given_, people: [loses], readings: roleMissing })).toEqual([LEAVE]);
         expect(answers({ ...given_, people: [payer('sloop')] })).toEqual([LEAVE]);
+      });
+    });
+
+    describe('a turn-on that could only answer `not_connected`', () => {
+      const stopped: Given = { accounts: [jellyfin(off('owner'))], work: [turnOn()] };
+      it.each<[string, Given]>([
+        ['Discord is switched off (F6)', { settings: DISCORD_OFF }],
+        ['no Discord server is chosen', { settings: NO_DISCORD_SERVER }],
+      ])('is not tried again while %s', (_name, unclear) => {
+        expect(answers(stopped)).toEqual([again]);
+        expect(answers({ ...stopped, ...unclear })).toEqual([LEAVE]);
+      });
+      it('but is for somebody with free access, who needs no Discord', () => {
+        const free = { ...stopped, people: [person({ keep: 'free' })] };
+        expect(answers({ ...free, settings: DISCORD_OFF })).toEqual([again]);
       });
     });
 

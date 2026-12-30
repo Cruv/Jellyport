@@ -851,6 +851,7 @@ describe('by hand', () => {
     ['a chosen role is missing', { readings: discordRead({ code: 'role_missing' }) }],
     ['the baseline is erased', { readings: discordRead({ baseline_at: null }) }],
     ['Discord is switched off', { settings: DISCORD_OFF }],
+    ['Discord refused the last reading', { readings: discordRead({ code: 'discord_refused' }) }],
   ])('turn_off: `lost_plan` asks and cannot offer it, because %s', (_name, unclear) => {
     const lost = { people: [lapsed(60)], accounts: [emby(), jellyfin()] };
     expect(codes(lost).needs).toEqual(['lost_plan']);

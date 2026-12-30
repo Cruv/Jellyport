@@ -49,7 +49,9 @@ function script() {
     check: new Map<string, Halt | 'already' | 'throws' | (() => void)>(),
     send: new Map<string, SwitchEnded>(),
     settle: new Map<string, Ended<'turn_off'>['outcome']>(),
-    settle_stops: null as Ended<'turn_off'>['stops'] | null,
+    settle_stops: new Map<string, Ended<'turn_off'>['stops']>(),
+    /** The same for what the send, or a check that found it so already, says. */
+    stops: new Map<string, Ended<'turn_off'>['stops']>(),
     may_try_again: true,
     reason_gone: null as ReturnType<WorkPlan<'turn_off'>['reason_gone']>,
     goes_on: false,
@@ -85,12 +87,14 @@ function script() {
     async check({ records, work: now, item }) {
       const account = accountsOf(records, now.facts.asked)[item]!;
       checked.push(account.name);
+      const stopping = says.stops.has(account.name) ? { stops: says.stops.get(account.name)! } : {};
       const verdict = says.check.get(account.name);
       if (verdict === 'throws') throw new Error(`about ${account.name}`);
       if (typeof verdict === 'function') verdict();
       else if (verdict === 'already')
         return {
           how: 'nothing_to_send',
+          ...stopping,
           write: (change, key) =>
             change.settleStep<'turn_off'>(key, { state: 'already', target: targetOf(account) }),
         };
@@ -110,13 +114,13 @@ function script() {
           await new Promise((resolve) => setTimeout(resolve, 5));
           const outcome = says.send.get(account.name) ?? { state: 'done', value: facts };
           if ('throws' in outcome) throw new Error(`about ${account.name}`);
-          return { how: 'ended', outcome };
+          return { how: 'ended', ...stopping, outcome };
         },
       };
     },
     settle: async ({ target }) => ({
       how: 'ended',
-      ...(says.settle_stops ? { stops: says.settle_stops } : {}),
+      ...(says.settle_stops.has(target.name) ? { stops: says.settle_stops.get(target.name)! } : {}),
       outcome: says.settle.get(target.name) ?? {
         state: 'unknown',
         refusal: refuse('result_unknown'),
@@ -491,7 +495,7 @@ describe('steps that are independent', () => {
       expect(sent).toEqual(FIRST);
     });
 
-    it('"Check" on the work that the owner left settles it, and sends nothing', async () => {
+    it('"Check" on the work that the owner left ends it with that stop, and sends nothing', async () => {
       const { sent, id, read } = await lostAndStopped();
       work.records.change((change) =>
         change.endWork(id, { state: 'stopped', refusal: refuse('result_unknown') }),
@@ -500,7 +504,33 @@ describe('steps that are independent', () => {
       expect(await work.engine.check(id)).toMatchObject({ ok: true });
       await work.later(MINUTE);
       expect(work.steps(id)).toEqual(['turn_off done', 'turn_off done']);
-      expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'result_unknown' });
+      expect(work.work(id)).toMatchObject(STOPPED);
+      expect(sent).toEqual(FIRST);
+    });
+
+    it.each(['', 'and the owner has left it, '])(
+      '%sthe work keeps the first stop when the reading stops it too',
+      async (left) => {
+        const { says, sent, id, read } = await lostAndStopped();
+        if (left) leave(id);
+        read('done');
+        says.settle_stops.set('Aunt Rosalind', CHANGED);
+        await work.engine.check(id);
+        await work.later(MINUTE);
+        expect(work.steps(id)).toEqual(['turn_off done', 'turn_off done']);
+        expect(work.work(id)).toMatchObject(STOPPED);
+        expect(sent).toEqual(FIRST);
+      },
+    );
+
+    it('left work keeps that stop also when the first did nothing', async () => {
+      const { sent, id, read } = await lostAndStopped();
+      leave(id);
+      read('not_done');
+      await work.engine.check(id);
+      await work.later(MINUTE);
+      expect(work.steps(id)).toEqual(['turn_off not_done no_effect', 'turn_off done']);
+      expect(work.work(id)).toMatchObject(STOPPED);
       expect(sent).toEqual(FIRST);
     });
 
@@ -1149,6 +1179,8 @@ const EMBY_DOWN: Halt = {
   refusal: refuse('media_offline', { server: 'emby' }),
 };
 
+const CHANGED = refuse('changed', { seen: null, account: null, is_on: null });
+
 describe('"Try again" on work that is older', () => {
   /** Older work that stopped before it sent anything for this account. */
   async function older() {
@@ -1320,13 +1352,120 @@ describe('"Check" on work that was left', () => {
     leave(id);
     says.check.clear();
     says.settle.set('Aunt Rosalind', OFF);
-    says.settle_stops = refuse('changed', { seen: null, account: null, is_on: null });
+    says.settle_stops.set('Aunt Rosalind', CHANGED);
     await work.engine.check(id);
     await work.later(MINUTE);
     expect(work.steps(id)).toEqual(['turn_off done']);
     expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'changed' });
     expect(sent).toEqual(['Aunt Rosalind']);
   });
+
+  it('switches nothing when the work was tried again before it was left', async () => {
+    const { says, sent, more } = script();
+    await start({ more });
+    const { a, b } = names();
+    const refusal = refuse('media_refused', { server: 'emby' });
+    for (const name of ['Aunt Rosalind', 'blank_page'])
+      says.send.set(name, { state: 'refused', refusal });
+    const id = turnOff('shut_door', a, b);
+    await work.settle();
+    expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'media_refused' });
+    says.send.set('Aunt Rosalind', { throws: true });
+    says.check.set('blank_page', EMBY_DOWN);
+    expect(work.engine.again(id, null)).toMatchObject({ ok: true });
+    await work.engine.idle();
+    expect(work.work(id).state).toBe('checking');
+    leave(id);
+    says.check.clear();
+    says.send.clear();
+    says.settle.set('Aunt Rosalind', OFF);
+    const before = [...sent];
+    expect(await work.engine.check(id)).toMatchObject({ ok: true });
+    await work.later(60 * MINUTE);
+    expect(sent).toEqual(before);
+    expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'result_unknown' });
+    const steps = work.records.steps(id).map(({ n, attempt, state }) => [n, attempt, state]);
+    expect(steps).toEqual(
+      expect.arrayContaining([
+        [1, 2, 'done'],
+        [2, 2, 'waiting'],
+      ]),
+    );
+  });
+
+  it('keeps a stop of the reading while another result is missing', async () => {
+    const { says, sent, more } = script();
+    await start({ more });
+    const { a, b } = names();
+    for (const name of ['Aunt Rosalind', 'blank_page']) says.send.set(name, { throws: true });
+    const id = turnOff('shut_door', a, b);
+    await work.settle();
+    leave(id);
+    says.settle.set('Aunt Rosalind', OFF);
+    says.settle_stops.set('Aunt Rosalind', CHANGED);
+    await work.engine.check(id);
+    expect(work.steps(id)).toEqual(['turn_off done', 'turn_off unknown result_unknown']);
+    expect(work.work(id)).toMatchObject({
+      state: 'stopped',
+      code: 'result_unknown',
+      facts: { halted: { code: 'changed' } },
+    });
+    says.settle.set('blank_page', OFF);
+    await work.engine.check(id);
+    await work.later(MINUTE);
+    expect(work.steps(id)).toEqual(['turn_off done', 'turn_off done']);
+    expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'changed' });
+    expect(sent).toEqual(['Aunt Rosalind', 'blank_page']);
+  });
+});
+
+describe('work that stopped while another result was missing', () => {
+  it.each(['a reading', 'the answer to a request', 'a check that found it so already'])(
+    'is not made to go on by "Check", but by "Try again", when it was stopped by %s',
+    async (by) => {
+      const { says, sent, more } = script();
+      await start({ more });
+      // Two accounts, and a copy between them that waits for the first.
+      says.switches_after = true;
+      says.goes_on = true;
+      const [stops, missing] =
+        by === 'a reading' ? ['Aunt Rosalind', 'blank_page'] : ['blank_page', 'Aunt Rosalind'];
+      says.send.set(missing, { throws: true });
+      if (by === 'a reading') {
+        says.send.set(stops, { throws: true });
+        says.settle.set(stops, OFF);
+        says.settle_stops.set(stops, CHANGED);
+      } else says.stops.set(stops, CHANGED);
+      if (by === 'a check that found it so already') says.check.set(stops, 'already');
+      const id = work.create({
+        person_id: work.person('fenwick').id,
+        kind: 'end_emby',
+        asked: {
+          pairs: [...pairOf('Aunt Rosalind', 'fenwick'), ...pairOf('blank_page', 'fenwick')],
+        },
+        by: 'owner',
+        request_id: 'two-pairs',
+      });
+      await work.settle();
+      if (by === 'a reading') await work.engine.check(id);
+      const stopped = { state: 'stopped', code: 'changed', facts: { halted: { code: 'changed' } } };
+      expect(work.work(id)).toMatchObject(stopped);
+      expect(work.steps(id)).toContain('turn_off unknown result_unknown');
+      const before = [...sent];
+
+      says.settle.set(missing, OFF);
+      expect(await work.engine.check(id)).toMatchObject({ ok: true });
+      for (let hours = 0; hours < 3; hours++) await work.later(60 * MINUTE);
+      expect(work.steps(id)).not.toContain('turn_off unknown result_unknown');
+      expect(work.work(id)).toMatchObject(stopped);
+      expect(sent).toEqual(before);
+
+      expect(work.engine.again(id, null)).toMatchObject({ ok: true });
+      await work.engine.idle();
+      expect(sent).toEqual([...before, 'copy']);
+      expect(work.work(id)).toMatchObject({ state: 'done', code: null, facts: { halted: null } });
+    },
+  );
 });
 
 describe('a result that is read late', () => {

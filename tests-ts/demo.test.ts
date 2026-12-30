@@ -273,8 +273,12 @@ describe('the pretend servers of the demo', () => {
   });
 
   it('sign the demo administrator in without asking anybody', async () => {
-    const connect = vi.spyOn(net.Socket.prototype, 'connect');
-    const fetched = vi.spyOn(globalThis, 'fetch');
+    // Neither does what it is asked: a mistake here must not reach a network.
+    const nothing = () => {
+      throw new Error('The demo asked somebody.');
+    };
+    const connect = vi.spyOn(net.Socket.prototype, 'connect').mockImplementation(nothing);
+    const fetched = vi.spyOn(globalThis, 'fetch').mockImplementation(nothing);
     for (let start = 0; start < 2; start++) {
       const demo = new DemoServers();
       const { url, id } = demo.jellyfin;

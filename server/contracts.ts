@@ -759,7 +759,11 @@ export interface RecordsChange extends RecordsRead {
     readonly person: PersonId;
   };
   setKeep(id: PersonId, keep: Keep): void;
-  /** Sets `linked_by` to `owner`, and `set_up_at` because the account already works (C). */
+  /**
+   * Sets `linked_by` to `owner`, and `set_up_at` because the account already works (C). The one
+   * exception: an account that still has a kept login and was never set up keeps `set_up_at`
+   * empty, because it was made here and has no template yet.
+   */
   linkAccount(id: AccountId, person: PersonId, slot: Slot): void;
   unlinkAccount(id: AccountId): void;
   addNotTheirs(row: NotTheirs): void;
@@ -873,6 +877,8 @@ export interface Records extends RecordsRead {
  * connections once (C). It fails with a `StartFailure`. `observe_only` is given by `server/main.ts`
  * (J) and has no default: in such a start `createWork` refuses all new work with `observe_only`.
  * It returns a promise so that files can be copied (section 7, "0.2b last round").
+ * Demo mode opens its records only in a folder that `claimDemoFolder` of `server/demo.ts` has
+ * accepted; that function alone says whether a demo may use a folder, and this one does not ask.
  * From 1.1. For 2.8 and 3.2.
  */
 export type OpenRecords = (options: {

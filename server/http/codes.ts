@@ -127,6 +127,7 @@ export const SHARED_CODES = [
   'changed', // A fact this relied on is different now. Always 409 on a route. D, E
   'not_connected', // That service was never connected, or is switched off. E
   'media_offline', // Emby or Jellyfin is connected and did not answer. E
+  'media_busy', // It answered and is busy with something that must finish first, such as a scan. E
   'media_refused', // Emby or Jellyfin answered 401 or 403. D, E
   'wrong_server', // Another server answers than the one linked. C, E
   'discord_offline', // Discord is connected and did not answer. E

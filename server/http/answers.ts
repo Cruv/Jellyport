@@ -168,6 +168,7 @@ export interface CodeFacts {
   too_many_tries: { retry_after_seconds: number };
   busy: { work_id: WorkId | null };
   media_offline: { server: MediaServer };
+  media_busy: { server: MediaServer };
   media_refused: { server: MediaServer };
   wrong_server: { server: MediaServer };
   role_missing: { role_ids: readonly DiscordId[] };

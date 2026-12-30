@@ -28,6 +28,7 @@ import type {
   Sent,
   Settled,
   Step,
+  StepKey,
   StepOf,
   StoredCopy,
   Target,
@@ -372,6 +373,20 @@ const accountAt = <S extends MediaServer>(records: RecordsRead, target: Target<S
     ) ?? null) as AccountOn<S> | null;
 };
 
+/**
+ * When the Emby account of this pair went off, if that is known and later than the work's own moment:
+ * it was on again meanwhile, and its last day is only in a file made after that (7, "2.6 reviews").
+ * An account that is on has no `off_at`.
+ */
+function ownMoment(records: RecordsRead, work: Work, item: number): Time | null {
+  const pair = pairsOf(work)[item]; // Work without pairs has steps too, and its check stops it.
+  const off_at = pair && records.account(pair.emby)?.off_at;
+  const { next_file } = work.facts;
+  return off_at && next_file && Date.parse(off_at) > Date.parse(next_file.turned_off_at)
+    ? off_at
+    : null;
+}
+
 /** Both accounts of a committed copy still belong to the person of the work. */
 const stillLinked = (records: RecordsRead, work: Work, target: StepOf<'copy'>['target']) =>
   target !== null &&
@@ -412,10 +427,21 @@ export function moveRules(options: MoveOptions): MoveRules {
    * DECISION: while the next Emby file is there and the Jellyfin file cannot be used, the work goes
    * on waiting, because each night brings a new pair. After the 72 hours it stops with the file that
    * is missing. "Try again" after that copies if the file is there by then, and stops again if not.
+   *
+   * The file of a pair with a moment of its own (`ownMoment`) has to be made after that too, so the
+   * files that another pair used can be too old for it, and it takes the newest.
+   *
+   * DECISION: the 72 hours stay those of the work, for such a pair too: `goes_on` and
+   * `lastCopyRunsOutAt` know no other time.
    */
-  async function nextFiles(work: Work): Promise<NonNullable<Work['facts']['files']> | Halt> {
+  async function nextFiles(
+    records: RecordsRead,
+    work: Work,
+    item: number,
+  ): Promise<NonNullable<Work['facts']['files']> | Halt> {
     const { files: used, next_file: next } = work.facts;
-    if (used) return used;
+    const own = ownMoment(records, work, item);
+    if (used && !own) return used;
     if (!next) return stopWith(changedAccount(null));
     const { history, items } = await files.ready();
     const later = (at: Time) => Date.parse(at) > Date.parse(next.turned_off_at);
@@ -423,7 +449,8 @@ export function moveRules(options: MoveOptions): MoveRules {
       history.ready &&
       !next.known.includes(history.fingerprint) &&
       later(history.import_began_at) &&
-      later(history.made_at);
+      later(history.made_at) &&
+      (!own || Date.parse(history.made_at) > Date.parse(own));
     if (is_next && items.ready) return { history: history.id, items: items.id };
     if (now() < runsOut(next)) return { how: 'wait_for_file' };
     if (is_next && !items.ready) {
@@ -623,7 +650,10 @@ export function moveRules(options: MoveOptions): MoveRules {
   };
 
   const end_emby: WorkPlan<'end_emby'> = {
-    /** Every account is off before the first copy, so that one wait is enough for all of them. */
+    /**
+     * Every account is off before the first copy, so that one wait is enough for all of them. A pair
+     * that has to wait for a later file is copied last, or it would hold up the others.
+     */
     steps: (work, records) => [
       ...itemsOf(work).flatMap((item): PlannedStep[] => [
         { n: item * 3 + 1, action: 'turn_off', item },
@@ -631,7 +661,10 @@ export function moveRules(options: MoveOptions): MoveRules {
           ? [{ n: item * 3 + 2, action: 'send_emby_off', item } as const]
           : []),
       ]),
-      ...itemsOf(work).map((item) => ({ n: item * 3 + 3, action: 'copy', item }) as const),
+      ...[
+        ...itemsOf(work).filter((item) => !ownMoment(records, work, item)),
+        ...itemsOf(work).filter((item) => ownMoment(records, work, item)),
+      ].map((item) => ({ n: item * 3 + 3, action: 'copy', item }) as const),
     ],
     check: checkAll,
     reason_gone: () => null, // Never automatic (F).
@@ -727,7 +760,7 @@ export function moveRules(options: MoveOptions): MoveRules {
       const last = work.kind === 'end_emby';
       madeUnasked(work, item);
       if (!pairsFit(pairsOf(work))) return stopWith(changedAccount(null));
-      const chosen = await (last ? nextFiles(work) : filesFor(work));
+      const chosen = await (last ? nextFiles(records, work, item) : filesFor(work));
       if (isHalt(chosen)) return chosen;
       const checked = await checkPair(records, work, item, chosen, stop);
       if ('how' in checked) return checked;
@@ -883,6 +916,46 @@ export function moveRules(options: MoveOptions): MoveRules {
       });
   }
 
+  /**
+   * Whether newer work has turned this account on or off after our request was sent. Its result can be
+   * read much later, by "Check" on work that the owner had left, and the account as it is by then is
+   * what the newer work made of it (7, "2.6 reviews"). The newer step has to be `done` and sent: one
+   * that found the account so already changed nothing, so what is read is still ours.
+   */
+  function isOvertaken(change: RecordsRead, { work_id, n, attempt }: StepKey): boolean {
+    const own = change.steps(work_id).find((step) => step.n === n && step.attempt === attempt);
+    if (!own || own.action !== 'turn_off' || !own.target || !own.sent_at) return false;
+    const { target, sent_at } = own;
+    return change
+      .view()
+      .steps.some(
+        (other) =>
+          (other.action === 'turn_on' || other.action === 'turn_off') &&
+          other.state === 'done' &&
+          other.sent_at !== null &&
+          other.sent_at > sent_at &&
+          other.target !== null &&
+          other.target.server === target.server &&
+          other.target.server_id === target.server_id &&
+          other.target.account_id === target.account_id,
+      );
+  }
+
+  /**
+   * The same for the turn-off of this pair, for the message that follows it. Only the attempt that is
+   * `done` counts: a refused one was overtaken by our own next attempt.
+   */
+  const offIsOvertaken = (records: RecordsRead, work: Work, item: number): boolean =>
+    records
+      .steps(work.id)
+      .some(
+        (step) =>
+          step.action === 'turn_off' &&
+          step.state === 'done' &&
+          step.facts.item === item &&
+          isOvertaken(records, step),
+      );
+
   function turnedOff(
     work_id: Work['id'],
     item: number,
@@ -890,21 +963,34 @@ export function moveRules(options: MoveOptions): MoveRules {
     planned: PlannedSwitch,
     outcome: Sent<AccountOutcome> | { readonly state: 'already'; readonly target: Target },
   ): Ended<'turn_off'> {
-    // `off_by` stays as it is: this app did not turn it off (D).
-    if (outcome.state === 'already')
-      return { how: 'ended', outcome, write: (change) => isOff(change, work_id) };
-    if (outcome.state !== 'done') return { how: 'ended', outcome };
+    if (outcome.state === 'unknown') return { how: 'ended', outcome };
+    let stops: Refusal<WorkCode> | undefined;
     return {
       how: 'ended',
-      outcome: { state: 'done', value: { item, planned, is_on: null } },
-      write(change) {
+      outcome:
+        outcome.state === 'done'
+          ? { state: 'done', value: { item, planned, is_on: null } }
+          : outcome,
+      write(change, key) {
         const account = accountAt(change, target);
+        // What this step shows is written with the step, and nothing of it about the account.
+        if (isOvertaken(change, key)) {
+          stops = changedAccount(account);
+          return;
+        }
+        // `off_by` stays as it is: this app did not turn it off (D).
+        if (outcome.state === 'already') return isOff(change, work_id);
+        if (outcome.state !== 'done') return;
         const facts = { server: 'emby', account: target.name, off_by: 'emby_ended' } as const;
         if (account)
           change.setAccountOn(account.id, { is_on: false, off_by: 'emby_ended', off_at: time() });
         const { person_id } = change.work(work_id)!;
         change.addHistory({ person_id, code: 'account_turned_off', facts });
         isOff(change, work_id);
+      },
+      /** Read by the engine after `write`, in the same commit. */
+      get stops() {
+        return stops;
       },
     };
   }
@@ -1036,6 +1122,9 @@ export function moveRules(options: MoveOptions): MoveRules {
       const person = records.person(work.person_id)!;
       const not = (refusal: Refusal<NotSentCode>) => messageHalt(target, refusal);
       if (account.person_id !== person.id) return not(changedAccount(account));
+      // DECISION: it says that Emby is off because of this work. Newer work has decided since, and
+      // may have turned it on again, so nobody is told.
+      if (offIsOvertaken(records, work, item)) return not(changedAccount(account));
       if (!hasMessages(records, person))
         return not(refuse('not_connected', { service: 'discord' }));
 

@@ -1051,3 +1051,288 @@ describe('turning the Emby account off', () => {
     });
   });
 });
+
+// --- a result that is read after newer work has switched the account ------------------------------
+
+describe('a turn-off whose result is read after newer work has switched the account', () => {
+  /**
+   * What the work of 2.6 leaves behind, whose rules are not in this table: work that turned the
+   * Emby account on or off. `sent` false: it found the account so already.
+   */
+  async function switched(on: boolean, sent = true): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, 5)); // Later than all that is there.
+    const { records } = m.work;
+    const account = m.record('emby', NAME);
+    if (account.server !== 'emby') throw new Error('The wrong server.');
+    const target = {
+      server: 'emby',
+      server_id: account.server_id,
+      account_id: account.account_id,
+      name: NAME,
+    } as const;
+    const action = on ? 'turn_on' : 'turn_off';
+    m.emby(NAME).policy.IsDisabled = !on;
+    const asked = { accounts: [account.id], because: 'owner' } as const;
+    const base = { person_id: m.work.person(NAME).id, by: 'owner' } as const;
+    const request_id = `request-${Math.random()}`;
+    records.change((change) => {
+      const created = change.createWork(
+        on
+          ? { ...base, kind: 'turn_on', asked: { accounts: asked.accounts }, request_id }
+          : { ...base, kind: 'turn_off', asked, request_id },
+      );
+      if (created.how !== 'created') throw new Error('The work was not made.');
+      const { id } = created.work;
+      change.moveWork(id, { state: 'running', waits_for: null, code: null, finished_at: null });
+      const key = { work_id: id, n: 1, attempt: 1 };
+      const facts = { item: 0, planned: { before: 'a', after: 'b' }, is_on: null } as never;
+      change.addStep(key, action, { item: 0, planned: null, is_on: null });
+      if (sent) {
+        change.markSent({ key, action, target, facts, login: null });
+        change.settleStep<'turn_on' | 'turn_off'>(key, { state: 'done', value: facts });
+        change.setAccountOn(
+          account.id,
+          on
+            ? { is_on: true, off_by: null, off_at: null }
+            : { is_on: false, off_by: 'owner', off_at: new Date(m.work.now()).toISOString() },
+        );
+      } else change.settleStep<'turn_on' | 'turn_off'>(key, { state: 'already', target });
+      change.endWork(id, { state: 'done', code: null });
+    });
+  }
+  /** End Emby that does its part and whose result cannot be read, and that the owner leaves. */
+  async function left(): Promise<WorkId> {
+    const id = m.endEmby(NAME, [NAME, NAME]);
+    let down: { remove(): void } | null = null;
+    m.fault('emby', 'set_policy', {
+      kind: 'meanwhile',
+      when: 'after',
+      do: () => {
+        const fault = { kind: 'status', status: 503 } as const;
+        down = m.fault('emby', 'info', fault, { times: Infinity });
+      },
+    });
+    await m.work.settle();
+    expect(m.work.steps(id)).toEqual(['turn_off unknown media_offline']);
+    m.leave(id);
+    down!.remove();
+    return id;
+  }
+  const check = async (id: WorkId) => {
+    expect(await m.work.engine.check(id)).toMatchObject({ ok: true });
+    await m.work.settle();
+  };
+  /** All that is written about the account, and in the history. */
+  const written = () => ({
+    account: m.record('emby', NAME),
+    history: m.work.history(NAME).filter((code) => code !== 'work_ended'),
+    sent: m.writes().length,
+  });
+
+  it('writes nothing about the account or the wait, and stops the work', async () => {
+    await copied();
+    const earlier = m.endEmby(NAME, [NAME, NAME]);
+    await m.work.settle();
+    await switched(true);
+    const id = await left();
+    await switched(true);
+    await switched(false);
+    await m.work.later(24 * HOUR);
+    const before = written();
+    expect(before.account).toMatchObject({ is_on: false, off_by: 'owner' });
+
+    await check(id);
+    expect(m.work.work(id)).toMatchObject({ state: 'stopped', code: 'changed' });
+    expect(m.stopped(id)).toMatchObject({
+      facts: { seen: null, is_on: null, account: { server: 'emby', name: NAME, is_on: false } },
+    });
+    expect(m.work.steps(id)).toEqual(['turn_off done']); // As it was read.
+    expect(m.work.work(id).facts.next_file).toBeNull();
+    expect(written()).toEqual(before);
+    expect(m.work.work(earlier)).toMatchObject({ state: 'waiting', waits_for: 'next_emby_file' });
+    again = ['set_policy']; // One for each End Emby.
+  });
+
+  it('is ours when the newer work only found the account off', async () => {
+    await copied();
+    const id = await left();
+    await switched(false, false);
+    await m.work.later(24 * HOUR);
+    await check(id);
+    expect(m.record('emby', NAME)).toMatchObject({ is_on: false, off_by: 'emby_ended' });
+    expect(m.work.history(NAME)).toContain('account_turned_off');
+    expect(m.work.work(id)).toMatchObject({ state: 'waiting', waits_for: 'next_emby_file' });
+    expect(m.work.work(id).facts.next_file).not.toBeNull();
+  });
+
+  it('that shows the account on also stops the work with `changed`', async () => {
+    await copied();
+    const id = await left();
+    await switched(true);
+    await m.work.later(24 * HOUR);
+    const before = written();
+    await check(id);
+    expect(m.work.work(id)).toMatchObject({ state: 'stopped', code: 'changed' });
+    expect(m.work.steps(id)).toEqual(['turn_off not_done no_effect']);
+    expect(m.work.work(id).facts.next_file).toBeNull();
+    expect(written()).toEqual(before);
+    expect(before.account).toMatchObject({ is_on: true, off_by: null });
+  });
+
+  it.each(['off', 'on'])(
+    'sends nothing at "Try again", with the account %s by then, and copies nothing',
+    async (by_then) => {
+      await copied();
+      const id = await left();
+      await switched(true);
+      await switched(false);
+      await m.work.later(24 * HOUR);
+      await check(id);
+      if (by_then === 'on') await switched(true);
+      m.watch(NAME, NEW);
+      m.files.night(); // Made after all of it, so only the work itself can hold the copy back.
+      const before = written();
+      expect(await m.tryAgain(id)).toMatchObject({ ok: true });
+      expect(m.work.work(id)).toMatchObject({ state: 'stopped', code: 'changed' });
+      // The turn-off has its result. The message is given up, and the copy has no turn-off to wait for.
+      expect(m.work.steps(id)).toEqual(['turn_off done', 'send_emby_off not_done changed']);
+      expect(m.work.work(id).facts.next_file).toBeNull();
+      expect(written()).toEqual({
+        ...before,
+        history: [...before.history, 'emby_off_message'],
+      });
+      expect(isOff()).toBe(by_then === 'off');
+      expect(m.marked(NAME)).not.toContain(NEW);
+    },
+  );
+
+  describe('with two pairs', () => {
+    /** Both pairs are copied, and End Emby is asked for in this order. */
+    async function endBoth(...names: string[]): Promise<WorkId> {
+      m.work.keep(NAME, 'free');
+      m.work.link('emby', 'fenwick', NAME, 2);
+      m.work.link('jellyfin', 'fenwick', NAME, 2);
+      m.files.night();
+      const pairs = names.map((name): [string, string] => [name, name]);
+      m.copy(NAME, ...pairs);
+      await m.work.settle();
+      return m.endEmby(NAME, ...pairs);
+    }
+    /** NAME is on for some hours, and watches a title after the file of that night. */
+    async function onAndOffAgain(): Promise<void> {
+      await switched(true);
+      await m.work.later(6 * HOUR);
+      m.files.night();
+      m.watch(NAME, NEW);
+      await switched(false);
+    }
+    const copies = () => m.work.history(NAME).filter((code) => code === 'history_copied').length;
+    const copiedAt = (name: string) => {
+      const account = m.record('jellyfin', name);
+      return account.server === 'jellyfin' ? account.copied_at : null;
+    };
+    /** The other pair is copied from the file there is, and NAME from the one after its own time. */
+    async function expectOneAfterTheOther(id: WorkId): Promise<void> {
+      const waits = { state: 'waiting', waits_for: 'next_emby_file' };
+      expect(m.work.work(id)).toMatchObject(waits);
+      expect(copies()).toBe(3);
+      expect(m.marked(NAME)).not.toContain(NEW);
+      const other = copiedAt('fenwick');
+      await m.work.settle(); // The file that is too old for NAME is still the newest.
+      expect(m.work.work(id)).toMatchObject(waits);
+
+      await nextNight();
+      expect(m.work.work(id)).toMatchObject({ state: 'done', code: null });
+      expect(copies()).toBe(4);
+      expect(copiedAt('fenwick')).toBe(other);
+      expect(m.marked(NAME)).toContain(NEW);
+      expect(m.record('emby', NAME)).toMatchObject({ is_on: false, off_by: 'owner' });
+    }
+
+    it('copies the other one at "Try again", and this one from a file of its own', async () => {
+      const id = await endBoth('fenwick', NAME);
+      let down: { remove(): void } | null = null;
+      const lose = () => {
+        const fault = { kind: 'status', status: 503 } as const;
+        down = m.fault('emby', 'info', fault, { times: Infinity });
+      };
+      m.fault('emby', 'set_policy', { kind: 'meanwhile', when: 'after', do: lose }, { skip: 1 });
+      await m.work.settle();
+      const first = ['turn_off done', 'send_emby_off done'];
+      expect(m.work.steps(id)).toEqual([...first, 'turn_off unknown media_offline']);
+      const { next_file } = m.work.work(id).facts;
+      expect(next_file).not.toBeNull(); // That of the other pair.
+      m.leave(id);
+      down!.remove();
+      await onAndOffAgain();
+
+      await check(id);
+      expect(m.work.work(id)).toMatchObject({ state: 'stopped', code: 'changed' });
+      expect(m.work.work(id).facts.next_file).toEqual(next_file);
+      await m.tryAgain(id);
+      await expectOneAfterTheOther(id);
+      expect(m.work.steps(id)).toEqual([
+        ...[...first, 'copy done'],
+        ...['turn_off done', 'send_emby_off not_done changed', 'copy done'],
+      ]);
+    });
+
+    it.each([
+      ['first', [NAME, 'fenwick']],
+      ['last', ['fenwick', NAME]],
+    ])('does not let the wait of this one hold up the other, asked for %s', async (_, names) => {
+      const id = await endBoth(...names);
+      await m.work.settle();
+      await onAndOffAgain();
+      await m.work.settle();
+      await expectOneAfterTheOther(id);
+    });
+  });
+
+  it('waits no longer than the work does for a file of its own', async () => {
+    const id = await waiting();
+    await m.work.later(60 * HOUR);
+    m.files.night();
+    await switched(true);
+    await switched(false);
+    await m.work.settle();
+    expect(m.work.work(id)).toMatchObject({ state: 'waiting', waits_for: 'next_emby_file' });
+    await m.work.later(13 * HOUR);
+    expect(m.stopped(id)).toMatchObject({
+      code: 'history_not_ready',
+      facts: { reason: 'file_too_old' },
+    });
+    // The way on, once there is a later file.
+    m.files.night();
+    await m.tryAgain(id);
+    expect(m.work.work(id).state).toBe('done');
+  });
+
+  it.each(['later', 'null', 'on'] as const)(
+    'takes the moment of the account itself without newer work: %s',
+    async (moment) => {
+      const id = await waiting();
+      await m.work.later(12 * HOUR);
+      m.files.night({ made_at: m.work.now() - 6 * HOUR });
+      m.watch(NAME, NEW);
+      const on = moment === 'on';
+      m.emby(NAME).policy.IsDisabled = !on;
+      const off_at = moment === 'later' ? new Date(m.work.now()).toISOString() : null;
+      m.work.records.change((change) =>
+        change.setAccountOn(
+          m.id('emby', NAME),
+          on ? { is_on: true, off_by: null, off_at: null } : { is_on: false, off_by: null, off_at },
+        ),
+      );
+      await m.work.settle();
+      if (moment === 'later') {
+        expect(m.work.work(id)).toMatchObject({ state: 'waiting', waits_for: 'next_emby_file' });
+        expect(m.work.steps(id)).toEqual(ENDED.slice(0, 2));
+        await nextNight();
+      }
+      expect(m.work.work(id).state).toBe('done');
+      expect(m.work.steps(id)).toEqual(ENDED);
+      expect(m.marked(NAME).includes(NEW)).toBe(moment === 'later');
+    },
+  );
+});

@@ -1094,12 +1094,25 @@ export interface TransferReader {
  */
 export interface TransferClient extends TransferReader {
   migrationCapabilities: NonNullable<MediaAPI['migrationCapabilities']>;
+  /**
+   * An error of the server comes through as the carried client threw it (`MediaError` with its
+   * `statusCode`, `CatalogChangedError`). When the gate's own check before the write refuses, it
+   * throws a `GateRefused`, and nothing was sent for that title.
+   */
   updateUserData(userId: string, itemId: string, marks: MarksToAdd): Promise<void>;
   /**
    * Re-reads the server, the account, its protection and its whole permissions, and compares them
    * with what they were when this client was given out. Before the first write and every 100 (4.1).
    */
   recheck(): Promise<Result<void, WorkCode>>;
+}
+
+/**
+ * Thrown by the narrow client when the gate's own check before a write refuses (4.1, 3): the
+ * refusal says why, as `recheck` would have. From 1.2. For 1.3.
+ */
+export interface GateRefused extends Error {
+  readonly refusal: Refusal<WorkCode>;
 }
 
 /** The refusals of a gate read (D, E). From 1.2. For 2.1 and 2.4 to 2.7. */
@@ -1171,10 +1184,14 @@ export interface MediaGate {
     target: Target,
     on: boolean,
   ): Promise<Result<PlannedSwitch | { readonly already: true }, GateCode>>;
+  /**
+   * `already`: somebody else switched the account as wanted between the plan and this call. No
+   * request goes out, and the answer goes to `settleStep` as it came (D).
+   */
   switchAccount(
     step: StepRef<'turn_on' | 'turn_off'>,
     planned: PlannedSwitch,
-  ): Promise<AccountOutcome>;
+  ): Promise<AccountOutcome | { readonly state: 'already'; readonly target: Target }>;
   settleSwitch(target: Target, planned: PlannedSwitch): Promise<Settled<AccountOutcome>>;
 
   /**

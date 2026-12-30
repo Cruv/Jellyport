@@ -17,7 +17,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CopySource, FileId } from '../server/contracts.js';
 import { SecretCipher } from '../server/crypto.js';
-import { claimDemoFolder, DemoServers, leaveDemoFolder } from '../server/demo.js';
+import { claimDemoFolder, DemoServers, refuseDemoData } from '../server/demo.js';
 import type { ServerId } from '../server/http/answers.js';
 import { nameKey } from '../server/identity.js';
 import type { MediaAPI } from '../server/media.js';
@@ -184,7 +184,7 @@ describe('the folder of a demo', () => {
     expect(refusal(folder)).toBeNull();
   });
 
-  it('is no longer one after real files were put there, or a real start', () => {
+  it('is no longer one after real files were put there, and is refused by a real start', () => {
     const folder = join(root, 'demo');
     const demo = () => {
       rmSync(folder, { recursive: true, force: true });
@@ -195,21 +195,29 @@ describe('the folder of a demo', () => {
     demo();
     writeFileSync(join(folder, 'jellyport-1.key'), randomBytes(32));
     expectRefused(folder);
+    // A start that is no demo refuses the folder and leaves it the demo's.
     demo();
-    leaveDemoFolder(folder);
+    const found = expect.objectContaining({ code: 'demo_data_found' });
+    expect(() => refuseDemoData(folder)).toThrow(found);
+    expect(refusal(folder)).toBeNull();
+    // Somebody who takes the mark away by hand has made it a real one.
+    rmSync(join(folder, 'jellyport-demo'));
+    refuseDemoData(folder);
     expectRefused(folder);
-    // A mark that leads elsewhere is no mark.
+    // A mark that leads elsewhere is no mark for a demo, and still one for a real start.
     demo();
     const mark = join(folder, 'jellyport-demo');
     writeFileSync(join(root, 'elsewhere'), readFileSync(mark));
     rmSync(mark);
     symlinkSync(join(root, 'elsewhere'), mark);
     expectRefused(folder);
-    // A start that broke off before `seal` cannot be told from a real one.
+    expect(() => refuseDemoData(folder)).toThrow(found);
+    // A start that broke off before `seal` cannot be told from a real one, and is nobody's.
     rmSync(folder, { recursive: true });
     claimDemoFolder(folder);
     openRecords(folder);
     expectRefused(folder);
+    expect(() => refuseDemoData(folder)).toThrow(found);
   });
 });
 

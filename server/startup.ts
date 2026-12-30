@@ -8,16 +8,17 @@ const safeErrors = new Map([
     'JELLYPORT_ALLOWED_HOSTS must contain comma-separated hostnames without schemes, paths, ports, or wildcards.',
   ],
   [
-    'The Jellyport database has no encryption key. Restore secret.key from the same backup.',
-    'The existing database is missing its encryption key. Restore secret.key and the database from the same backup; do not generate a replacement key.',
+    'The Jellyport database has no encryption key. Restore jellyport-1.key from the same backup.',
+    'The existing database is missing its encryption key. Restore jellyport-1.key and jellyport-1.db from the same backup; do not generate a replacement key.',
   ],
+  // The next two keys are the exact texts thrown by crypto.ts, which still names the old file.
   [
     'Invalid Jellyport encryption key. Restore the original secret.key from backup.',
-    'The encryption key is invalid. Restore the original secret.key from backup.',
+    'The encryption key is invalid. Restore the original jellyport-1.key from backup.',
   ],
   [
     'Saved Jellyport secrets could not be decrypted. Restore the matching database and secret.key.',
-    'Saved secrets could not be decrypted. Restore the matching database and secret.key from backup.',
+    'Saved secrets could not be decrypted. Restore the matching jellyport-1.db and jellyport-1.key from backup.',
   ],
 ]);
 
@@ -28,7 +29,7 @@ export function startupFailureDetail(error: unknown): string {
   switch (code) {
     case 'EACCES':
     case 'EPERM':
-      return 'Permission denied. Make the mounted data directory and its existing database, journal files and secret.key owned by the configured container user and group.';
+      return 'Permission denied. Make the mounted data directory and its existing jellyport-1.db, journal files and jellyport-1.key owned by the configured container user and group.';
     case 'EROFS':
       return 'The data volume is read-only. Mount the Jellyport data directory with write access.';
     case 'ENOSPC':

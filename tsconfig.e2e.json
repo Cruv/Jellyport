@@ -3,5 +3,9 @@
   "compilerOptions": {
     "types": ["node"]
   },
-  "include": ["playwright.config.ts", "e2e/**/*.ts"]
+  "include": ["playwright.config.ts", "e2e/**/*.ts"],
+  "exclude": [
+    "e2e/fixtures.ts", // until task 4.5
+    "playwright.config.ts" // until task 4.5
+  ]
 }

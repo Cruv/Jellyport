@@ -1,20 +1,19 @@
-import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createMatcher, type MatchPlan, type PreparedMatcher } from './matching.js';
 import {
-  isObject,
+  createMatcher,
+  type MatchPlan,
+  type PathMapping,
+  type PreparedMatcher,
+} from './matching.js';
+import {
   type MediaAPI,
   type MediaItem,
-  type MediaUser,
   type MediaUserDataPatch,
-  type MediaPlaylist,
   type MigrationCapabilities,
   type MigrationCapabilityProbe,
 } from './media.js';
 import { MediaError, ServiceError } from './errors.js';
-import type { Store } from './store.js';
-import type { Settings } from './types.js';
 
 const playable = new Set([
   'Movie',
@@ -128,7 +127,7 @@ export function mergeUserData(
 export function statePlan(
   source: MediaItem[],
   target: MediaItem[],
-  settings: Settings,
+  settings: { path_mappings: PathMapping[] },
   scope: MigrationScope = 'complete',
   preparedMatcher?: PreparedMatcher,
 ): MatchPlan {
@@ -136,58 +135,6 @@ export function statePlan(
   return match(source.filter((item) => hasMigrationState(item, scope)));
 }
 
-export function portableConfiguration(
-  source: unknown,
-  template: unknown,
-): { configuration: Record<string, unknown>; copied: string[] } {
-  const configuration = isObject(template) ? structuredClone(template) : {};
-  const copied: string[] = [];
-  if (!isObject(source)) return { configuration, copied };
-  for (const key of [
-    'PlayDefaultAudioTrack',
-    'DisplayMissingEpisodes',
-    'HidePlayedInLatest',
-    'RememberAudioSelections',
-    'RememberSubtitleSelections',
-    'EnableNextEpisodeAutoPlay',
-  ]) {
-    if (typeof source[key] === 'boolean') {
-      configuration[key] = source[key];
-      copied.push(key);
-    }
-  }
-  for (const key of ['AudioLanguagePreference', 'SubtitleLanguagePreference']) {
-    if (
-      typeof source[key] === 'string' &&
-      source[key].length <= 64 &&
-      !/[\u0000-\u001f\u007f]/.test(source[key])
-    ) {
-      configuration[key] = source[key];
-      copied.push(key);
-    }
-  }
-  if (
-    typeof source.SubtitleMode === 'string' &&
-    ['Default', 'Always', 'OnlyForced', 'None', 'Smart'].includes(source.SubtitleMode)
-  ) {
-    configuration.SubtitleMode = source.SubtitleMode;
-    copied.push('SubtitleMode');
-  }
-  return { configuration, copied };
-}
-
-export interface SourcePlaylist {
-  playlist: MediaPlaylist;
-  items: MediaItem[];
-  error?: string;
-}
-export interface SourceSnapshot {
-  catalog?: { captured_at: string; items: number };
-  user: MediaUser;
-  items: MediaItem[];
-  playlists: SourcePlaylist[];
-  warnings: string[];
-}
 export interface MigrationDetails {
   /** Aggregate destination mutation measurements, excluding account and item identities. */
   write_metrics?: {
@@ -248,80 +195,8 @@ export function migrationWarning(details: MigrationDetails, message: string): vo
     details.warnings.push(message);
 }
 
-export async function readMigrationSource(
-  emby: MediaAPI,
-  sourceId: string,
-  scope: MigrationScope = 'complete',
-  savedItems?: MediaItem[],
-  signal?: AbortSignal,
-  verifiedUser?: MediaUser,
-): Promise<SourceSnapshot> {
-  if (!Array.isArray(savedItems))
-    throw new ServiceError(
-      'Prepared source history is required. Read bounded user state or a saved snapshot before migration.',
-    );
-  const check = () => signal?.throwIfAborted();
-  check();
-  const user = verifiedUser ?? (await emby.user(sourceId));
-  check();
-  const items = savedItems;
-  const result: SourceSnapshot = { user, items, playlists: [], warnings: [] };
-  if (scope !== 'complete') return result;
-  if (!emby.playlists || !emby.playlistItems) {
-    result.warnings.push('This source client cannot read playlists.');
-    return result;
-  }
-  try {
-    check();
-    const playlists = await emby.playlists(sourceId);
-    check();
-    if (playlists.length > 500)
-      result.warnings.push(
-        'Only the first 500 source playlists were read. Remaining playlists were skipped.',
-      );
-    let total = 0;
-    let retainedBytes = 0;
-    for (const playlist of playlists.slice(0, 500)) {
-      check();
-      try {
-        const entries = await emby.playlistItems(playlist.Id, sourceId);
-        check();
-        retainedBytes += Buffer.byteLength(JSON.stringify(playlist));
-        for (const item of entries) {
-          retainedBytes += Buffer.byteLength(JSON.stringify(item));
-          if (retainedBytes > 32 * 1024 * 1024)
-            throw new ServiceError(
-              'The source playlists exceed the supported memory budget. No destination changes were started.',
-            );
-        }
-        if (entries.length > 100_000 - total) {
-          result.warnings.push(
-            'The total source playlist limit of 100,000 entries was reached. Remaining playlists were skipped.',
-          );
-          break;
-        }
-        total += entries.length;
-        result.playlists.push({ playlist, items: entries });
-      } catch (error) {
-        check();
-        if (error instanceof ServiceError) throw error;
-        result.playlists.push({
-          playlist,
-          items: [],
-          error: 'A source playlist could not be read.',
-        });
-      }
-    }
-  } catch (error) {
-    check();
-    if (error instanceof ServiceError) throw error;
-    result.warnings.push('Source playlists could not be read; library data can still migrate.');
-  }
-  return result;
-}
-
 export async function prepareMigrationCapabilities(
-  jellyfin: MediaAPI,
+  jellyfin: Pick<MediaAPI, 'migrationCapabilities'>,
   probe?: MigrationCapabilityProbe,
 ): Promise<MigrationCapabilities | null> {
   try {
@@ -338,7 +213,7 @@ export async function prepareMigrationCapabilities(
 }
 
 export async function migrateItemState(
-  jellyfin: MediaAPI,
+  jellyfin: Pick<MediaAPI, 'updateUserData' | 'migrationCapabilities'>,
   userId: string,
   plan: MatchPlan,
   details: MigrationDetails,
@@ -556,194 +431,4 @@ export async function migrateItemState(
   await Promise.allSettled(Array.from({ length: Math.min(concurrency, groups.length) }, worker));
   if (fatal) throw fatalError;
   return applied;
-}
-
-export async function migratePlaylists(
-  store: Store,
-  settings: Settings,
-  sourceId: string,
-  userId: string,
-  source: SourcePlaylist[],
-  targetItems: MediaItem[],
-  jellyfin: MediaAPI,
-  details: MigrationDetails,
-  stopped: () => void,
-  saved: () => void,
-  preparedMatcher?: PreparedMatcher,
-): Promise<void> {
-  if (!source.length) return;
-  let capabilities: Pick<MigrationCapabilities, 'privatePlaylists' | 'playlistDuplicates'> = {
-    privatePlaylists: false,
-  };
-  try {
-    if (jellyfin.migrationCapabilities) capabilities = await jellyfin.migrationCapabilities();
-  } catch {
-    migrationWarning(
-      details,
-      'Jellyfin private playlist support could not be verified. Check access to /api-docs/openapi.json before retrying. Playlists were skipped.',
-    );
-    return;
-  }
-  if (!capabilities.privatePlaylists || !jellyfin.playlistItems || !jellyfin.createPlaylist) {
-    migrationWarning(
-      details,
-      'Jellyfin does not expose a verified private playlist creation contract. Playlists were skipped.',
-    );
-    return;
-  }
-  const matchPlaylist = preparedMatcher ?? createMatcher(targetItems, settings.path_mappings);
-  for (const entry of source) {
-    stopped();
-    if (entry.error) {
-      migrationWarning(details, entry.error);
-      continue;
-    }
-    try {
-      const plan = matchPlaylist(entry.items);
-      const mapped = new Map(plan.matches.map((match) => [match.source.Id, match.target.Id]));
-      const ids = entry.items.flatMap((item) =>
-        mapped.has(item.Id) ? [mapped.get(item.Id)!] : [],
-      );
-      details.playlist_items_skipped += entry.items.length - ids.length;
-      const requested = capabilities.playlistDuplicates === false ? [...new Set(ids)] : ids;
-      const key = createHash('sha256')
-        .update(
-          JSON.stringify([
-            settings.emby_url,
-            sourceId,
-            entry.playlist.Id,
-            settings.jellyfin_url,
-            userId,
-          ]),
-        )
-        .digest('hex');
-      let record = store.playlistImport(key);
-      let createdHere = false;
-      if (!record) {
-        record = {
-          name: `${String(entry.playlist.Name ?? 'Playlist').slice(0, 160)} (Emby import ${randomUUID().slice(0, 8)})`,
-          status: 'creating',
-        };
-        store.savePlaylistImport(key, record);
-      }
-      if (!record.targetId && record.status !== 'creating') {
-        migrationWarning(
-          details,
-          'An earlier playlist creation had an uncertain outcome. Review Jellyfin before retrying; no duplicate was created.',
-        );
-        continue;
-      }
-      if (!record.targetId) {
-        // Persist uncertainty BEFORE the mutation. A restart/timeout cannot create a second copy.
-        record.status = 'uncertain';
-        store.savePlaylistImport(key, record);
-        const types: Record<string, string> = {
-          Movie: 'Video',
-          Episode: 'Video',
-          Video: 'Video',
-          MusicVideo: 'Video',
-          Trailer: 'Video',
-          Audio: 'Audio',
-          AudioBook: 'Audio',
-          Photo: 'Photo',
-          Book: 'Book',
-        };
-        const first = plan.matches[0]?.target;
-        const mediaType = ['Audio', 'Video', 'Photo', 'Book'].includes(
-          String(entry.playlist.MediaType),
-        )
-          ? String(entry.playlist.MediaType)
-          : first &&
-            (types[first.Type ?? ''] ??
-              (['Audio', 'Video', 'Photo', 'Book'].includes(String(first.MediaType))
-                ? String(first.MediaType)
-                : undefined));
-        // Privacy and membership are set in one request. Never append to a saved copy:
-        // its owner may have made it public/shared since the preceding migration.
-        const created = await jellyfin.createPlaylist(userId, record.name, mediaType, requested);
-        record = { ...record, targetId: created.Id, status: 'ready' };
-        store.savePlaylistImport(key, record);
-        details.playlists_created++;
-        createdHere = true;
-      }
-      stopped();
-      const targetId = record.targetId;
-      if (!targetId) throw new ServiceError('The created playlist did not return an identifier.');
-      const current = await jellyfin.playlistItems(targetId, userId);
-      const observed = current.map((item) => item.Id);
-      const hash = (values: string[]) =>
-        createHash('sha256').update(JSON.stringify(values)).digest('hex');
-      const observedHash = hash(observed);
-      if (
-        record.status === 'complete' &&
-        record.content_hash &&
-        record.content_hash !== observedHash
-      ) {
-        migrationWarning(
-          details,
-          'An imported playlist was edited. Its existing contents were preserved.',
-        );
-        continue;
-      }
-      // The contract can accept ordered repeats without promising to retain them.
-      // Verify either all occurrences or exactly the first occurrences in source order.
-      const matchesRequested = observedHash === hash(requested);
-      const matchesDeduplicated =
-        !matchesRequested &&
-        capabilities.playlistDuplicates === undefined &&
-        observedHash === hash([...new Set(ids)]);
-      if (!matchesRequested && !matchesDeduplicated) {
-        migrationWarning(
-          details,
-          'An imported playlist differs from its source or was not confirmed complete. Review it in Jellyfin. No entries were appended because the copy may now be shared.',
-        );
-        continue;
-      }
-      details.playlist_duplicates_skipped += ids.length - observed.length;
-      if (createdHere) details.playlist_items_added += observed.length;
-      else details.playlists_existing++;
-      record.status = 'complete';
-      record.content_hash = observedHash;
-      store.savePlaylistImport(key, record);
-      saved();
-      if (hasPersonalState(entry.playlist)) {
-        await migrateItemState(
-          jellyfin,
-          userId,
-          {
-            matches: [
-              {
-                source: { ...entry.playlist, Type: 'Playlist' },
-                target: { Id: targetId, Type: 'Playlist' },
-                method: 'import_journal',
-              },
-            ],
-            unmatched: [],
-            ambiguous: [],
-          },
-          details,
-          stopped,
-          saved,
-        );
-      }
-    } catch (error) {
-      stopped();
-      migrationWarning(
-        details,
-        error instanceof MediaError || error instanceof ServiceError
-          ? error.message
-          : 'A playlist could not be migrated. Existing playlists were preserved.',
-      );
-    }
-  }
-  if (details.playlist_items_skipped)
-    migrationWarning(
-      details,
-      'Some playlist entries are missing or ambiguous in Jellyfin and were skipped.',
-    );
-  if (details.playlist_duplicates_skipped)
-    migrationWarning(
-      details,
-      'Duplicate playlist entries were skipped. Readback confirmed the first occurrences in their original order.',
-    );
 }

@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { migrateItemState, migrationDetails, statePlan } from '../server/migration.js';
 import { createMatcher } from '../server/matching.js';
-import { DEFAULT_SETTINGS } from '../server/types.js';
 import {
   captureExpectation,
   evaluateExpectation,
@@ -612,7 +611,6 @@ describe('episode identity collisions through played-state migration', () => {
       UserData: { Played: false, PlaybackPositionTicks: 7, IsFavorite: true },
     };
     const settings = {
-      ...DEFAULT_SETTINGS,
       path_mappings: [{ source: '/source-tv', target: '/target-tv' }],
     };
     return { source, correct, wrong, settings };

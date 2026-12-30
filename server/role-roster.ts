@@ -1,5 +1,10 @@
-import type { IdentityDiscordMember } from './identity-review-types.js';
 import { ServiceError } from './errors.js';
+
+export interface RosterMember {
+  id: string;
+  username: string;
+  roles: string[];
+}
 
 const invalid = () =>
   new ServiceError('Refresh Discord members. The list was incomplete or could not be verified.');
@@ -36,7 +41,7 @@ export async function readRoleRoster(
 ) {
   const expected = count();
   if (!Number.isSafeInteger(expected) || expected < 1 || expected > 10000) throw invalid();
-  const members: IdentityDiscordMember[] = [];
+  const members: RosterMember[] = [];
   let cursor = '0',
     total = 0;
   for (;;) {

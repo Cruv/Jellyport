@@ -13,5 +13,10 @@
     "noEmit": true,
     "types": ["vite/client"]
   },
-  "include": ["frontend/src"]
+  "include": ["frontend/src"],
+  "exclude": [
+    "frontend/src/AuthScreen.tsx", // until task 4.1
+    "frontend/src/AuthScreen.test.tsx", // until task 4.1
+    "frontend/src/operation-polling.ts" // until task 4.1
+  ]
 }

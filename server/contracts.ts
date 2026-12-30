@@ -1174,9 +1174,14 @@ export interface MediaGate {
 
   planTemplate(target: Target<'jellyfin'>): Promise<Result<PlannedTemplate, GateCode>>;
   applyTemplate(step: StepRef<'apply_template'>, planned: PlannedTemplate): Promise<AccountOutcome>;
+  /**
+   * `sent_at`: "nothing of it is there" is `no_effect` only five minutes after sending; before
+   * that it stays `unknown`, because a request that waited inside the server may still land (D).
+   */
   settleTemplate(
     target: Target<'jellyfin'>,
     planned: PlannedTemplate,
+    sent_at: Time,
   ): Promise<Settled<AccountOutcome>>;
 
   /** `already`: the account is as wanted and gets no write. See `settleStep`. */
@@ -1192,7 +1197,12 @@ export interface MediaGate {
     step: StepRef<'turn_on' | 'turn_off'>,
     planned: PlannedSwitch,
   ): Promise<AccountOutcome | { readonly state: 'already'; readonly target: Target }>;
-  settleSwitch(target: Target, planned: PlannedSwitch): Promise<Settled<AccountOutcome>>;
+  /** `sent_at`: "as it was before" is `no_effect` only five minutes after sending (D). */
+  settleSwitch(
+    target: Target,
+    planned: PlannedSwitch,
+    sent_at: Time,
+  ): Promise<Settled<AccountOutcome>>;
 
   /**
    * Whether Jellyfin can change single marks safely (D). It needs no step and no account, so a move

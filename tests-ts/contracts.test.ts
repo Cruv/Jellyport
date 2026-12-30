@@ -372,6 +372,7 @@ describe('shapes', () => {
   it('has the lists of reasons that are not codes, for the words', () => {
     expect(WHY_OFF).toEqual([...OFF_BY, 'somebody_else']);
     expectTypeOf<(typeof WHY_OFF)[number]>().toEqualTypeOf<NonNullable<AccountFact['off']>>();
+    expect(TURN_OFF_BECAUSE).toEqual(['owner', 'plan', 'free_ended']);
     expectTypeOf<(typeof TURN_OFF_BECAUSE)[number]>().toEqualTypeOf<
       WorkAsked['turn_off']['because']
     >();

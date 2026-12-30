@@ -777,7 +777,7 @@ describe('free access', () => {
     expect(done(ask(river, 'free', 'first'))).toBeNull();
     expect(turnsOff(records.view(), river).map(({ id }) => id)).toEqual(on);
     const work = done(ask(river, 'plan', 'second'))!;
-    expect(work.facts.asked).toEqual({ accounts: on, because: 'plan' });
+    expect(work.facts.asked).toEqual({ accounts: on, because: 'free_ended' });
     expect(records.work(work.id)).toMatchObject({ kind: 'turn_off', state: 'waiting' });
     expect(records.person(river)!.keep).toBe('plan');
   });
@@ -806,7 +806,7 @@ describe('free access', () => {
       });
       // Turning off never leaves one out.
       const off = done(ask(river, 'plan', 'second'))!;
-      expect(off.facts.asked).toEqual({ accounts: [emby, jellyfin], because: 'plan' });
+      expect(off.facts.asked).toEqual({ accounts: [emby, jellyfin], because: 'free_ended' });
     },
   );
 
@@ -896,7 +896,7 @@ describe('free access', () => {
     // It is on in Emby by now, and no reading has seen it.
     expect(done(ask(river, 'plan', 'second'))!.facts.asked).toEqual({
       accounts: [id],
-      because: 'plan',
+      because: 'free_ended',
     });
   });
 
@@ -928,7 +928,7 @@ describe('free access', () => {
     done(ask(river, 'free', 'first'));
     expect(done(ask(river, 'plan', 'second'))!.facts.asked).toEqual({
       accounts: [ids[1], ids[2], second],
-      because: 'plan',
+      because: 'free_ended',
     });
   });
 

@@ -355,9 +355,10 @@ export interface WorkAsked {
   copy: { readonly pairs: readonly Pair[] };
   end_emby: { readonly pairs: readonly Pair[] };
   /**
-   * `plan`: automation, the owner's answer to `lost_plan`, or ending free access without a plan, so
+   * `plan`: automation, or the owner's answer to `lost_plan`. `free_ended`: the owner ended free
+   * access, and only `keep` (2.3) writes it. Both leave the account with the `off_by` `plan`, so
    * that somebody who pays again becomes `qualifies_again`. `owner`: any other turn-off by hand.
-   * The server decides, never the browser.
+   * The server decides, never the browser, and no `request_id` says it.
    */
   turn_off: { readonly accounts: readonly AccountId[]; readonly because: TurnOffBecause };
   turn_on: { readonly accounts: readonly AccountId[] };

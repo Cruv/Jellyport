@@ -341,11 +341,14 @@ export const OFF_BY = ['owner', 'plan', 'emby_ended'] as const;
 export type OffBy = (typeof OFF_BY)[number];
 
 /**
- * Why a turn-off was asked for (F). `plan`: automation, the answer to `lost_plan`, or ending free
- * access without a plan. `owner`: any other. The server works it out. From 2.3, 3.1 and 3.2. For
- * 2.6 and the screens.
+ * Why a turn-off was asked for (F). `plan`: automation, or the answer to `lost_plan`; only a loss or
+ * a decrease that was seen counts. `free_ended`: the owner ended free access, so the plan's number
+ * of today decides, with no decrease to go by (7, "2.6 reviews"). `owner`: any other. The server
+ * works it out, and nothing a browser sends says it. An account that goes off by `free_ended` gets
+ * the `off_by` `plan`, so that somebody who pays again becomes `qualifies_again`. From 2.3, 3.1 and
+ * 3.2. For 2.6 and the screens.
  */
-export const TURN_OFF_BECAUSE = ['owner', 'plan'] as const satisfies readonly OffBy[];
+export const TURN_OFF_BECAUSE = ['owner', 'plan', 'free_ended'] as const;
 
 /** One of them (F). From 2.3, 3.1 and 3.2. For 2.6 and the screens. */
 export type TurnOffBecause = (typeof TURN_OFF_BECAUSE)[number];

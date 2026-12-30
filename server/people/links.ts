@@ -217,8 +217,9 @@ export function createLinks(options: {
 
     keep({ person_id, seen, request_id: given, keep }) {
       if (observe_only) return no(refuse('observe_only'));
-      // DECISION: saved with a prefix. Nothing else in the record of the work says that free access
-      // made it, and "turn on" and "turn off" of single accounts look the same.
+      // DECISION: saved with a prefix, so that a repeat of this answer finds its own work and not
+      // that of another request with the same ID. Nothing reads the prefix as a reason: a turn-off
+      // says `free_ended` in what it asks (7, "2.6 reviews").
       const request_id = `keep:${given}`;
       return records.change((change): Answered<Work | null> => {
         const view = change.view();
@@ -256,7 +257,7 @@ export function createLinks(options: {
               : {
                   person_id,
                   kind: 'turn_off',
-                  asked: { accounts, because: 'plan' },
+                  asked: { accounts, because: 'free_ended' },
                   by: 'owner',
                   request_id,
                 },

@@ -1,18 +1,38 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { randomBytes } from 'node:crypto';
+import * as fs from 'node:fs';
 import {
   copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
-  readFileSync,
   readdirSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { Store } from '../server/store.js';
-import { readBackupVerification, verifyBackup } from '../server/backup-verification.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  settingsAt,
+  verifyBackup,
+  type BackupVerification,
+} from '../server/backup-verification.js';
+import { SecretCipher } from '../server/crypto.js';
+import { openRecords } from '../server/db/index.js';
+import { MIGRATIONS } from '../server/db/migrations.js';
+import { SETTING_NAMES } from '../server/http/answers.js';
+import { OwnCopy } from '../server/own-copy.js';
+import { runCommand } from './fixtures/command.js';
+import { materializeOldVolume, VARIANTS } from './fixtures/old-volume/index.js';
+
+vi.setConfig({ testTimeout: 60_000 });
+// Every call is the real one, until a test puts something in between.
+vi.mock('node:fs', async (original) => {
+  const real = await original<typeof import('node:fs')>();
+  return { ...real, copyFileSync: vi.fn(real.copyFileSync), closeSync: vi.fn(real.closeSync) };
+});
 
 const paths: string[] = [];
 function directory() {
@@ -20,90 +40,108 @@ function directory() {
   paths.push(path);
   return path;
 }
-const backupFiles = ['secret.key', 'jellyport.db', 'jellyport.db-wal'];
-
-function retainedSettings() {
-  const live = directory();
-  const backup = directory();
-  const writer = new Store(live);
-  writer.saveSettings({ ...writer.settings(), emby_api_key: 'synthetic-checkpointed' });
-  writer.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-  writer.saveSettings({ ...writer.settings(), emby_api_key: 'synthetic-newer-wal' });
-  writer.saveCredentials('wal-only-job', 'Synthetic', 'synthetic-wal-password', '');
-  return {
-    live,
-    backup,
-    writer,
-    copy() {
-      for (const file of backupFiles) copyFileSync(join(live, file), join(backup, file));
-    },
-  };
-}
-
 afterEach(() => {
   for (const path of paths.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
-describe('offline Jellyport backups', () => {
-  it('authenticates saved encrypted records, writes an external receipt, and leaves both directories intact', () => {
-    const live = directory();
-    const source = new Store(live);
-    source.saveSettings({ ...source.settings(), emby_api_key: 'synthetic-private-key' });
-    source.db.close();
-    const backup = directory();
-    const files = ['secret.key', 'jellyport.db'];
-    for (const file of files) copyFileSync(join(live, file), join(backup, file));
-    const receiptPath = join(directory(), 'backup.verified');
-    const before = files.map((file) => readFileSync(join(backup, file)));
-    const receipt = verifyBackup(backup, live, receiptPath);
-    expect(receipt.encrypted_records).toBe(1);
-    expect(readdirSync(backup).sort()).toEqual(files.toSorted());
-    for (const [index, file] of files.entries()) {
-      expect(readFileSync(join(backup, file))).toEqual(before[index]);
-      expect(readFileSync(join(live, file))).toEqual(before[index]);
-    }
-    expect(readFileSync(receiptPath, 'utf8')).not.toContain(live);
-    const reopened = new Store(live);
-    const foreign = new Store(directory());
-    try {
-      expect(readBackupVerification(reopened, receiptPath)).toEqual(receipt);
-      expect(readBackupVerification(foreign, receiptPath)).toBeNull();
-      const olderReceipt = join(directory(), 'older.verified');
-      writeFileSync(olderReceipt, reopened.encrypt({ ...receipt, format: 1 }));
-      expect(readBackupVerification(reopened, olderReceipt)).toBeNull();
-    } finally {
-      reopened.db.close();
-      foreign.db.close();
-    }
+const PRESENT = { database: 'jellyport-1.db', key: 'jellyport-1.key' };
+const OLD = { database: 'jellyport.db', key: 'secret.key' };
+const layouts = { present: PRESENT, old: OLD };
+const NEWEST = { hour: 1, minute: 2 };
+
+/**
+ * A backup with committed changes that are only in its `-wal`, as a running app leaves it. The live
+ * folder is another one with the same files.
+ */
+async function retained(layout: keyof typeof layouts) {
+  const { database, key } = layouts[layout];
+  const names = [key, database, `${database}-wal`];
+  const live = directory();
+  if (layout === 'old') materializeOldVolume('full', live);
+  else {
+    const records = await openRecords({ data_dir: live, observe_only: false });
+    const checkpoint = new DatabaseSync(join(live, database));
+    checkpoint.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    checkpoint.close();
+    records.change((change) => {
+      change.saveSetting('backups', { ...change.setting('backups'), jellyfin: NEWEST });
+      // More pages than one, so that a commit has frames before its last.
+      for (let n = 0; n < 200; n++) change.addPerson(`somebody-${n}`, null);
+    });
+    // The files as they lie there while the app runs.
+    const copies = names.map((name) => readFileSync(join(live, name)));
+    records.close();
+    rmSync(live, { recursive: true });
+    mkdirSync(live);
+    names.forEach((name, index) => writeFileSync(join(live, name), copies[index]!));
+  }
+  const backup = directory();
+  for (const name of names) copyFileSync(join(live, name), join(backup, name));
+  const contents = (folder: string) => names.map((name) => readFileSync(join(folder, name)));
+  return { live, backup, names, wal: join(backup, `${database}-wal`), contents };
+}
+/** A complete backup of the present version without a `-wal`, and the folder it is of. */
+async function complete() {
+  const live = directory();
+  (await openRecords({ data_dir: live, observe_only: false })).close();
+  const backup = directory();
+  for (const name of Object.values(PRESENT)) copyFileSync(join(live, name), join(backup, name));
+  return { live, backup };
+}
+function edit(backup: string, sql: string) {
+  const db = new DatabaseSync(join(backup, PRESENT.database));
+  db.exec(`PRAGMA foreign_keys = OFF; ${sql}`);
+  db.close();
+}
+
+describe.each(['present', 'old'] as const)('a backup in the %s layout', (layout) => {
+  const { database, key } = layouts[layout];
+
+  it('is verified by the command, with a receipt, and both folders stay as they are', async () => {
+    const { live, backup, names, contents } = await retained(layout);
+    const before = [contents(live), contents(backup)];
+    const receipt = join(directory(), 'backup.verified');
+    const result = runCommand(
+      'verify-backup-cli.ts',
+      ['--backup', backup, '--receipt', receipt],
+      live,
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const verified = JSON.parse(result.stdout) as BackupVerification;
+    expect(verified).toEqual({
+      format: 2,
+      verified_at: expect.any(String),
+      database,
+      encrypted_records: expect.any(Number),
+    });
+    expect(verified.encrypted_records).toBeGreaterThan(1);
+    expect([contents(live), contents(backup)]).toEqual(before);
+    for (const folder of [live, backup])
+      expect(
+        readdirSync(folder)
+          .filter((name) => !name.endsWith('-shm'))
+          .sort(),
+      ).toEqual(names.toSorted());
+    const own = new SecretCipher(readFileSync(join(live, key), 'utf8'));
+    expect(own.decrypt(readFileSync(receipt))).toEqual(verified);
+    const foreign = new SecretCipher(randomBytes(32).toString('base64url'));
+    expect(() => foreign.decrypt(readFileSync(receipt))).toThrow();
   });
 
-  it('verifies newer committed settings in a retained WAL and leaves the backup and live bytes intact', () => {
-    const { live, backup, writer, copy } = retainedSettings();
+  it('leaves nothing in the temporary folder, also when it is refused', async () => {
+    const { live, backup } = await retained(layout);
+    const scratch = directory();
+    const before = process.env.TMPDIR;
+    process.env.TMPDIR = scratch;
     try {
-      copy();
-      const before = backupFiles.map((file) => readFileSync(join(backup, file)));
-      const db = new DatabaseSync(join(backup, 'jellyport.db'), { readOnly: true });
-      try {
-        const record = db.prepare('SELECT encrypted FROM settings WHERE id=1').get()!;
-        expect(writer.decrypt(record.encrypted as Uint8Array)).toMatchObject({
-          emby_api_key: 'synthetic-newer-wal',
-        });
-      } finally {
-        db.close();
-      }
-      // The above read used the fixture copy. Re-copy before exercising the verifier so
-      // no shared-memory sidecar is present and no helper opens the operating database.
-      const isolated = directory();
-      for (const file of backupFiles) copyFileSync(join(backup, file), join(isolated, file));
-      expect(verifyBackup(isolated, live).encrypted_records).toBe(2);
-      expect(existsSync(join(isolated, 'jellyport.db-shm'))).toBe(false);
-      for (const [index, file] of backupFiles.entries()) {
-        expect(readFileSync(join(isolated, file))).toEqual(before[index]);
-        expect(readFileSync(join(live, file))).toEqual(before[index]);
-      }
+      // Fails late, after the copy was made.
+      writeFileSync(join(backup, key), randomBytes(32).toString('base64url'));
+      expect(() => verifyBackup(backup, live)).toThrow(key);
     } finally {
-      writer.db.close();
+      if (before === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = before;
     }
+    expect(readdirSync(scratch)).toEqual([]);
   });
 
   it.each([
@@ -114,68 +152,277 @@ describe('offline Jellyport backups', () => {
     'damaged salt',
     'lost all frames',
     'truncated before commit',
-  ])('rejects a %s WAL over a sound older database and issues no receipt', (damage) => {
-    const { live, backup, writer, copy } = retainedSettings();
+  ])('is refused with a %s WAL over a sound older database, without a receipt', async (damage) => {
+    const { live, backup, wal, contents } = await retained(layout);
+    const data = readFileSync(wal);
+    expect(data.length).toBeGreaterThan(32 + 24);
+    if (damage === 'damaged checksum') data[32 + 24]! ^= 1;
+    if (damage === 'damaged salt') data[32 + 8]! ^= 1;
+    let length = data.length;
+    if (damage === 'empty file') length = 0;
+    if (damage === 'lost all frames') length = 32;
+    if (damage === 'partial header') length = 31;
+    if (damage === 'partial frame') length--;
+    if (damage === 'truncated before commit') {
+      const frameSize = 24 + data.readUInt32BE(8);
+      for (let offset = 32; offset < data.length; offset += frameSize)
+        if (data.readUInt32BE(offset + 4) === 0) {
+          length = offset + frameSize;
+          break;
+        }
+      expect(length).toBeLessThan(data.length);
+    }
+    writeFileSync(wal, data.subarray(0, length));
+    const before = [contents(live), contents(backup)];
+    const receipt = join(directory(), 'backup.verified');
+    expect(() => verifyBackup(backup, live, receipt)).toThrow(/WAL/);
+    expect(existsSync(receipt)).toBe(false);
+    expect([contents(live), contents(backup)]).toEqual(before);
+  });
+
+  it('is refused with another key, without one, damaged, or with a rollback journal', async () => {
+    const { live, backup, wal } = await retained(layout);
+    const saved = readFileSync(join(backup, key));
+    for (const wrong of [randomBytes(32).toString('base64url'), 'damaged', 'x'.repeat(200)]) {
+      writeFileSync(join(backup, key), wrong);
+      expect(() => verifyBackup(backup, live)).toThrow(`${key} that was saved`);
+    }
+    rmSync(join(backup, key));
+    expect(() => verifyBackup(backup, live)).toThrow(`${key} that was saved`);
+    writeFileSync(join(backup, key), saved);
+    writeFileSync(join(backup, `${database}-journal`), '');
+    expect(() => verifyBackup(backup, live)).toThrow(/rollback journal/);
+    rmSync(join(backup, `${database}-journal`));
+    rmSync(wal);
+    writeFileSync(join(backup, database), 'not a database');
+    expect(() => verifyBackup(backup, live)).toThrow(/could not be read/);
+    rmSync(join(backup, database));
+    expect(() => verifyBackup(backup, live)).toThrow(/could not be read/);
+  });
+});
+
+it.each(['present', 'old'] as const)(
+  'refuses a backup in the %s layout that changes while it is copied',
+  async (layout) => {
+    const { database } = layouts[layout];
+    const { live, backup } = await retained(layout);
+    const { copyFileSync: copy } = await vi.importActual<typeof fs>('node:fs');
+    for (const change of [
+      () => writeFileSync(join(backup, `${database}-journal`), ''),
+      () => writeFileSync(join(backup, database), 'x', { flag: 'a' }),
+    ]) {
+      vi.mocked(fs.copyFileSync).mockImplementationOnce((from, to) => {
+        copy(from, to);
+        change();
+      });
+      expect(() => verifyBackup(backup, live)).toThrow(/changed during verification/);
+      rmSync(join(backup, `${database}-journal`), { force: true });
+    }
+  },
+);
+
+it.each(['present', 'old'] as const)(
+  'refuses a backup in the %s layout whose WAL SQLite did not take',
+  async (layout) => {
+    const { database } = layouts[layout];
+    const { live, backup } = await retained(layout);
+    const { closeSync: close } = await vi.importActual<typeof fs>('node:fs');
+    const scratch = directory();
+    vi.stubEnv('TMPDIR', scratch);
     try {
-      copy();
-      const standalone = directory();
-      copyFileSync(join(backup, 'jellyport.db'), join(standalone, 'jellyport.db'));
-      copyFileSync(join(backup, 'secret.key'), join(standalone, 'secret.key'));
-      const base = new Store(standalone);
-      try {
-        expect(base.settings().emby_api_key).toBe('synthetic-checkpointed');
-      } finally {
-        base.close();
-      }
-      const wal = join(backup, 'jellyport.db-wal');
-      const data = readFileSync(wal);
-      expect(data.length).toBeGreaterThan(32 + 24);
-      if (damage === 'damaged checksum') data[32 + 24]! ^= 1;
-      if (damage === 'damaged salt') data[32 + 8]! ^= 1;
-      let length = data.length;
-      if (damage === 'empty file') length = 0;
-      if (damage === 'lost all frames') length = 32;
-      if (damage === 'partial header') length = 31;
-      if (damage === 'partial frame') length--;
-      if (damage === 'truncated before commit') {
-        const frameSize = 24 + data.readUInt32BE(8);
-        for (let offset = 32; offset < data.length; offset += frameSize)
-          if (data.readUInt32BE(offset + 4) === 0) {
-            length = offset + frameSize;
-            break;
-          }
-        expect(length).toBeLessThan(data.length);
-      }
-      writeFileSync(wal, data.subarray(0, length));
-      const before = backupFiles.map((file) => readFileSync(join(backup, file)));
-      const liveBefore = backupFiles.map((file) => readFileSync(join(live, file)));
-      const receipt = join(directory(), 'backup.verified');
-      expect(() => verifyBackup(backup, live, receipt)).toThrow(/WAL/);
-      expect(existsSync(receipt)).toBe(false);
-      expect(existsSync(join(backup, 'jellyport.db-shm'))).toBe(false);
-      for (const [index, file] of backupFiles.entries()) {
-        expect(readFileSync(join(backup, file))).toEqual(before[index]);
-        expect(readFileSync(join(live, file))).toEqual(liveBefore[index]);
-      }
+      // Its own check of the WAL ends with the second file it closes. Then the WAL is lost, and what
+      // is left is an older database that is sound.
+      vi.mocked(fs.closeSync)
+        .mockImplementationOnce(close)
+        .mockImplementationOnce((file) => {
+          close(file);
+          rmSync(join(scratch, readdirSync(scratch)[0]!, `${database}-wal`));
+        });
+      expect(() => verifyBackup(backup, live)).toThrow(/could not be replayed/);
     } finally {
-      writer.db.close();
+      vi.unstubAllEnvs();
+    }
+  },
+);
+
+describe('a backup of the present version', () => {
+  it('has every encrypted record read in its own place', async () => {
+    const { live, backup } = await complete();
+    expect(verifyBackup(backup, live).encrypted_records).toBe(9);
+    edit(
+      backup,
+      `UPDATE settings SET encrypted = (SELECT encrypted FROM settings WHERE name = 'emby')
+       WHERE name = 'jellyfin'`,
+    );
+    expect(() => verifyBackup(backup, live)).toThrow(/damaged or out of its place/);
+  });
+
+  it.each([
+    ['a newer version', 'PRAGMA user_version = 2', /unrecognized Jellyport schema/],
+    ['no version', 'PRAGMA user_version = 0', /unrecognized Jellyport schema/],
+    ['a table missing', 'DROP TABLE saved_state', /unrecognized Jellyport schema/],
+    ['the history missing', 'DROP TABLE history', /unrecognized Jellyport schema/],
+    ['the answers missing', 'DROP TABLE answers', /unrecognized Jellyport schema/],
+    ['a foreign table', 'CREATE TABLE more (id INTEGER)', /unrecognized Jellyport schema/],
+    ['the first start missing', "DELETE FROM settings WHERE name = 'first_start'", /unrecognized/],
+    ['a setting missing', "DELETE FROM settings WHERE name = 'jellyfin'", /unrecognized/],
+    [
+      'an answer of nobody',
+      "INSERT INTO answers VALUES (99, 'many_new', '1', '2030-01-01')",
+      /could not be read/,
+    ],
+  ])('is refused with %s', async (_, sql, message) => {
+    const { live, backup } = await complete();
+    edit(backup, sql);
+    expect(() => verifyBackup(backup, live)).toThrow(message);
+  });
+
+  it('is asked for the settings of its own version, not for those of a later one', async () => {
+    expect(settingsAt(MIGRATIONS.at(-1)!.version).toSorted()).toEqual(SETTING_NAMES.toSorted());
+    const { live, backup } = await complete();
+    vi.resetModules();
+    vi.doMock('../server/http/answers.js', async (original) => ({
+      ...(await original<object>()),
+      SETTING_NAMES: [...SETTING_NAMES, 'of a later version'],
+    }));
+    try {
+      const later = await import('../server/backup-verification.js');
+      expect(later.verifyBackup(backup, live).encrypted_records).toBe(9);
+    } finally {
+      vi.doUnmock('../server/http/answers.js');
+      vi.resetModules();
     }
   });
 
-  it('rejects live paths, key mismatches, corrupt databases, and unprovable empty backups', () => {
+  it('is refused with damage that only the check of SQLite finds', async () => {
+    const { live, backup } = await complete();
+    const file = join(backup, PRESENT.database);
+    const bytes = readFileSync(file);
+    writeFileSync(file, bytes.fill(0, bytes.length - 4096));
+    expect(() => verifyBackup(backup, live)).toThrow(/could not be read/);
+  });
+
+  it('is the one that counts in a folder that the old app used before', async () => {
+    const { live, backup } = await complete();
+    materializeOldVolume('full', join(backup, 'old'));
+    for (const name of readdirSync(join(backup, 'old')))
+      copyFileSync(join(backup, 'old', name), join(backup, name));
+    expect(verifyBackup(backup, live).database).toBe(PRESENT.database);
+    // Never the old one in place of a damaged present one.
+    rmSync(join(backup, PRESENT.key));
+    expect(() => verifyBackup(backup, live)).toThrow('jellyport-1.key that was saved');
+    writeFileSync(join(backup, `${PRESENT.database}-wal`), '');
+    rmSync(join(backup, PRESENT.database));
+    expect(() => verifyBackup(backup, live)).toThrow(/could not be read/);
+    // The key alone says so too.
+    rmSync(join(backup, `${PRESENT.database}-wal`));
+    copyFileSync(join(live, PRESENT.key), join(backup, PRESENT.key));
+    expect(() => verifyBackup(backup, live)).toThrow(/could not be read/);
+    rmSync(join(backup, PRESENT.key));
+    expect(verifyBackup(backup, live).database).toBe(OLD.database);
+  });
+
+  it('can be a nightly copy that was put beside the saved key', async () => {
     const live = directory();
-    const source = new Store(live);
-    source.saveSettings({ ...source.settings(), jellyfin_api_key: 'synthetic-private' });
-    source.db.close();
-    expect(() => verifyBackup(live, live)).toThrow(/separate from the operating/);
+    const records = await openRecords({ data_dir: live, observe_only: false });
+    expect(new OwnCopy(live).run().good).toBe(true);
+    records.close();
     const backup = directory();
-    const blank = new Store(backup);
-    blank.db.close();
-    expect(() => verifyBackup(backup, live)).toThrow(/no encrypted records/);
-    expect(() => verifyBackup(backup, live, join(live, 'never'))).toThrow(/outside the operating/);
-    copyFileSync(join(live, 'jellyport.db'), join(backup, 'jellyport.db'));
-    expect(() => verifyBackup(backup, live)).toThrow(/secret.key that was saved/);
-    writeFileSync(join(backup, 'jellyport.db'), 'not a database');
-    expect(() => verifyBackup(backup, live)).toThrow();
+    const [copy] = readdirSync(join(live, 'backups'));
+    copyFileSync(join(live, 'backups', copy!), join(backup, PRESENT.database));
+    copyFileSync(join(live, PRESENT.key), join(backup, PRESENT.key));
+    expect(verifyBackup(backup, live).encrypted_records).toBe(9);
+  });
+});
+
+it.each(VARIANTS)('verifies the old volume %s', (variant) => {
+  const backup = directory();
+  materializeOldVolume(variant, backup);
+  expect(verifyBackup(backup, directory()).database).toBe(OLD.database);
+});
+
+describe('a backup of the old version', () => {
+  /** The invented volume with one change, and its cipher. */
+  function changed(change: (db: DatabaseSync, cipher: SecretCipher) => void) {
+    const backup = directory();
+    materializeOldVolume('full', backup);
+    const db = new DatabaseSync(join(backup, OLD.database));
+    db.exec('PRAGMA foreign_keys = OFF');
+    change(db, new SecretCipher(readFileSync(join(backup, OLD.key), 'utf8')));
+    db.close();
+    return () => verifyBackup(backup, directory());
+  }
+  const tables = (db: DatabaseSync) =>
+    db
+      .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+      .all()
+      .map(({ name }) => String(name));
+
+  it('is refused when nothing in it can prove that the key matches', () => {
+    const verify = changed((db) => {
+      for (const table of tables(db)) db.exec(`DELETE FROM "${table}"`);
+    });
+    expect(verify).toThrow(/no encrypted records/);
+  });
+
+  it('is refused when the first start could read none of its connections', () => {
+    const verify = changed((db, cipher) => {
+      // They can be decrypted, but are not what the old app wrote.
+      for (const table of ['settings', 'auth_state', 'media_server_identities'])
+        db.prepare(`UPDATE ${table} SET encrypted = ?`).run(cipher.encrypt('something else'));
+    });
+    expect(verify).toThrow(/could not read its connections/);
+  });
+
+  it.each([
+    'DROP TABLE settings',
+    'DROP TABLE jobs',
+    'DROP TABLE accounts',
+    'PRAGMA user_version = 1',
+  ])('is refused after %s', (sql) => {
+    expect(changed((db) => db.exec(sql))).toThrow(/unrecognized Jellyport schema/);
+  });
+});
+
+describe('the command', () => {
+  const verify = (args: string[], live: string | null) =>
+    runCommand('verify-backup-cli.ts', args, live);
+
+  it('refuses the operating folder, anything in it, and a receipt in either', async () => {
+    const { live, backup } = await complete();
+    const inside = join(live, 'backups');
+    mkdirSync(inside);
+    for (const source of [live, inside])
+      expect(() => verifyBackup(source, live)).toThrow(/separate from the operating/);
+    expect(() => verifyBackup(live, inside)).toThrow(/separate from the operating/);
+    for (const folder of [live, backup]) {
+      const before = readdirSync(folder);
+      expect(() => verifyBackup(backup, live, join(folder, 'never'))).toThrow(
+        /outside the operating/,
+      );
+      expect(readdirSync(folder)).toEqual(before);
+    }
+    const result = verify(['--backup', live], live);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('separate from the operating');
+  });
+
+  it('has no default for the operating folder', async () => {
+    const { backup } = await complete();
+    const result = verify(['--backup', backup], null);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('JELLYPORT_DATA_DIR is not set');
+  });
+
+  it('names no path and repeats nothing when it fails', async () => {
+    const { live } = await complete();
+    const missing = join(live, 'private-folder');
+    for (const args of [['--backup', missing], ['--private-folder', 'x'], []]) {
+      const result = verify(args, live);
+      expect(result.status).toBe(1);
+      expect(result.stdout).toBe('');
+      expect(result.stderr).not.toContain('private-folder');
+    }
   });
 });

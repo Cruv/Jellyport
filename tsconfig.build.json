@@ -11,9 +11,6 @@
     "tests-ts",
     "node_modules",
     "dist",
-    "server/reset-auth.ts", // until task 2.8
-    "server/backup-verification.ts", // until task 2.8
-    "server/verify-backup-cli.ts", // until task 2.8
     "server/setup-paths.ts" // until task 2.4
   ]
 }

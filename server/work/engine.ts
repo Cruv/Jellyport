@@ -837,16 +837,21 @@ class WorkEngine implements Engine {
         change.saveWorkFacts(id, { waiting_since: new Date(this.now()).toISOString() });
       if (next) return change.moveWork(id, ITS_TURN); // In the other lane, or the app is closing.
       if (this.notKnown(change, work).length) return change.moveWork(id, CHECKING);
+      const stopped = halted.find((each) => each.how === 'stop');
+      // A step that stopped ends the work, also while another one waits for its server or for a
+      // file: with the work still open, the next pass would check the stopped step again and send
+      // it, and the app never tries again by itself (D).
+      if (stopped) {
+        const refusal = failed ? whyItFailed(change, failed) : stopped.refusal;
+        return endWithCode(change, work, { state: 'stopped', refusal });
+      }
       if (read && !this.hourIsOver(work)) {
         this.ask_again.set(read.for, this.now() + READ_AGAIN_MS);
         return change.moveWork(id, { ...ITS_TURN, waits_for: read.for });
       }
       if (halted.some(({ how }) => how === 'wait_for_file'))
         return change.moveWork(id, { ...ITS_TURN, waits_for: 'next_emby_file' });
-      const stopped = halted.find((each) => each.how === 'stop');
-      const refusal = failed
-        ? whyItFailed(change, failed)
-        : (stopped?.refusal ?? read?.refusal ?? null);
+      const refusal = failed ? whyItFailed(change, failed) : (read?.refusal ?? null);
       if (refusal) endWithCode(change, work, { state: 'stopped', refusal });
       else change.endWork(id, { state: 'done', code: null });
     });

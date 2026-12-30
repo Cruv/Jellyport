@@ -390,6 +390,23 @@ describe('steps that are independent', () => {
     expect(work.steps(id)).toHaveLength(4);
   });
 
+  it('stop the work when one of them stopped, also while another waits for its server', async () => {
+    const { says, sent, more } = script();
+    await start({ more });
+    const { a, b, c } = names();
+    const wait = { how: 'wait', for: 'emby', refusal: refuse('media_offline', { server: 'emby' }) };
+    says.check.set('Aunt Rosalind', wait as Halt);
+    says.check.set('blank_page', { how: 'stop', refusal: refuse('no_effect') });
+    const id = turnOff('shut_door', a, b, c);
+    await work.settle();
+    expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'no_effect' });
+    // What stopped is not tried again by itself (D), although its check would pass by now.
+    says.check.clear();
+    await work.later(2 * MINUTE);
+    expect(sent).toEqual(['shut_door']);
+    expect(work.work(id).state).toBe('stopped');
+  });
+
   it('"Try again" gives up the files the work had chosen, so the next try chooses anew', async () => {
     const { says, more } = script();
     await start({ more });

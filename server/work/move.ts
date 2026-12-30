@@ -940,10 +940,21 @@ export function moveRules(options: MoveOptions): MoveRules {
    * "2.6 reviews"). So this work sends none when it only found the account off, and the person was
    * told about the last turn-off by an End Emby: by the one that turned it off, which is the one in
    * the work with the highest number (the account can have been on again after an earlier one), or
-   * by a later one.
+   * by a later one. Only a message to the same Discord account that named the same Jellyfin account
+   * counts: the accounts can have changed hands since.
    */
-  function toldByAnother(records: RecordsRead, work: Work, item: number): boolean {
+  function toldByAnother(
+    records: RecordsRead,
+    work: Work,
+    item: number,
+    now: MessageTarget,
+  ): boolean {
     const { emby } = pairsOf(work)[item]!;
+    const isSame = (told: MessageTarget | null) =>
+      told !== null &&
+      told.discord_id === now.discord_id &&
+      told.account.server_id === now.account.server_id &&
+      told.account.account_id === now.account.account_id;
     if (records.account(emby)?.off_by !== 'emby_ended') return false;
     const isDoneTurnOff = (step: Step) => step.action === 'turn_off' && step.state === 'done';
     const passed = records
@@ -974,7 +985,8 @@ export function moveRules(options: MoveOptions): MoveRules {
               (step) =>
                 step.action === 'send_emby_off' &&
                 step.state === 'done' &&
-                pairsOf(other)[step.facts.item]?.emby === emby,
+                pairsOf(other)[step.facts.item]?.emby === emby &&
+                isSame(step.target),
             ),
       );
   }
@@ -1148,7 +1160,7 @@ export function moveRules(options: MoveOptions): MoveRules {
       // DECISION: it says that Emby is off because of this work. Newer work has decided since, and
       // may have turned it on again, so nobody is told.
       if (offIsOvertaken(records, work, item)) return not(changedAccount(account));
-      if (toldByAnother(records, work, item))
+      if (toldByAnother(records, work, item, target))
         return {
           how: 'nothing_to_send',
           // DECISION: no history line. One that says "not sent" would read as if nobody was told.

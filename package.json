@@ -9,7 +9,7 @@
   },
   "scripts": {
     "docs:check": "node scripts/check-docs.mjs",
-    "dev": "tsx watch server/index.ts",
+    "dev": "node scripts/check-dev-data-dir.mjs && tsx watch server/index.ts",
     "dev:ui": "vite --host 127.0.0.1",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.frontend.json",
     "test": "vitest run",
@@ -18,7 +18,6 @@
     "format": "prettier --write server frontend e2e tests-ts scripts *.ts *.json .github/**/*.yml",
     "build": "npm run typecheck && tsc -p tsconfig.build.json && vite build",
     "start": "node dist/server/index.js",
-    "benchmark:destination": "node --import tsx scripts/benchmark-destination.ts",
     "benchmark:jellyfin-import": "node --import tsx scripts/benchmark-jellyfin-import.ts",
     "backup:verify": "node --import tsx server/verify-backup-cli.ts"
   },

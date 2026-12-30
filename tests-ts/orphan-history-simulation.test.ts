@@ -13,7 +13,8 @@ import { createMatcher } from '../server/matching.js';
 import { migrateItemState, migrationDetails, statePlan } from '../server/migration.js';
 import { captureExpectation, evaluateExpectation } from '../server/migration-verification.js';
 import type { MediaAPI, MediaItem, MediaUserDataPatch } from '../server/media.js';
-import { DEFAULT_SETTINGS } from '../server/types.js';
+
+const DEFAULT_SETTINGS = { path_mappings: [] };
 
 const schema = readFileSync(
   new URL('./fixtures/emby-4.10.1.0-schema.sql', import.meta.url),

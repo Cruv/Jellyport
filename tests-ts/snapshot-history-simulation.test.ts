@@ -12,7 +12,8 @@ import { createMatcher } from '../server/matching.js';
 import { migrateItemState, migrationDetails, statePlan } from '../server/migration.js';
 import { captureExpectation, evaluateExpectation } from '../server/migration-verification.js';
 import type { MediaAPI, MediaItem, MediaUserDataPatch } from '../server/media.js';
-import { DEFAULT_SETTINGS } from '../server/types.js';
+
+const DEFAULT_SETTINGS = { path_mappings: [] };
 
 // Structural cases learned from completed upgraded-server backups. Every value
 // here is invented; production IDs, names, paths, providers and state are absent.

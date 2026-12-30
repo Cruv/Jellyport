@@ -5,9 +5,27 @@ import {
   renderCredentialMessage,
   validateCredentialMessageTemplate,
 } from '../server/credential-message.js';
-import { discordCredentialContent, generatePassword } from '../server/credentials.js';
-import { validateSettings } from '../server/settings.js';
-import { DEFAULT_SETTINGS } from '../server/types.js';
+import {
+  DEFAULT_PASSWORD_EXCLUDE_AMBIGUOUS,
+  DEFAULT_PASSWORD_LENGTH,
+  discordCredentialContent,
+  generatePassword,
+  validateCredentialMessageOptions,
+  validatePasswordOptions,
+} from '../server/credentials.js';
+
+// Stand-in for the deleted settings module: the credential checks it ran, in its order.
+const DEFAULT_SETTINGS = {
+  password_length: DEFAULT_PASSWORD_LENGTH,
+  password_exclude_ambiguous: DEFAULT_PASSWORD_EXCLUDE_AMBIGUOUS,
+  credential_message_template: DEFAULT_CREDENTIAL_MESSAGE_TEMPLATE,
+  jellyfin_public_url: '',
+};
+function validateSettings(settings: Record<string, unknown>): void {
+  validatePasswordOptions(settings);
+  validateCredentialMessageTemplate(settings.credential_message_template);
+  validateCredentialMessageOptions(settings);
+}
 
 describe('readable credential passwords', () => {
   it.each([12, 16, 64])(

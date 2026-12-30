@@ -224,6 +224,27 @@ export const halt = (refusal: Refusal<WorkCode>, service: Service): Halt =>
     ? { how: 'wait', for: 'server' in refusal.facts ? refusal.facts.server : service, refusal }
     : { how: 'stop', refusal };
 
+const isSwitch = (action: StepAction): boolean => action === 'turn_on' || action === 'turn_off';
+
+/**
+ * Whether newer work has decided about this account: in work with a higher number a step that
+ * turns on or off is `done` for it, sent or found so already. Older work comes to its own step
+ * after that only by "Check" on work that the owner had left, or by "Try again", and must not undo
+ * what was decided since (D; 7, "2.6 reviews").
+ */
+function switchedSince(records: RecordsRead, id: WorkId, target: unknown): boolean {
+  const { server_id, account_id } = target as { server_id: string; account_id: string };
+  return records.view().work.some(
+    (other) =>
+      other.id > id &&
+      records.steps(other.id).some((step) => {
+        if (!isSwitch(step.action) || step.state !== 'done' || step.target === null) return false;
+        const of = step.target as { server_id: string; account_id: string };
+        return of.server_id === server_id && of.account_id === account_id;
+      }),
+  );
+}
+
 export const isMessage = (action: StepAction): boolean =>
   action === 'send_login' || action === 'send_emby_off';
 
@@ -723,12 +744,13 @@ class WorkEngine implements Engine {
       }
 
       const send = says;
-      const marked = records.change((change): 'ended' | 'look_again' | StepRef => {
+      const marked = records.change((change): 'ended' | 'look_again' | 'overtaken' | StepRef => {
         if (!stillOurs(change)) return 'ended';
         // Nothing is waited for between here and the commit.
         if (this.reasonGone(change, change.work(id)!, planned)) return 'look_again';
         if (!isDeepStrictEqual(rules.relies_on(change, change.work(id)!, item), basis))
           return 'look_again';
+        if (isSwitch(action) && switchedSince(change, id, send.target)) return 'overtaken';
         ensure(change);
         send.mark?.(change);
         const { target, facts, login } = send;
@@ -736,6 +758,10 @@ class WorkEngine implements Engine {
       });
       if (marked === 'ended') return false;
       if (marked === 'look_again') continue;
+      if (marked === 'overtaken') {
+        const facts = { seen: null, account: null, is_on: null };
+        return follow({ how: 'stop', refusal: refuse('changed', facts) });
+      }
 
       let result: Ended<StepAction> | NotSent | null;
       try {

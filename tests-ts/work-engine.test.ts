@@ -881,6 +881,35 @@ describe('work whose plan keeps failing', () => {
     expect(sent).toEqual([]);
   });
 
+  it('that was left and is checked later does not switch an account that newer work switched', async () => {
+    const { says, sent, more } = script();
+    await start({ more });
+    const { a, b } = names();
+    says.send.set('Aunt Rosalind', { throws: true });
+    const wait = { how: 'wait', for: 'emby', refusal: refuse('media_offline', { server: 'emby' }) };
+    says.check.set('blank_page', wait as Halt);
+    const id = turnOff('shut_door', a, b);
+    await work.settle();
+    expect(work.steps(id)).toEqual(['turn_off unknown result_unknown']);
+    // "Leave it". The person is free, and newer work decides about the other account.
+    work.records.change((change) =>
+      change.endWork(id, { state: 'stopped', refusal: refuse('result_unknown') }),
+    );
+    says.check.clear();
+    says.send.clear();
+    const newer = turnOff('shut_door', b);
+    await work.settle();
+    expect(work.work(newer).state).toBe('done');
+    expect(sent).toEqual(['Aunt Rosalind', 'blank_page']);
+    // "Check" settles the first account and opens the old work again. Its second step still waits.
+    const facts = { item: 0, planned: { before: 'before' as never, after: 'after' as never } };
+    says.settle.set('Aunt Rosalind', { state: 'done', value: { ...facts, is_on: null } });
+    expect(await work.engine.check(id)).toMatchObject({ ok: true });
+    await work.later(2 * MINUTE);
+    expect(sent).toEqual(['Aunt Rosalind', 'blank_page']);
+    expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'changed' });
+  });
+
   it('is settled when something was sent, and then stops', async () => {
     const { says, id } = await killedWhileSent();
     says.settle.set('Aunt Rosalind', { state: 'not_done', refusal: refuse('no_effect') });

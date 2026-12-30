@@ -841,6 +841,9 @@ export class RecordsChanger extends RecordsReader implements RecordsChange {
       server,
       id,
     );
+    // What was last read of it, and why a reading failed, is about that server too: the next one
+    // starts as never read.
+    this.run('DELETE FROM readings WHERE service = ?', server);
     if (server === 'jellyfin')
       // The template was an account of that server.
       this.writeSetting('jellyfin', {

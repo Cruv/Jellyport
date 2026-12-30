@@ -10,6 +10,7 @@ import type {
   NothingSent,
   Occasion,
   PersonRead,
+  Reading,
   Records,
   RecordsChange,
   StepFacts,
@@ -1992,9 +1993,25 @@ describe('forgetting a server', () => {
       return [id, other, change.readAccount(same)];
     });
     stopIt(key.work_id);
+    const read = (service: 'jellyfin' | 'emby' | 'discord'): Reading => ({
+      service,
+      scope: null,
+      started_at: AT,
+      finished_at: AT,
+      baseline_at: null,
+      first_at: null,
+      code: service === 'jellyfin' ? 'wrong_server' : null,
+    });
+    records.change((change) => {
+      for (const service of ['jellyfin', 'emby', 'discord'] as const)
+        change.saveReading(read(service));
+    });
     const before = records.view();
     expect(forget(JELLYFIN)).toEqual({ ok: true, value: { accounts: 1 } });
     const after = records.view();
+    // The forgotten server starts as never read; what was read of the others stays.
+    expect(after.readings).toEqual({ ...before.readings, jellyfin: null });
+    expect(before.readings.jellyfin?.code).toBe('wrong_server');
     expect(after.accounts).toEqual(before.accounts.filter(({ id }) => id !== account));
     expect(after.accounts.map(({ id }) => id)).toEqual([emby, elsewhere]);
     expect(after.logins).toEqual([]);

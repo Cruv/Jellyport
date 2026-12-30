@@ -227,6 +227,24 @@ describe('login_undelivered', () => {
       ['show', 'received'],
     ],
     [
+      'the account is the template now, which no reading has marked',
+      withLogin({ accounts: [{ ...made, account_id: onJellyfin('j-template') }] }),
+      ['show', 'received'],
+    ],
+    [
+      'the account is the template now, and cannot be used',
+      withLogin({
+        accounts: [{ ...made, account_id: onJellyfin('j-template') }],
+        settings: TEMPLATE_UNUSABLE,
+      }),
+      ['show', 'received'],
+    ],
+    [
+      'the account is protected',
+      withLogin({ accounts: [{ ...made, protected: true }] }),
+      ['show', 'received'],
+    ],
+    [
       'not set up, and the make that can finish it is asked about',
       withLogin({
         accounts: [{ ...made, set_up_at: null }],
@@ -386,7 +404,7 @@ describe('two plan roles', () => {
     [
       'lost_plan',
       'has less',
-      smaller('galleon', 'sloop', 60),
+      smaller('galleon', 'sloop', 60, { plan_smaller_accounts: [embyId(10)] }),
       { accounts: [emby({ slot: 2 as Slot }), jellyfin()] },
     ],
     ['lost_plan', 'did not qualify at the new baseline', changed, { accounts }],
@@ -579,7 +597,7 @@ describe('lost_plan', () => {
     [
       'only on a server that is not connected, and the plan became smaller',
       {
-        people: [smaller('brigantine', 'sloop', 60)],
+        people: [smaller('brigantine', 'sloop', 60, { plan_smaller_accounts: [embyId(10)] })],
         accounts: [emby({ slot: 2 as Slot }), jellyfin()],
         settings: EMBY_GONE,
       },
@@ -683,6 +701,7 @@ describe('lost_plan', () => {
       facts: {
         why: 'late',
         accounts: [accountFact(three[2]!), accountFact(three[3]!)],
+        free_turns_on: [],
         plan_was: 'Galleon',
         plan: 'Sloop',
       },
@@ -733,7 +752,7 @@ describe('lost_plan', () => {
         code: 'lost_plan',
         // The second one was left.
         about: { kind: 'people', people: [1, 3] },
-        facts: { why, accounts: [], plan_was: null, plan: null },
+        facts: { why, accounts: [], free_turns_on: [], plan_was: null, plan: null },
         answers: ['turn_off', 'leave', 'open_one'],
       },
     ]);
@@ -763,6 +782,71 @@ describe('lost_plan', () => {
     expect(ownCodes({ people: [gone], accounts: turnedOff })).toEqual([]);
     const paysAgain = payer('sloop', { qualifies_changed_at: seenAgo(5) });
     expect(ownCodes({ people: [paysAgain], accounts: turnedOff })).toEqual(['qualifies_again']);
+  });
+
+  describe('a smaller plan, and its number changed in Setup afterwards', () => {
+    const who = smaller('galleon', 'brigantine', 60);
+    const numbered = (slots: Slot): Given => ({
+      people: [who],
+      accounts: three,
+      settings: {
+        plans: {
+          ...PLANS,
+          plans: PLANS.plans.map((p) => (p.id === 'brigantine' ? { ...p, slots } : p)),
+        },
+      },
+    });
+    it.each<[string, Slot, number[]]>([
+      ['unchanged', 2, [22]],
+      ['lowered: no account more is named', 1, [22]],
+      ['raised: more is covered', 3, []],
+    ])('%s', (_name, slots, named) => {
+      const change = numbered(slots);
+      expect(ids(lossOf(on(given(change)))?.accounts)).toEqual(named);
+      expect(ids(own('lost_plan', change)?.facts.accounts) ?? []).toEqual(named);
+      expect(asked('lost_plan', change)).toHaveLength(named.length ? 1 : 0);
+    });
+
+    it('asks nothing about somebody whom the decrease left with every account', () => {
+      const left = { ...who, plan_smaller_accounts: [] };
+      const change = { ...numbered(1), people: [left], accounts: three.slice(0, 3) };
+      expect(ids(change.accounts)).toEqual([10, 20, 21]);
+      expect(lossOf(on(given(change)))?.accounts).toEqual([]);
+      expect(ownCodes(change)).toEqual([]);
+      expect(all(change)).toEqual([]);
+    });
+  });
+
+  it('names every account when a required role is lost after a decrease, not its list', () => {
+    const who = smaller('galleon', 'brigantine', 90, {
+      roles: [role('verified'), role('brigantine')],
+      qualifies: false,
+      qualifies_changed_at: seenAgo(60),
+    });
+    expect(who.plan_smaller_accounts).toEqual([12, 22]);
+    const change = { people: [who], accounts: three };
+    expect(lossOf(on(given(change)))).toMatchObject({ why: 'plan_gone', since: ago(60) });
+    expect(ids(lossOf(on(given(change)))?.accounts)).toEqual([10, 20, 21, 22]);
+    expect(ids(own('lost_plan', change)?.facts.accounts)).toEqual([10, 20, 21, 22]);
+  });
+
+  it('names no account that came after the decrease, on or off', () => {
+    const later = secondJellyfin({ id: jellyfinId(29), account_id: onJellyfin('j-later') });
+    const who = smaller('galleon', 'sloop', 60);
+    const change = { people: [who], accounts: [emby(), jellyfin(), later] };
+    expect(lossOf(on(given(change)))?.accounts).toEqual([]);
+    expect(all(change)).toEqual([]);
+    // Without a plan it is lost with the rest.
+    expect(ids(own('lost_plan', { ...change, people: [gone] })?.facts.accounts)).toEqual([
+      10, 20, 29,
+    ]);
+  });
+
+  it('names no template among what is lost', () => {
+    const template = secondJellyfin({ account_id: onJellyfin('j-template') });
+    const change = { people: [gone], accounts: [jellyfin(), template] };
+    for (const settings of [{}, TEMPLATE_UNUSABLE])
+      expect(ids(own('lost_plan', { ...change, settings })?.facts.accounts)).toEqual([20]);
   });
 
   it('gives no occasion for a smaller plan without a time, after a new baseline', () => {
@@ -1592,6 +1676,15 @@ describe('work_stopped', () => {
         expect(own('work_stopped', { ...change, work: [stopped] })?.answers).toEqual(answers);
     });
 
+    it('is not offered for the template, which no reading has marked', () => {
+      const template = { ...two[1], account_id: onJellyfin('j-template') };
+      for (const stopped of [copying({ refusal: stop }), endEmby()])
+        for (const settings of [{}, TEMPLATE_UNUSABLE]) {
+          const change = { accounts: [two[0], template], work: [stopped], settings };
+          expect(own('work_stopped', change)?.answers).toEqual(['leave']);
+        }
+    });
+
     it('is enough for one of two pairs', () => {
       const pairs = [PAIR, { emby: embyId(11), jellyfin: jellyfinId(21) }];
       const accounts = [
@@ -1972,13 +2065,21 @@ describe('who is named when access starts and ends', () => {
     ['Emby is not connected', {}, EMBY_GONE, [20], [10, 20]],
     ['protected', { protected: true }, {}, [], []],
     ['missing', { missing_since: T1 }, {}, [], []],
+    ['one is the template', { account_id: onJellyfin('j-template') }, {}, [10], [10]],
+    [
+      'one is the template, which cannot be used',
+      { account_id: onJellyfin('j-template') },
+      TEMPLATE_UNUSABLE,
+      [10],
+      [10],
+    ],
   ])('%s', (_name, state, settings, turned_on, turned_off) => {
     const all = given({ settings })[0].settings;
     expect(ids(toTurnOn(both({ ...state, ...off('plan') }), all))).toEqual(turned_on);
-    expect(ids(toTurnOff(both(state)))).toEqual(turned_off);
+    expect(ids(toTurnOff(both(state), all))).toEqual(turned_off);
     // What is on is not turned on. What was off is turned off all the same.
     expect(toTurnOn(both(state), all)).toEqual([]);
-    expect(ids(toTurnOff(both({ ...state, ...off('plan') })))).toEqual(turned_off);
+    expect(ids(toTurnOff(both({ ...state, ...off('plan') }), all))).toEqual(turned_off);
   });
 });
 
@@ -2032,6 +2133,15 @@ describe('facts without an answer', () => {
       { accounts: [emby({ protected: true }), jellyfin()] },
       ['protected_no_move'],
       [10],
+    ],
+    [
+      'the template, off and not marked',
+      {
+        accounts: [emby(), jellyfin({ ...off('owner'), account_id: onJellyfin('j-template') })],
+        settings: TEMPLATE_UNUSABLE,
+      },
+      ['protected_no_move'],
+      [20],
     ],
   ])('%s', (_name, change, codes, accounts = []) => {
     const notices = noticesOf(on(given(change)));

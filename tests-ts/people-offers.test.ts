@@ -36,6 +36,7 @@ import {
   jellyfin,
   jellyfinId,
   onEmby,
+  onJellyfin,
   personId,
   READY,
   T0,
@@ -803,7 +804,24 @@ describe('by hand', () => {
       [{ code: 'give_free', facts: { turns_on: [accountFact(mixed[1]!)] } }],
     ],
     ['no plan, and `lost_plan` asks', { people: [lapsed(60)], accounts: [jellyfin()] }, []],
-    ['a plan', { accounts: [jellyfin()] }, [{ code: 'keep_if_plan_ends', facts: {} }]],
+    [
+      'a plan, and nothing to turn on',
+      { accounts: [jellyfin()] },
+      [{ code: 'keep_if_plan_ends', facts: { turns_on: [] } }],
+    ],
+    [
+      'a smaller plan: what it had turned off comes on',
+      {
+        people: [smaller('galleon', 'sloop', 60)],
+        accounts: [jellyfin(), secondJellyfin(off('plan'))],
+      },
+      [
+        {
+          code: 'keep_if_plan_ends',
+          facts: { turns_on: [accountFact(secondJellyfin(off('plan')))] },
+        },
+      ],
+    ],
     [
       'free access and a plan: ending it turns nothing off',
       { people: [payer('sloop', { keep: 'free' })], accounts: [jellyfin()] },
@@ -842,6 +860,46 @@ describe('by hand', () => {
     const accounts = [emby({ protected: true }), jellyfin({ missing_since: T1 })];
     expect(ids(byHand('not_theirs', { accounts })?.accounts)).toEqual([10, 20]);
     expect(byHand('not_theirs', {})).toBeUndefined();
+  });
+});
+
+describe('a template that is linked to somebody since before it was chosen', () => {
+  // No reading has marked it yet, so only its ID says that it is protected.
+  const template = (change: Partial<AccountOn<'jellyfin'>>) =>
+    secondJellyfin({ ...change, account_id: onJellyfin('j-template') } as Partial<
+      AccountOn<'jellyfin'>
+    >);
+  const cases: [string, Partial<AccountOn<'jellyfin'>>, Given['settings']][] = [
+    ['on and usable', {}, {}],
+    ['off, by the owner', off('owner'), TEMPLATE_UNUSABLE],
+    ['off, by the plan', off('plan'), TEMPLATE_UNUSABLE],
+    ['off, by somebody else', off(null), TEMPLATE_UNUSABLE],
+    ['on in the last list, and not usable', {}, TEMPLATE_UNUSABLE],
+  ];
+  it.each(cases)('is in no offer to turn on or off, or to copy: %s', (_name, state, settings) => {
+    const free = { people: [stranger({ keep: 'free' })], settings };
+    const beside = (other: AccountOn<'jellyfin'>) => ({
+      ...free,
+      accounts: [emby(), other, template(state)],
+    });
+    expect(ids(byHand('turn_off', beside(jellyfin()))?.accounts)).toEqual([10, 20]);
+    expect(ids(byHand('end_free', beside(jellyfin()))?.turns_off)).toEqual([10, 20]);
+    expect(ids(byHand('turn_on', beside(jellyfin(off('owner'))))?.accounts)).toEqual([20]);
+    const lost = { ...beside(jellyfin(off('plan'))), people: [stranger()] };
+    expect(ids(byHand('give_free', lost)?.turns_on)).toEqual([20]);
+    expect(pairs(next('copy', beside(fresh())))).toEqual([[10, 20]]);
+
+    const alone = { ...free, accounts: [emby(), template(state)] };
+    expect(byHand('turn_on', alone)).toBeUndefined();
+    expect(next('copy', alone)).toBeUndefined();
+    expect(codes({ ...alone, accounts: [template(state)] }).by_hand).not.toContain('turn_off');
+    // Nor to end Emby for it, although its own copy counts.
+    const copied = { ...template(state), copied_at: T1, copied_from: jellyfin().copied_from };
+    const pair = [emby(), { ...copied, copy_facts: copy() } as AccountOn<'jellyfin'>];
+    for (const code of ['copy_again', 'end_emby'] as const)
+      expect(next(code, { ...free, accounts: pair })).toBeUndefined();
+    // It can still be said that it is not theirs, which changes nothing on a server.
+    expect(ids(byHand('not_theirs', alone)?.accounts)).toEqual([10, 21]);
   });
 });
 

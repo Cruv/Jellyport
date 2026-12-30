@@ -16,7 +16,6 @@ import {
   guessesAbout,
   hasTwoPlans,
   isHeldBack,
-  inSlots,
   jellyfinOf,
   lastAttempts,
   makingIsOffered,
@@ -28,7 +27,8 @@ import {
   slotsAskedAbout,
   toMake,
   toTurnOff,
-  toTurnOn,
+  turnsOff,
+  turnsOn,
   worldOf,
   type Situation,
 } from './questions.js';
@@ -106,7 +106,9 @@ function nextOf(it: Situation): readonly Next[] {
     'end_emby',
     pairs.filter(
       ([emby, jellyfin]) =>
-        emby.is_on && endEmbyReady(emby, jellyfin, world.records.logins, world.files).ready,
+        emby.is_on &&
+        endEmbyReady(emby, jellyfin, world.records.logins, world.files, world.records.settings)
+          .ready,
     ),
   );
   return next;
@@ -196,7 +198,7 @@ function byHandOf(it: Situation, needs: readonly Need[]): readonly ByHand[] {
   if (off.length)
     by_hand.push({ code: 'turn_on', facts: { accounts: off.map((a) => accountFact(a)) } });
 
-  const ends = toTurnOff(accounts);
+  const ends = toTurnOff(accounts, world.records.settings);
   if (ends.some((account) => account.is_on) && !asks('lost_plan'))
     by_hand.push({ code: 'turn_off', facts: { accounts: ends.map((a) => accountFact(a)) } });
 
@@ -205,19 +207,12 @@ function byHandOf(it: Situation, needs: readonly Need[]): readonly ByHand[] {
     if (!hasTwoPlans(it))
       by_hand.push({
         code: 'end_free',
-        // What the plan alone does not cover: everything without one, or what is above its number.
-        facts: {
-          turns_off: ends
-            .filter((account) => !inSlots(account, it.by_plan.covered))
-            .map((a) => accountFact(a)),
-        },
+        facts: { turns_off: turnsOff(world.records, person.id).map((a) => accountFact(a)) },
       });
-  } else if (person.qualifies) by_hand.push({ code: 'keep_if_plan_ends', facts: {} });
-  else if (!asks('lost_plan')) {
-    const turns_on = toTurnOn(accounts, world.records.settings).filter(
-      (account) => account.off_by === 'plan',
-    );
-    by_hand.push({ code: 'give_free', facts: { turns_on: turns_on.map((a) => accountFact(a)) } });
+  } else {
+    const facts = { turns_on: turnsOn(world.records, person.id).map((a) => accountFact(a)) };
+    if (person.qualifies) by_hand.push({ code: 'keep_if_plan_ends', facts });
+    else if (!asks('lost_plan')) by_hand.push({ code: 'give_free', facts });
   }
 
   if (accounts.length)

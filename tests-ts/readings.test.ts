@@ -9,8 +9,10 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   Account,
+  AccountRead,
   Discord,
   MediaGate,
+  Occasion,
   Person,
   Records,
   SettingValues,
@@ -20,6 +22,7 @@ import type {
 import { openRecords } from '../server/db/index.js';
 import { makeDiscord } from '../server/discord/index.js';
 import type {
+  AccountId,
   DiscordId,
   MediaServer,
   Secret,
@@ -31,8 +34,12 @@ import type {
 import { createMediaGate } from '../server/media-gate.js';
 import { MediaWorkload } from '../server/media-workload.js';
 import { smallerPlan } from '../server/people/facts.js';
+import { matches } from '../server/people/matches.js';
+import { lossOf, needsOf, situationOf, worldOf } from '../server/people/questions.js';
+import { seenOfPerson } from '../server/people/seen.js';
 import { createReadings, type Readings, type ReadingsOptions } from '../server/readings.js';
 import { refuse } from '../server/refuse.js';
+import { backups, CURRENT } from './fixtures/people-input.js';
 import { startWorld, type Joined, type World } from './fixtures/world.js';
 
 // Machine load must not end a test before its own waiting does.
@@ -263,6 +270,7 @@ const NOTHING_BEFORE = {
   plan_changed_at: null,
   plan_was: null,
   plan_smaller: false,
+  plan_smaller_accounts: null,
 };
 
 describe('Discord: the first reading', () => {
@@ -296,6 +304,7 @@ describe('Discord: the first reading', () => {
         name_changed_at: null,
         plan_was: null,
         plan_smaller: false,
+        plan_smaller_accounts: null,
       });
     expect(history()).toEqual([]);
   });
@@ -450,7 +459,11 @@ describe('Discord: nothing crosses a baseline', () => {
     pays('fenwick', 'sloop');
     pays('old_tide', 'sloop');
     await read('discord');
-    expect(person('fenwick')).toMatchObject({ plan_smaller: true, plan_was: 'galleon' });
+    expect(person('fenwick')).toMatchObject({
+      plan_smaller: true,
+      plan_smaller_accounts: [],
+      plan_was: 'galleon',
+    });
     expect(person('fenwick').plan_changed_at).not.toBeNull();
     expect(person('old_tide').qualifies_changed_at).not.toBeNull();
     chooseAgain();
@@ -460,7 +473,13 @@ describe('Discord: nothing crosses a baseline', () => {
   });
 
   // Galleon before. What is seen at the baseline and after it, and what is known then.
-  const SLOOP = { qualifies: true, plan: 'sloop', plan_was: null, plan_smaller: false };
+  const SLOOP = {
+    qualifies: true,
+    plan: 'sloop',
+    plan_was: null,
+    plan_smaller: false,
+    plan_smaller_accounts: null,
+  };
   it.each<[string, Role[], Role[], object]>([
     [
       'two plan roles, then the smaller one',
@@ -669,6 +688,281 @@ describe('Discord: a change that was seen', () => {
     expect(smallerPlan(person('juniper'), accounts(), records.setting('plans')).smaller).toBe(
       false,
     );
+  });
+
+  describe('what a decrease leaves uncovered', () => {
+    /** An invented account of Fenwick, by its place: E2 is in slot 2 on Emby. Its state is no matter. */
+    const have = (place: string, more: Partial<AccountRead> = {}, name = place) => {
+      const [server, slot] = [place[0] === 'E' ? 'emby' : 'jellyfin', Number(place[1])] as const;
+      return records.change((change) => {
+        const id = change.readAccount({
+          server,
+          server_id: world[server].state.id,
+          account_id: `invented-${name}`,
+          name,
+          protected: false,
+          is_on: true,
+          last_seen_at: '2030-01-01T00:00:00.000Z',
+          missing_since: null,
+          ...more,
+        } as AccountRead);
+        change.linkAccount(id, person('fenwick').id, slot as Slot);
+        return id;
+      });
+    };
+    const three = () => ['E1', 'J1', 'E2', 'J2', 'J3'].forEach((place) => have(place));
+    const named = (ids: readonly AccountId[]) =>
+      ids.map((id) => accounts().find((one) => one.id === id)!.name);
+    /** What is recorded, and what of it is uncovered today. */
+    const decrease = () => {
+      const { plan_smaller, plan_smaller_accounts } = person('fenwick');
+      const now = smallerPlan(person('fenwick'), accounts(), records.setting('plans'));
+      expect(now.smaller).toBe(plan_smaller);
+      return [
+        plan_smaller_accounts && named(plan_smaller_accounts),
+        named(now.accounts.map(({ id }) => id)),
+      ];
+    };
+    const NO_DECREASE = [null, []];
+    const slots = (id: string, count: Slot) =>
+      changePlans((settings) => ({
+        ...settings,
+        plans: settings.plans.map((plan) => (plan.id === id ? { ...plan, slots: count } : plan)),
+      }));
+    const pay = async (plan: Role) => {
+      pays('fenwick', plan);
+      await read('discord');
+    };
+
+    it('is recorded with it, on both servers and in any state', async () => {
+      have('E1');
+      have('E2', { is_on: false });
+      have('J2', { protected: true });
+      have('J3', { missing_since: '2030-01-01T00:00:00.000Z' });
+      expect(decrease()).toEqual(NO_DECREASE);
+      await pay('sloop');
+      expect(decrease()).toEqual([
+        ['E2', 'J2', 'J3'],
+        ['E2', 'J2', 'J3'],
+      ]);
+    });
+
+    it('is not added to by a number, and what the plan covers again leaves it for good', async () => {
+      three();
+      await pay('brigantine');
+      expect(decrease()).toEqual([['J3'], ['J3']]);
+      slots('brigantine', 1);
+      await read('discord');
+      expect(decrease()).toEqual([['J3'], ['J3']]);
+      // Two plan roles leave it as it was.
+      slots('brigantine', 2);
+      roles('fenwick', 'brigantine', 'sloop', ...PAID);
+      await read('discord');
+      expect(decrease()).toEqual([['J3'], ['J3']]);
+      const before = seenOfPerson(records.view(), person('fenwick'));
+      slots('brigantine', 3);
+      const raised = seenOfPerson(records.view(), person('fenwick'));
+      await read('discord');
+      expect(decrease()).toEqual([[], []]);
+      expect(seenOfPerson(records.view(), person('fenwick'))).not.toBe(raised);
+      slots('brigantine', 2);
+      await read('discord');
+      expect(decrease()).toEqual([[], []]);
+      // The number is as it was, and the list is not.
+      expect(seenOfPerson(records.view(), person('fenwick'))).not.toBe(before);
+    });
+
+    it('is shorter by one account when the plan covers one of two again', async () => {
+      three();
+      await pay('sloop');
+      slots('sloop', 2);
+      await read('discord');
+      expect(decrease()).toEqual([['J3'], ['J3']]);
+      slots('sloop', 1);
+      await read('discord');
+      expect(decrease()).toEqual([['J3'], ['J3']]);
+    });
+
+    describe('and the plan covers for a while', () => {
+      /** The loss and the question, as if the decrease was seen an hour ago. */
+      const claimed = () => {
+        const { id: _, ...known } = person('fenwick');
+        const hour_ago = new Date(Date.now() - 3_600_000).toISOString() as Occasion;
+        records.change((change) =>
+          change.readPerson({
+            ...known,
+            discord_id: known.discord_id!,
+            plan_changed_at: hour_ago,
+          }),
+        );
+        const now = new Date().toISOString();
+        const view = records.view();
+        const it = situationOf(
+          worldOf(view, matches(view, now), CURRENT, backups(), now),
+          person('fenwick'),
+        );
+        const loss = lossOf(it)!;
+        expect(loss).toMatchObject({ why: 'plan_smaller', confirmed: true });
+        return {
+          loss: named(loss.accounts.map(({ id }) => id)),
+          asks: needsOf(it).some(({ code }) => code === 'lost_plan'),
+        };
+      };
+      const NOTHING = { loss: [], asks: false };
+      const keep = (how: 'free' | 'plan') =>
+        records.change((change) => change.setKeep(person('fenwick').id, how));
+      const number = async (count: Slot) => {
+        slots('brigantine', count);
+        await read('discord');
+      };
+
+      it('is not claimed after a raise and a lowering', async () => {
+        three();
+        await pay('brigantine');
+        expect(claimed()).toEqual({ loss: ['J3'], asks: true });
+        await number(3);
+        expect(claimed()).toEqual(NOTHING);
+        await number(2);
+        expect(decrease()).toEqual([[], []]);
+        expect(claimed()).toEqual(NOTHING);
+      });
+
+      it('is not claimed when free access ended while the number was raised', async () => {
+        three();
+        keep('free');
+        await pay('brigantine');
+        expect(named(person('fenwick').plan_smaller_accounts!)).toEqual(['J3']);
+        await number(3);
+        keep('plan');
+        await read('discord');
+        await number(2);
+        expect(decrease()).toEqual([[], []]);
+        expect(claimed()).toEqual(NOTHING);
+      });
+
+      it('is not claimed when it was turned off, and on again by the owner', async () => {
+        three();
+        await pay('brigantine');
+        const { id } = account('jellyfin', 'J3');
+        const off = { is_on: false, off_by: 'plan', off_at: '2030-01-01T00:00:00.000Z' } as const;
+        records.change((change) => change.setAccountOn(id, off));
+        await number(3);
+        records.change((change) =>
+          change.setAccountOn(id, { is_on: true, off_by: null, off_at: null }),
+        );
+        await number(2);
+        expect(decrease()).toEqual([[], []]);
+        expect(claimed()).toEqual(NOTHING);
+      });
+
+      it('is not claimed when a lower slot was emptied and filled again', async () => {
+        have('E1');
+        have('E2');
+        await pay('sloop');
+        expect(claimed()).toEqual({ loss: ['E2'], asks: true });
+        records.change((change) => change.unlinkAccount(account('emby', 'E1').id));
+        await read('discord');
+        expect(decrease()).toEqual([[], []]);
+        have('E1', {}, 'another');
+        await read('discord');
+        expect(decrease()).toEqual([[], []]);
+        expect(claimed()).toEqual(NOTHING);
+      });
+    });
+
+    it('has no account that was made while the number was raised', async () => {
+      have('J1');
+      have('J2');
+      await pay('brigantine');
+      expect(decrease()).toEqual([[], []]);
+      slots('brigantine', 3);
+      await read('discord');
+      have('J3');
+      await read('discord');
+      slots('brigantine', 2);
+      await read('discord');
+      expect(decrease()).toEqual([[], []]);
+      slots('brigantine', 1);
+      await read('discord');
+      expect(decrease()).toEqual([[], []]);
+    });
+
+    it('has no account that the owner linked afterwards, also in the slot of one of them', async () => {
+      have('J1');
+      have('J2');
+      await pay('sloop');
+      expect(decrease()).toEqual([['J2'], ['J2']]);
+      have('E2');
+      have('J3');
+      await read('discord');
+      expect(decrease()).toEqual([['J2'], ['J2']]);
+    });
+
+    it('loses an account that is unlinked, also when somebody else gets it', async () => {
+      three();
+      await pay('sloop');
+      const [second, third] = [account('emby', 'E2').id, account('jellyfin', 'J3').id];
+      records.change((change) => {
+        change.unlinkAccount(second);
+        change.unlinkAccount(third);
+        change.linkAccount(third, person('juniper').id, 3);
+      });
+      await read('discord');
+      expect(decrease()).toEqual([['J2'], ['J2']]);
+      // Nor does a later reading put it back.
+      await read('discord');
+      expect(decrease()).toEqual([['J2'], ['J2']]);
+    });
+
+    it('is recorded anew with a second decrease, and forgotten with an upgrade', async () => {
+      three();
+      await pay('brigantine');
+      expect(decrease()).toEqual([['J3'], ['J3']]);
+      await pay('sloop');
+      expect(decrease()).toEqual([
+        ['E2', 'J2', 'J3'],
+        ['E2', 'J2', 'J3'],
+      ]);
+      await pay('brigantine');
+      expect(decrease()).toEqual(NO_DECREASE);
+    });
+
+    it('goes by the number of the moment it is seen, also one lowered just before', async () => {
+      three();
+      slots('sloop', 2);
+      await pay('sloop');
+      expect(decrease()).toEqual([['J3'], ['J3']]);
+      // Two plans with the same number, until one is lowered before the change is read.
+      slots('brigantine', 2);
+      await pay('brigantine');
+      expect(decrease()).toEqual(NO_DECREASE);
+      slots('sloop', 1);
+      await pay('sloop');
+      expect(decrease()).toEqual([
+        ['E2', 'J2', 'J3'],
+        ['E2', 'J2', 'J3'],
+      ]);
+    });
+
+    it('goes by the plan alone while a required role is missing', async () => {
+      three();
+      roles('fenwick', 'brigantine', 'verified');
+      await read('discord');
+      const { plan_smaller_accounts, qualifies } = person('fenwick');
+      expect([qualifies, named(plan_smaller_accounts!)]).toEqual([false, ['J3']]);
+    });
+
+    it.each<[string, () => void]>([
+      ['with the plan', () => roles('fenwick', ...PAID)],
+      ['at a baseline', () => erase('baseline')],
+    ])('is forgotten %s', async (_when, happens) => {
+      three();
+      await pay('sloop');
+      expect(decrease()[0]).toEqual(['E2', 'J2', 'J3']);
+      happens();
+      await read('discord');
+      expect(decrease()).toEqual(NO_DECREASE);
+    });
   });
 
   it('leaves the plan as it was with two plan roles', async () => {

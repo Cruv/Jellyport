@@ -47,9 +47,6 @@ export function seenOfPerson(records: RecordsView, person: Person): Seen {
   const ids = new Set<number>(accounts.map((account) => account.id));
   // Finished work shows in the accounts. All other work can be stopped, checked, tried or left.
   const work = records.work.filter((w) => w.person_id === person.id && w.state !== 'done');
-  const template = records.accounts.find(
-    (a) => a.server === 'jellyfin' && a.account_id === jellyfin.template_id,
-  );
   return hash('person', {
     id: person.id,
     discord_id: person.discord_id,
@@ -63,6 +60,7 @@ export function seenOfPerson(records: RecordsView, person: Person): Seen {
     plan_slots: slotsOf(person.plan),
     plan_was: person.plan_was,
     plan_smaller: person.plan_smaller,
+    plan_smaller_accounts: person.plan_smaller_accounts,
     plan_changed_at: person.plan_changed_at,
     // Not the roles themselves: most of them mean nothing here.
     roles_say: now.state === 'not_known' ? now.plans : [now.state, now.plan],
@@ -82,10 +80,8 @@ export function seenOfPerson(records: RecordsView, person: Person): Seen {
         .map((answer) => [answer.question, answer.fact]),
     ),
     connected: [jellyfin.connected, emby.connected, discord.on, discord.server_id],
-    template: [
-      jellyfin.template_id,
-      template !== undefined && template.is_on && template.missing_since === null,
-    ],
+    // The chosen one, because it is protected also while it cannot be used, and whether it can.
+    template: [jellyfin.chosen_template_id, jellyfin.template_id],
   });
 }
 

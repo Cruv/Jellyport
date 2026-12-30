@@ -14,15 +14,13 @@ import type {
   MediaServer,
   PersonId,
   PlainText,
-  ServerAccountId,
   Slot,
   Time,
   WorkId,
 } from '../http/answers.js';
 import type { GuessCode } from '../http/codes.js';
 import { nameKey } from '../identity.js';
-import { plainId } from '../names.js';
-import { accountFact, slotsCovered } from './facts.js';
+import { accountFact, isProtected, slotsCovered } from './facts.js';
 import { seenOfMatches } from './seen.js';
 
 const SLOTS: readonly Slot[] = [1, 2, 3];
@@ -200,20 +198,11 @@ class TakenSlots {
  * and like no name of anybody else.
  * *Guesses*: one possible owner. *Fits several*: more than one, all of them named. *The rest*: what
  * is left over.
- *
- * `template_id` is the template as it was chosen, from the setting. The view leaves it out
- * while it is off or missing, and until the next reading such an account is not saved as protected.
- * Task 3.2 must take the list from `list` of `links.ts`, which hands it in: whoever leaves it out can
- * get another `seen`, and then every answer is refused.
  */
-export const matches = ((
-  records: RecordsView,
-  now: Time,
-  template_id: ServerAccountId<'jellyfin'> | null = records.settings.jellyfin.template_id,
-): MatchesAnswer => {
+export const matches = ((records: RecordsView, now: Time): MatchesAnswer => {
   const { people, accounts, settings } = records;
   const makes = unfinishedMakes(records);
-  const barred = (account: Account) => isProtected(account, template_id);
+  const barred = (account: Account) => isProtected(account, settings);
   const here = accounts.filter(
     (account) => settings[account.server].connected && account.missing_since === null,
   );
@@ -387,18 +376,5 @@ export const unansweredAccounts = (
   list: Pick<MatchesAnswer, 'same_name' | 'guesses' | 'fits_several' | 'rest'>,
 ): number =>
   list.same_name.length + list.guesses.length + list.fits_several.length + list.rest.length;
-
-/**
- * An administrator, an account whose flag is missing, or the template (4.1, safeguard 8). The
- * template also by its ID, because the stored fact is as old as the last reading.
- */
-export const isProtected = (
-  account: Account,
-  template_id: ServerAccountId<'jellyfin'> | null,
-): boolean =>
-  account.protected ||
-  (account.server === 'jellyfin' &&
-    template_id !== null &&
-    plainId(account.account_id) === plainId(template_id));
 
 const refusedKey = ({ account_id, person_id }: NotTheirs): string => `${account_id}/${person_id}`;

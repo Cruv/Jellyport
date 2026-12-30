@@ -17,6 +17,7 @@ import type {
   DiscordId,
   Guess,
   MatchesAnswer,
+  Need,
   Secret,
   ServerId,
   WorkId,
@@ -154,6 +155,7 @@ describe('`seen` of a person', () => {
       plan: [plan('sloop'), true],
       plan_was: [plan('sloop'), true],
       plan_smaller: [true, true],
+      plan_smaller_accounts: [[jellyfinId(21)], true],
       plan_changed_at: [T2, true],
       qualifies: [false, true],
       qualifies_changed_at: [T2, true],
@@ -199,10 +201,18 @@ describe('`seen` of a person', () => {
     const jellyfinSettings = {
       connected: true,
       template_id: second.account_id,
-      template_chosen: true,
+      chosen_template_id: second.account_id,
     };
     check(view, false);
     check({ ...view, settings: { ...base.settings, jellyfin: jellyfinSettings } }, true);
+  });
+
+  it('changes by one fact alone: another template that cannot be used either', () => {
+    const chosen = (id: string) => {
+      const template = { connected: true, template_id: null, chosen_template_id: onJellyfin(id) };
+      return seen({ ...base, settings: { ...base.settings, jellyfin: template } });
+    };
+    expect(chosen('j-2')).not.toBe(chosen('j-3'));
   });
 
   const accountRows = rows<AccountOn<'jellyfin'>>({
@@ -372,12 +382,18 @@ describe('`seen` of a person', () => {
     ['Jellyfin disconnected', { jellyfin: { ...settings.jellyfin, connected: false } }, true],
     [
       'no template',
-      { jellyfin: { ...settings.jellyfin, template_id: null, template_chosen: false } },
+      { jellyfin: { ...settings.jellyfin, template_id: null, chosen_template_id: null } },
       true,
     ],
     [
       'another template',
-      { jellyfin: { connected: true, template_id: onJellyfin('j-2'), template_chosen: true } },
+      {
+        jellyfin: {
+          connected: true,
+          template_id: onJellyfin('j-2'),
+          chosen_template_id: onJellyfin('j-2'),
+        },
+      },
       true,
     ],
     ['Emby disconnected', { emby: { connected: false } }, true],
@@ -401,7 +417,14 @@ describe('`seen` of a person', () => {
     ['has another name', { name: 'pattern' }, false],
   ])('covers whether the template can be used: it %s', (_case, change, relied) => {
     const changed = { ...template, ...change } as AccountOn<'jellyfin'>;
-    check({ ...base, accounts: [emby(), jellyfin(), changed] }, relied);
+    // As the records show it: without `template_id` while it is off or missing.
+    const usable = changed.is_on && changed.missing_since === null;
+    const jellyfinSettings = {
+      ...settings.jellyfin,
+      template_id: usable ? settings.jellyfin.template_id : null,
+    };
+    const view = { ...base, settings: { ...settings, jellyfin: jellyfinSettings } };
+    check({ ...view, accounts: [emby(), jellyfin(), changed] }, relied);
   });
 
   it('stays when the same records arrive in another order', () => {
@@ -657,6 +680,19 @@ describe('`seen` of the state', () => {
     ['the backups', { backups: { helper: false, folder: true } }],
   ])('changes with %s', (_case, change) => {
     expect(seenOfState({ ...state, ...change })).not.toBe(before);
+  });
+
+  it('changes with what free access would turn on in `lost_plan`', () => {
+    const lost = (free_turns_on: readonly AccountFact[]): Need => ({
+      code: 'lost_plan',
+      about: { kind: 'person', person_id: personId(1) },
+      facts: { why: 'late', accounts: [], free_turns_on, plan_was: null, plan: null },
+      answers: ['give_free', 'turn_off', 'leave'],
+    });
+    const seen = [[], [accountFact(jellyfin())]].map((list) =>
+      seenOfState({ ...state, needs: [lost(list)] }),
+    );
+    expect(seen[0]).not.toBe(seen[1]);
   });
 
   it('stays when nothing it answers changed, also when given its own earlier answer', () => {

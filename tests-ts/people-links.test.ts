@@ -26,9 +26,13 @@ import type {
   Slot,
   WorkId,
 } from '../server/http/answers.js';
-import { createLinks, turnsOff, turnsOn, type Links } from '../server/people/links.js';
+import { smallerPlan } from '../server/people/facts.js';
+import { createLinks, type Links } from '../server/people/links.js';
+import { offers } from '../server/people/offers.js';
+import { turnsOff, turnsOn } from '../server/people/questions.js';
 import { seenOfPerson } from '../server/people/seen.js';
 import { refuse } from '../server/refuse.js';
+import { backups, CURRENT } from './fixtures/people-input.js';
 import {
   EMBY_SERVER,
   JELLYFIN_SERVER,
@@ -103,6 +107,7 @@ const member = (name: string, more: Partial<Omit<PersonRead, 'discord_id'>> = {}
       plan: plan('brigantine'),
       plan_was: null,
       plan_smaller: false,
+      plan_smaller_accounts: null,
       plan_changed_at: null,
       qualifies: true,
       qualifies_changed_at: null,
@@ -190,6 +195,15 @@ const held = (person_id: PersonId, kind: 'make' | 'turn_off') => {
       : { ...by, kind, asked: { accounts: [], because: 'plan' } },
   ).id;
 };
+
+/** Chooses another template in Setup. */
+const choose = (id: string) =>
+  records.change((change) =>
+    change.saveSetting('jellyfin', {
+      ...change.setting('jellyfin'),
+      template_id: onJellyfin(id),
+    }),
+  );
 
 const seen = () => links.list().seen;
 const seenOf = (person: PersonId) => seenOfPerson(records.view(), records.person(person)!);
@@ -392,7 +406,7 @@ describe('accepting', () => {
     member('river');
     expect(records.view().settings.jellyfin).toMatchObject({
       template_id: null,
-      template_chosen: true,
+      chosen_template_id: onJellyfin('template'),
     });
     const list = links.list();
     expect(list.protected_no_move.map(({ id }) => id)).toEqual([template]);
@@ -400,6 +414,10 @@ describe('accepting', () => {
     expect(refused(() => links.notInDiscord({ seen: list.seen, accounts: [template] }))).toEqual(
       code('protected_account'),
     );
+    const row = { account: template, person_id: member('lake'), slot: 1 } as const;
+    const [result] = done(links.accept({ seen: seen(), links: [row] }));
+    expect(result!.refusal).toEqual(code('protected_account'));
+    expect(linkOf(template)).toBeNull();
   });
 
   it('refuses a newcomer in a list, and accepts one alone', () => {
@@ -656,6 +674,19 @@ describe('not theirs', () => {
     expect([...list.same_name, ...list.guesses]).toEqual([]);
     expect(list.rest.map(({ id }) => id)).toEqual([emby]);
     expect(refused(() => links.notTheirs(ask))).toEqual(code('changed'));
+  });
+
+  it('unlinks a template that is off, and nothing is done to it', () => {
+    const river = member('river');
+    const template = linked(account('jellyfin', 'river', { is_on: false }), river);
+    choose('jellyfin-river');
+    expect(records.view().settings.jellyfin.template_id).toBeNull();
+    done(links.notTheirs({ person_id: river, seen: seenOf(river), account: template }));
+    expect(linkOf(template)).toBeNull();
+    expect([records.view().work, records.view().steps]).toEqual([[], []]);
+    const list = links.list();
+    expect(list.protected_no_move.map(({ id }) => id)).toEqual([template]);
+    expect([list.can_be_picked, list.rest]).toEqual([[], []]);
   });
 
   it('leaves the waiting copy of another account alone', () => {
@@ -968,6 +999,306 @@ describe('free access', () => {
     expect(on.facts.asked).toEqual({ accounts: [id] });
     records.change((change) => change.endWork(on.id, { state: 'done', code: null }));
     expect(done(ask(river, 'plan', 'second'))!.facts.asked).toMatchObject({ accounts: [id] });
+  });
+
+  describe('names exactly the accounts that were shown', () => {
+    /** What the offer shows on the person's page now, if it is offered. */
+    const shown = (
+      person_id: PersonId,
+      which: 'give_free' | 'keep_if_plan_ends' | 'end_free' | 'lost_plan',
+    ) => {
+      const input = [records.view(), links.list(), CURRENT, backups(), NOW] as const;
+      const { needs, by_hand } = offers(records.person(person_id)!, ...input);
+      if (which === 'lost_plan') {
+        for (const need of needs)
+          if (need.code === which && need.answers.includes('give_free'))
+            return need.facts.free_turns_on.map(({ id }) => id);
+        return null;
+      }
+      for (const offer of by_hand) {
+        if (offer.code !== which) continue;
+        if (offer.code === 'give_free' || offer.code === 'keep_if_plan_ends')
+          return offer.facts.turns_on.map(({ id }) => id);
+        if (offer.code === 'end_free') return offer.facts.turns_off.map(({ id }) => id);
+      }
+      return null;
+    };
+    const named = (work: Work | null) => {
+      if (work === null) return [];
+      if (work.kind !== 'turn_on' && work.kind !== 'turn_off') throw new Error(work.kind);
+      return work.facts.asked.accounts;
+    };
+    const disconnect = () =>
+      records.change((change) =>
+        change.saveSetting('emby', { ...change.setting('emby'), state: 'not_connected' }),
+      );
+
+    // One account in slot 2, in each state that decides, beside an ordinary one in slot 1.
+    interface Case {
+      readonly name: string;
+      readonly server?: MediaServer;
+      /** By whom it was turned off. On if nobody. */
+      readonly off?: 'plan' | 'owner' | 'emby_ended';
+      readonly read?: Partial<AccountRead>;
+      readonly then?: () => void;
+      readonly turned_on: boolean;
+      readonly turned_off: boolean;
+    }
+    const template = () => choose('jellyfin-second');
+    const cases: Case[] = [
+      { name: 'on', turned_on: false, turned_off: true },
+      { name: 'off by the plan', off: 'plan', turned_on: true, turned_off: true },
+      { name: 'off by the owner', off: 'owner', turned_on: false, turned_off: true },
+      { name: 'off since Emby ended', off: 'emby_ended', turned_on: false, turned_off: true },
+      {
+        name: 'off by somebody else',
+        read: { is_on: false },
+        turned_on: false,
+        turned_off: true,
+      },
+      {
+        name: 'on a server that is not connected',
+        server: 'emby',
+        off: 'plan',
+        then: disconnect,
+        turned_on: false,
+        turned_off: true,
+      },
+      {
+        name: 'missing',
+        off: 'plan',
+        read: { is_on: false, missing_since: FIRST },
+        turned_on: false,
+        turned_off: false,
+      },
+      {
+        name: 'protected',
+        off: 'plan',
+        read: { is_on: false, protected: true },
+        turned_on: false,
+        turned_off: false,
+      },
+      {
+        name: 'the template, off',
+        off: 'plan',
+        then: template,
+        turned_on: false,
+        turned_off: false,
+      },
+      { name: 'the template, on', then: template, turned_on: false, turned_off: false },
+      {
+        name: 'the template, off and saved with dashes',
+        off: 'plan',
+        then: () => choose('JELLY-FIN-SEC-OND'),
+        turned_on: false,
+        turned_off: false,
+      },
+    ];
+    /** Somebody with both accounts. The first is off by the plan. */
+    const arrange = (one: Case, more: Partial<Omit<PersonRead, 'discord_id'>>) => {
+      const river = member('river', more);
+      const first = linked(account('jellyfin', 'first'), river);
+      turnedOff(first, 'plan');
+      const server = one.server ?? 'jellyfin';
+      const second = linked(account(server, 'second'), river, 2);
+      if (one.off) turnedOff(second, one.off);
+      if (one.read) account(server, 'second', one.read);
+      one.then?.();
+      return { river, first, second };
+    };
+
+    it.each(cases)('without a plan: $name', (one) => {
+      const { river, first, second } = arrange(one, { ...NO_PLAN, ever_qualified: false });
+      const given = shown(river, 'give_free');
+      expect(given).toEqual(one.turned_on ? [first, second] : [first]);
+      const on = done(ask(river, 'free', 'first'));
+      expect(named(on)).toEqual(given);
+      records.change((change) => change.endWork(on!.id, { state: 'done', code: null }));
+
+      const ended = shown(river, 'end_free');
+      expect(ended).toEqual(one.turned_off ? [first, second] : [first]);
+      expect(named(done(ask(river, 'plan', 'second')))).toEqual(ended);
+    });
+
+    /** Lost the day before the last reading, and nothing was done about it. */
+    const LOST = { ...NO_PLAN, qualifies_changed_at: '2030-01-09T00:00:00.000Z' as Occasion };
+
+    it.each(cases)('the plan is lost, and the question is answered: $name', (one) => {
+      const { river, first, second } = arrange(one, LOST);
+      // It is asked because this one is on. Free access has nothing to do for it.
+      linked(account('jellyfin', 'third'), river, 3);
+      const given = shown(river, 'lost_plan');
+      expect(given).toEqual(one.turned_on ? [first, second] : [first]);
+      expect(shown(river, 'give_free')).toBeNull();
+      expect(named(done(ask(river, 'free', 'first')))).toEqual(given);
+    });
+
+    it('refuses the answer to `lost_plan` when that list changed since it was shown', () => {
+      const river = member('river', LOST);
+      linked(account('jellyfin', 'on'), river);
+      const id = linked(account('jellyfin', 'off'), river, 2);
+      turnedOff(id, 'owner');
+      expect(shown(river, 'lost_plan')).toEqual([]);
+      const before = seenOf(river);
+      turnedOff(id, 'plan');
+      expect(shown(river, 'lost_plan')).toEqual([id]);
+      expect(refused(() => ask(river, 'free', 'first', before))).toEqual(code('changed'));
+    });
+
+    it.each(cases)('with a plan for one account: $name', (one) => {
+      const roles = [role('verified'), role('tos'), role('sloop')];
+      const { river, first, second } = arrange(one, { plan: plan('sloop'), roles });
+      const given = shown(river, 'keep_if_plan_ends');
+      expect(given).toEqual(one.turned_on ? [first, second] : [first]);
+      const on = done(ask(river, 'free', 'first'));
+      expect(named(on)).toEqual(given);
+      records.change((change) => change.endWork(on!.id, { state: 'done', code: null }));
+
+      const ended = shown(river, 'end_free');
+      expect(ended).toEqual(one.turned_off ? [second] : []);
+      expect(named(done(ask(river, 'plan', 'second')))).toEqual(ended);
+    });
+  });
+
+  it('ends by the number that the plan has today, whatever a decrease left uncovered', () => {
+    const river = member('river', { plan: plan('brigantine') });
+    const [, second] = ([1, 2] as const).map((slot) =>
+      linked(account('emby', `a-${slot}`), river, slot),
+    );
+    member('river', {
+      plan: plan('brigantine'),
+      plan_was: plan('galleon'),
+      plan_smaller: true,
+      plan_smaller_accounts: [],
+      plan_changed_at: FIRST as Occasion,
+    });
+    done(ask(river, 'free', 'first'));
+    records.change((change) => {
+      const plans = PLANS.plans.map((one) =>
+        one.id === 'brigantine' ? { ...one, slots: 1 as const } : one,
+      );
+      change.saveSetting('plans', { ...PLANS, plans });
+    });
+    const { by_hand } = offers(
+      records.person(river)!,
+      ...([records.view(), links.list(), CURRENT, backups(), NOW] as const),
+    );
+    expect(by_hand).toContainEqual({
+      code: 'end_free',
+      facts: { turns_off: [expect.objectContaining({ id: second })] },
+    });
+    expect(done(ask(river, 'plan', 'second'))!.facts.asked).toMatchObject({ accounts: [second] });
+  });
+
+  it('has nothing to end while the number covers what a decrease left uncovered', () => {
+    const river = member('river', { plan: plan('brigantine') });
+    const ids = ([1, 2, 3] as const).map((slot) =>
+      linked(account('emby', `a-${slot}`), river, slot),
+    );
+    member('river', {
+      plan: plan('brigantine'),
+      plan_was: plan('galleon'),
+      plan_smaller: true,
+      plan_smaller_accounts: [ids[2]!],
+      plan_changed_at: FIRST as Occasion,
+    });
+    done(ask(river, 'free', 'first'));
+    const ends = () => {
+      const input = [records.view(), links.list(), CURRENT, backups(), NOW] as const;
+      return offers(records.person(river)!, ...input).by_hand.flatMap((offer) =>
+        offer.code === 'end_free' ? [offer.facts.turns_off.map(({ id }) => id)] : [],
+      );
+    };
+    expect(ends()).toEqual([[ids[2]]]);
+    records.change((change) => {
+      const plans = PLANS.plans.map((one) =>
+        one.id === 'brigantine' ? { ...one, slots: 3 as const } : one,
+      );
+      change.saveSetting('plans', { ...PLANS, plans });
+    });
+    expect(records.person(river)!.plan_smaller_accounts).toEqual([ids[2]]);
+    expect(ends()).toEqual([[]]);
+    expect(done(ask(river, 'plan', 'second'))).toBeNull();
+  });
+
+  describe('an account that a decrease left uncovered, and that is not theirs for a time', () => {
+    const lost = (person_id: PersonId) => {
+      const input = [records.view(), links.list(), CURRENT, backups(), NOW] as const;
+      const { needs } = offers(records.person(person_id)!, ...input);
+      return needs.flatMap((need) =>
+        need.code === 'lost_plan' ? need.facts.accounts.map(({ id }) => id) : [],
+      );
+    };
+    const uncovered = (person_id: PersonId) =>
+      smallerPlan(
+        records.person(person_id)!,
+        records.view().accounts,
+        records.setting('plans'),
+      ).accounts.map(({ id }) => id);
+    /** From a plan for three to one for a single account, with an account in each slot. */
+    const decreased = () => {
+      const river = member('river');
+      linked(account('emby', 'first'), river, 1);
+      const second = linked(account('emby', 'second'), river, 2);
+      const third = linked(account('jellyfin', 'third'), river, 3);
+      member('river', {
+        plan: plan('sloop'),
+        roles: [role('verified'), role('tos'), role('sloop')],
+        plan_was: plan('galleon'),
+        plan_smaller: true,
+        plan_smaller_accounts: [second, third],
+        plan_changed_at: '2030-01-09T00:00:00.000Z' as Occasion,
+      });
+      expect(uncovered(river)).toEqual([second, third]);
+      expect(lost(river)).toEqual([second, third]);
+      return { river, second, third };
+    };
+
+    it.each<[string, Slot]>([
+      ['the same slot', 2],
+      ['another slot, beside the other one', 3],
+    ])('is not claimed by that decrease when it is linked again in %s', (_where, slot) => {
+      const { river, second, third } = decreased();
+      done(links.notTheirs({ person_id: river, seen: seenOf(river), account: second }));
+      const again = { account: second, person_id: river, slot };
+      done(links.accept({ seen: seen(), links: [again] }));
+      expect(linkOf(second)).toEqual([river, slot, 'owner']);
+      expect(uncovered(river)).toEqual([third]);
+      expect(lost(river)).toEqual([third]);
+    });
+
+    it('is not claimed after it was moved to somebody else and back, and may leave none', () => {
+      const { river, second, third } = decreased();
+      const lake = member('lake');
+      const give = (id: AccountId, person_id: PersonId, slot: Slot) =>
+        done(links.accept({ seen: seen(), links: [{ account: id, person_id, slot }] }));
+      for (const [id, slot] of [
+        [second, 2],
+        [third, 3],
+      ] as const) {
+        done(links.notTheirs({ person_id: river, seen: seenOf(river), account: id }));
+        give(id, lake, slot);
+        done(links.notTheirs({ person_id: lake, seen: seenOf(lake), account: id }));
+        give(id, river, slot);
+      }
+      expect(records.person(river)).toMatchObject({
+        plan_smaller: true,
+        plan_smaller_accounts: [],
+      });
+      expect([uncovered(river), lost(river)]).toEqual([[], []]);
+    });
+
+    it('changes the `seen` of the person by the list alone', () => {
+      const { river, third } = decreased();
+      const before = seenOf(river);
+      // Unlinked and linked again as it was: only the list is another one.
+      records.change((change) => {
+        change.unlinkAccount(third);
+        change.linkAccount(third, river, 3);
+      });
+      expect(linkOf(third)).toEqual([river, 3, 'owner']);
+      expect(seenOf(river)).not.toBe(before);
+    });
   });
 
   it('takes no "turn on" by hand for free access', () => {

@@ -207,12 +207,17 @@ export interface Person {
    */
   readonly plan_smaller: boolean;
   /**
-   * How many accounts the new plan allowed at the moment that decrease was seen: 1 to 3. Null
-   * whenever `plan_smaller` is false, a baseline included. Set by 2.1 in the same statement. What a
-   * decrease leaves uncovered is what was not covered then and is not covered today, so a plan's
-   * number lowered in Setup uncovers nothing more (F, "Smaller plan").
+   * The accounts that decrease left uncovered: those linked to the person at the moment it was
+   * seen, on either server, in a slot above the new plan's number of that moment. Null whenever
+   * `plan_smaller` is false, a baseline included; an empty list when the decrease left nothing
+   * uncovered. Set by 2.1 in the same statement and never added to afterwards: an account made or
+   * linked later, and a plan's number changed in Setup, add nothing to what a decrease can turn off
+   * (F, "Smaller plan"). It only ever gets shorter. Whatever ends an account's link takes it off the
+   * list in the same commit, so an account that is unlinked and linked again counts as linked
+   * later. An account that the plan covers again leaves it for good, at the next complete reading
+   * of Discord and in the Setup save that changes a plan's number.
    */
-  readonly plan_smaller_slots: number | null;
+  readonly plan_smaller_accounts: readonly AccountId[] | null;
   /** Both change times are null at a baseline (F). */
   readonly plan_changed_at: Occasion | null;
   readonly qualifies: boolean;

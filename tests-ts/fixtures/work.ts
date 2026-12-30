@@ -326,6 +326,7 @@ export async function startWork(options: WorkOptions = {}) {
           plan: now_is.state === 'not_known' ? (known?.plan ?? null) : now_is.plan,
           plan_was: null,
           plan_smaller: false,
+          plan_smaller_accounts: null,
           plan_changed_at: null,
           qualifies,
           qualifies_changed_at:

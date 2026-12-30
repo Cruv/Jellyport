@@ -1135,7 +1135,11 @@ export interface MediaGate {
    * The accounts of a server that is not saved yet, read with the address and key just typed (E):
    * first setup lists the possible templates from it. It reads and never writes. For 1.6.
    */
-  accountsAt<S extends MediaServer>(server: S, url: PlainText, key: Secret): Promise<AccountList<S>>;
+  accountsAt<S extends MediaServer>(
+    server: S,
+    url: PlainText,
+    key: Secret,
+  ): Promise<AccountList<S>>;
   account<S extends MediaServer>(target: Target<S>): Promise<Result<ReadAccount<S>, GateCode>>;
   /** The one small read of both folder lists, for `proposePaths` (B). */
   folders(): Promise<Result<{ readonly emby: unknown; readonly jellyfin: unknown }, GateCode>>;

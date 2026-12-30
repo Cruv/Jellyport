@@ -203,7 +203,11 @@ function byHandOf(it: Situation, needs: readonly Need[]): readonly ByHand[] {
     by_hand.push({ code: 'turn_on', facts: { accounts: off.map((a) => accountFact(a)) } });
 
   const ends = toTurnOff(accounts, world.records.settings);
-  if (ends.some((account) => account.is_on) && !asks('lost_plan'))
+  // While nobody knows who pays, `lost_plan` cannot turn off, and the owner still can (F).
+  const asksToEnd = needs.some(
+    (need) => need.code === 'lost_plan' && need.answers.includes('turn_off'),
+  );
+  if (ends.some((account) => account.is_on) && !asksToEnd)
     by_hand.push({ code: 'turn_off', facts: { accounts: ends.map((a) => accountFact(a)) } });
 
   if (person.keep === 'free') {

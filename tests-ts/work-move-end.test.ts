@@ -140,6 +140,109 @@ describe('End Emby', () => {
     expect(m.marked(NAME)).toContain(NEW);
   });
 
+  it.each(['owner', 'plan'] as const)(
+    'of one that the %s turned off tells the person',
+    async (by) => {
+      await copied();
+      m.emby(NAME).policy.IsDisabled = true;
+      const off = {
+        is_on: false,
+        off_by: by,
+        off_at: new Date(m.work.now()).toISOString(),
+      } as const;
+      m.work.records.change((change) => change.setAccountOn(m.id('emby', NAME), off));
+      m.endEmby(NAME, [NAME, NAME]);
+      await m.work.settle();
+      expect(m.writes('set_policy')).toEqual([]);
+      expect(m.record('emby', NAME).off_by).toBe(by);
+      expect(m.work.delivered(NAME)).toHaveLength(1);
+    },
+  );
+
+  describe('of an account that another End Emby turned off', () => {
+    /** An End Emby whose message does not arrive, because Discord is away for more than an hour. */
+    async function untold(): Promise<void> {
+      const away = m.work.world.inject({
+        service: 'discord',
+        call: 'member',
+        fault: { kind: 'status', status: 503 },
+        times: Infinity,
+      });
+      const id = m.endEmby(NAME, [NAME, NAME]);
+      await m.work.settle();
+      for (let n = 0; n < 8; n++) await m.work.later(10 * MINUTE);
+      expect(m.work.steps(id)).toEqual(['turn_off done', 'send_emby_off not_done discord_offline']);
+      away.remove();
+    }
+
+    it('tells the person if the other one could not', async () => {
+      await copied();
+      await untold();
+      expect(m.work.delivered(NAME)).toHaveLength(0);
+      const second = m.endEmby(NAME, [NAME, NAME]);
+      await m.work.settle();
+      expect(m.writes('set_policy')).toHaveLength(1);
+      expect(m.work.steps(second)).toEqual(ENDED.slice(0, 2));
+      expect(m.work.delivered(NAME)).toHaveLength(1);
+    });
+
+    it('does not tell again after a later one told in place of the one that could not', async () => {
+      await copied();
+      await untold();
+      const second = m.endEmby(NAME, [NAME, NAME]);
+      await m.work.settle();
+      expect(m.work.steps(second)).toEqual(ENDED.slice(0, 2));
+      expect(m.work.delivered(NAME)).toHaveLength(1);
+      const third = m.endEmby(NAME, [NAME, NAME]);
+      await m.work.settle();
+      expect(m.work.steps(third)).toEqual(['turn_off done', 'send_emby_off not_done changed']);
+      expect(m.work.delivered(NAME)).toHaveLength(1);
+    });
+
+    it('tells about one that went off for another reason after an End Emby had told', async () => {
+      await waiting();
+      expect(m.work.delivered(NAME)).toHaveLength(1);
+      // Turned on again, and then off by hand: the last turn-off is not an End Emby's.
+      const off = {
+        is_on: false,
+        off_by: 'owner',
+        off_at: new Date(m.work.now()).toISOString(),
+      } as const;
+      m.work.records.change((change) => change.setAccountOn(m.id('emby', NAME), off));
+      const second = m.endEmby(NAME, [NAME, NAME]);
+      await m.work.settle();
+      expect(m.writes('set_policy')).toHaveLength(1);
+      expect(m.work.steps(second)).toEqual(ENDED.slice(0, 2));
+      expect(m.work.delivered(NAME)).toHaveLength(2);
+      again = ['send_message']; // One by each End Emby.
+    });
+
+    it('does not tell the person again, however often it is asked for', async () => {
+      await waiting();
+      for (let n = 0; n < 2; n++) {
+        const id = m.endEmby(NAME, [NAME, NAME]);
+        await m.work.settle();
+        expect(m.work.steps(id)).toEqual(['turn_off done', 'send_emby_off not_done changed']);
+      }
+      expect(m.work.delivered(NAME)).toHaveLength(1);
+    });
+
+    it('goes by the last of them, and not by an earlier one that told the person', async () => {
+      await waiting();
+      expect(m.work.delivered(NAME)).toHaveLength(1);
+      m.emby(NAME).policy.IsDisabled = false;
+      m.work.read('emby');
+      await untold();
+      expect(m.writes('set_policy')).toHaveLength(2);
+      const third = m.endEmby(NAME, [NAME, NAME]);
+      await m.work.settle();
+      expect(m.writes('set_policy')).toHaveLength(2);
+      expect(m.work.steps(third)).toEqual(ENDED.slice(0, 2));
+      expect(m.work.delivered(NAME)).toHaveLength(2);
+      again = ['set_policy', 'send_message']; // One for each time that it went off.
+    });
+  });
+
   it('is refused as busy to a second tap, and a later one replaces the one that waits', async () => {
     await copied();
     const id = m.endEmby(NAME, [NAME, NAME]);
@@ -155,7 +258,7 @@ describe('End Emby', () => {
     expect(m.work.work(second).state).toBe('done');
     expectEnded();
     expect(lineOf('history_copied')).toHaveLength(2);
-    again = ['send_message']; // It is another End Emby, asked for after the first one had ended.
+    expect(m.work.delivered(NAME)).toHaveLength(1); // By the one that turned it off.
   });
 });
 
@@ -465,7 +568,7 @@ describe('a household', () => {
     await nextNight();
     expect(states(first, second)).toEqual(['done', 'done']);
     expect(missing()).toEqual([null, null]);
-    again = ['send_message']; // Once for each End Emby that the owner asked for.
+    expect(m.work.delivered(HOME)).toHaveLength(2); // Once for each account.
   });
 
   it('has them too when one account was turned on again in Emby meanwhile', async () => {
@@ -508,7 +611,7 @@ describe('a household', () => {
     await nextNight();
     expect(states(second)).toEqual(['done']);
     expect(missing()).toEqual([null, null]);
-    again = ['send_message'];
+    expect(m.work.delivered(HOME)).toHaveLength(2); // Once for each account.
   });
 
   describe('whose earlier End Emby is part of a new one that stops before it', () => {
@@ -1277,6 +1380,97 @@ describe('a turn-off whose result is read after newer work has switched the acco
       ]);
     });
 
+    /** The accounts that the person was told about, and what came of it. */
+    const told = () =>
+      m.work.records
+        .history({ before: null, person_id: null, find: null, limit: 100 })
+        .flatMap((line) =>
+          line.code === 'emby_off_message' ? [`${line.facts.account} ${line.facts.state}`] : [],
+        )
+        .sort();
+
+    it('tells about each account once, also when another End Emby turned it off', async () => {
+      const refused = { kind: 'status', status: 403 } as const;
+      m.fault('emby', 'set_policy', refused, { times: 2 });
+      const id = await endBoth(NAME, 'fenwick');
+      await m.work.settle();
+      expect(m.work.work(id)).toMatchObject({ state: 'stopped', code: 'media_refused' });
+      const newer = m.endEmby(NAME, [NAME, NAME]);
+      await m.work.settle();
+      await nextNight();
+      expect(m.work.work(newer).state).toBe('done');
+      expect(told()).toEqual([`${NAME} done`]);
+
+      await m.tryAgain(id);
+      expect(isOff('fenwick')).toBe(true);
+      expect(m.work.steps(id)).toContain('send_emby_off not_done changed');
+      await nextNight();
+      expect(m.work.work(id)).toMatchObject({ state: 'done', code: null });
+      expect(told()).toEqual(['fenwick done', `${NAME} done`]);
+      expect(m.work.delivered(NAME)).toHaveLength(2);
+    });
+
+    const refuseMessage = () =>
+      m.work.world.inject({
+        service: 'discord',
+        call: 'send_message',
+        fault: { kind: 'status', status: 403, body: { code: 50007, message: 'Closed.' } },
+      });
+
+    it('tells about an account whose own message failed, whatever came of the other', async () => {
+      const id = await endBoth(NAME, 'fenwick');
+      refuseMessage();
+      await m.work.settle();
+      expect(told()).toEqual(['fenwick done', `${NAME} refused`]);
+      m.endEmby(NAME, ['fenwick', 'fenwick'], [NAME, NAME]);
+      await m.work.settle();
+      expect(told()).toEqual(['fenwick done', `${NAME} done`, `${NAME} refused`]);
+      expect(m.work.work(id)).toMatchObject({ state: 'stopped', code: 'stopped_by_owner' });
+    });
+
+    it('does not tell again because a later End Emby of the other could not tell', async () => {
+      m.work.engine.stop(await endBoth(NAME, 'fenwick'));
+      m.endEmby(NAME, [NAME, NAME]);
+      await m.work.settle();
+      m.endEmby(NAME, ['fenwick', 'fenwick']);
+      refuseMessage();
+      await m.work.settle();
+      expect(told()).toEqual(['fenwick refused', `${NAME} done`]);
+      m.endEmby(NAME, [NAME, NAME]);
+      await m.work.settle();
+      expect(told()).toEqual(['fenwick refused', `${NAME} done`]);
+    });
+
+    it('tells again about the one that it turns off itself, and not about the other', async () => {
+      await endBoth(NAME, 'fenwick');
+      await m.work.settle();
+      m.emby('fenwick').policy.IsDisabled = false;
+      m.work.read('emby');
+      m.endEmby(NAME, [NAME, NAME], ['fenwick', 'fenwick']);
+      await m.work.settle();
+      expect(told()).toEqual(['fenwick done', 'fenwick done', `${NAME} done`]);
+      again = ['set_policy', 'send_message']; // One for each time that it went off.
+    });
+
+    it('tells about the other account when newer work has switched this one', async () => {
+      const id = await endBoth(NAME, 'fenwick');
+      let down: { remove(): void } | null = null;
+      const lose = () => {
+        const fault = { kind: 'status', status: 503 } as const;
+        down = m.fault('emby', 'info', fault, { times: Infinity });
+      };
+      m.fault('emby', 'set_policy', { kind: 'meanwhile', when: 'after', do: lose });
+      await m.work.settle();
+      m.leave(id);
+      down!.remove();
+      await switched(true);
+      await switched(false);
+      await check(id);
+      await m.tryAgain(id);
+      expect(isOff('fenwick')).toBe(true);
+      expect(told()).toEqual(['fenwick done', `${NAME} not_done`]);
+    });
+
     it.each([
       ['first', [NAME, 'fenwick']],
       ['last', ['fenwick', NAME]],
@@ -1287,6 +1481,22 @@ describe('a turn-off whose result is read after newer work has switched the acco
       await m.work.settle();
       await expectOneAfterTheOther(id);
     });
+  });
+
+  it('takes no file that was made before the account went off and taken in after it', async () => {
+    const id = await waiting();
+    await m.work.later(12 * HOUR);
+    m.files.night({ made_at: m.work.now() - 6 * HOUR, import_began_at: m.work.now() });
+    m.watch(NAME, NEW);
+    const off_at = new Date(m.work.now() - HOUR).toISOString();
+    m.work.records.change((change) =>
+      change.setAccountOn(m.id('emby', NAME), { is_on: false, off_by: null, off_at }),
+    );
+    await m.work.settle();
+    expect(m.work.work(id)).toMatchObject({ state: 'waiting', waits_for: 'next_emby_file' });
+    await nextNight();
+    expect(m.work.work(id).state).toBe('done');
+    expect(m.marked(NAME)).toContain(NEW);
   });
 
   it('waits no longer than the work does for a file of its own', async () => {

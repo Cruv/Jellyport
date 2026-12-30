@@ -305,9 +305,10 @@ export const makingIsOffered = (it: Situation) =>
   !isHeldBack(it);
 
 /**
- * Whether the engine turns nobody off by the plan now: two plan roles, Discord switched off, a chosen
- * role that does not exist, or another server or role and no reading since. Then nobody knows who
- * pays, and such work only stops (7, "2.6 reviews"). What the owner asks for by hand needs no plan.
+ * Whether the engine turns nobody off by the plan now: two plan roles, Discord switched off, a last
+ * reading that Discord refused, a chosen role that does not exist, or another server or role and no
+ * reading since. Then nobody knows who pays, and such work only stops (7, "2.6 reviews"). What the
+ * owner asks for by hand needs no plan.
  *
  * DECISION: all but the first not for somebody who was added by name, as in the engine: they have no
  * roles that Discord could be wrong about.
@@ -321,8 +322,18 @@ function planIsUnclear(it: Situation): boolean {
       (!on ||
         server_id === null ||
         readings.discord?.baseline_at === null ||
-        readings.discord?.code === 'role_missing'))
+        readings.discord?.code === 'role_missing' ||
+        readings.discord?.code === 'discord_refused'))
   );
+}
+
+/**
+ * Whether a turn-on can ask Discord who pays, as the engine does before it turns anybody on: free
+ * access and somebody who was added by name need no Discord (7, "2.6 reviews").
+ */
+function rolesCanBeRead(it: Situation): boolean {
+  const { on, server_id } = it.world.records.settings.discord;
+  return it.person.keep === 'free' || it.person.discord_id === null || (on && server_id !== null);
 }
 
 // --- a lost or smaller plan, and "leave it" ---------------------------------------------------
@@ -521,7 +532,7 @@ function mayStillSwitch(it: Situation, work: Work, account: Account): boolean {
     (step) => step.state === 'done' && accounts[step.facts.item] === account.id,
   );
   if (over || switchedSince(it.world, work, account.id)) return false;
-  if (work.kind === 'turn_on') return true;
+  if (work.kind === 'turn_on') return rolesCanBeRead(it);
   // Automatic work goes by the plan whatever it says, also after "try again", as in the engine.
   const because = work.occasion === null ? work.facts.asked.because : 'plan';
   if (because === 'owner') return true;

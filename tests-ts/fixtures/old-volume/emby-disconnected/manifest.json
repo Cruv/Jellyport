@@ -1,0 +1,196 @@
+{
+  "variant": "emby-disconnected",
+  "holds": "Emby verified and later disconnected: the emby identity row stays, and the Emby address and key in the settings are empty.",
+  "written_by": { "version": "0.45.0", "commit": "647d4bc" },
+  "runtime": {
+    "node": "22.23.2",
+    "sqlite": "3.53.4",
+    "packages": {
+      "fastify": "5.12.7",
+      "discord.js": "14.27.0",
+      "@discordjs/rest": "2.6.3",
+      "@discordjs/ws": "1.2.3",
+      "ws": "8.23.4",
+      "undici": "6.29.1"
+    }
+  },
+  "user_version": 0,
+  "files": {
+    "jellyport.db": {
+      "bytes": 454656,
+      "sha256": "563f792ecd08e50a21d8ecc5be3e24c51ffcc6ee573b2e7cfa4c55444eb22738"
+    },
+    "jellyport.db-shm": {
+      "bytes": 32768,
+      "sha256": "a9f0f0e10bc6292ce1273f34efa3a933f26458bc8d4d71907962a1f6235afa24"
+    },
+    "jellyport.db-wal": {
+      "bytes": 12392,
+      "sha256": "ca5031b47aa5bdffc26a3e543606877ac817a909121f7f484f7341eaf5e3e91d"
+    },
+    "secret.key": {
+      "bytes": 44,
+      "sha256": "d10022bff5b415192ad17b2604db0d5c699b8a6a2dbd510c1313c2c719860492"
+    }
+  },
+  "carried": {
+    "sign_in": "configured",
+    "jellyfin": {
+      "settings_address": "http://jellyfin.old-volume.test:8096",
+      "sign_in_address": "http://jellyfin.old-volume.test:8096",
+      "api_key": "synthetic-jellyfin-key-first",
+      "api_key_name": "Jellyport first key",
+      "server_id": "0000000000000000000000000001e11f",
+      "public_address": "https://watch.old-volume.test",
+      "template_account_id": "0000000000000000000000000000da7a"
+    },
+    "emby": { "address": "", "api_key": "", "server_id": "00000000000000000000000000000eb1" },
+    "path_mappings": [{ "source": "/mnt/emby/movies", "target": "/media/movies" }],
+    "discord_enabled": false,
+    "discord": null,
+    "roles": null
+  },
+  "auth_state": {
+    "kind": "configured",
+    "serverUrl": "http://jellyfin.old-volume.test:8096",
+    "serverId": "0000000000000000000000000001e11f",
+    "apiKeyName": "Jellyport first key"
+  },
+  "identity_rows": {
+    "emby": {
+      "kind": "emby",
+      "id": "00000000000000000000000000000eb1",
+      "address": "http://emby.old-volume.test:8096",
+      "storage": "http://emby.old-volume.test:8096"
+    },
+    "jellyfin": {
+      "kind": "jellyfin",
+      "id": "0000000000000000000000000001e11f",
+      "address": "http://jellyfin.old-volume.test:8096",
+      "storage": "http://jellyfin.old-volume.test:8096"
+    }
+  },
+  "without_wal": {
+    "differs": ["emby.address", "emby.api_key"],
+    "carried": {
+      "sign_in": "configured",
+      "jellyfin": {
+        "settings_address": "http://jellyfin.old-volume.test:8096",
+        "sign_in_address": "http://jellyfin.old-volume.test:8096",
+        "api_key": "synthetic-jellyfin-key-first",
+        "api_key_name": "Jellyport first key",
+        "server_id": "0000000000000000000000000001e11f",
+        "public_address": "https://watch.old-volume.test",
+        "template_account_id": "0000000000000000000000000000da7a"
+      },
+      "emby": {
+        "address": "http://emby.old-volume.test:8096",
+        "api_key": "synthetic-emby-key",
+        "server_id": "00000000000000000000000000000eb1"
+      },
+      "path_mappings": [{ "source": "/mnt/emby/movies", "target": "/media/movies" }],
+      "discord_enabled": false,
+      "discord": null,
+      "roles": null
+    },
+    "tables": {
+      "account_identity_bindings": 0,
+      "account_job_submissions": 0,
+      "account_profiles": 0,
+      "account_renames": 0,
+      "account_role_assignments": 0,
+      "account_roles": 0,
+      "accounts": 0,
+      "admin_alert_config": 0,
+      "admin_alert_receipts": 0,
+      "auth_state": 1,
+      "bot_message_history": 0,
+      "credentials": 0,
+      "destination_catalog_state": 0,
+      "household_access_history": 0,
+      "household_accounts": 0,
+      "household_cutovers": 0,
+      "household_migrations": 0,
+      "household_upgrades": 1,
+      "identity_review_exceptions": 0,
+      "identity_role_sync_tasks": 0,
+      "job_queue": 0,
+      "job_retention": 0,
+      "job_retention_config": 0,
+      "job_summaries": 0,
+      "jobs": 0,
+      "links": 0,
+      "media_ownership": 0,
+      "media_server_identities": 2,
+      "memberships": 0,
+      "migration_drafts": 0,
+      "migration_playlists": 0,
+      "migration_source_bindings": 0,
+      "migration_submissions": 0,
+      "new_subscriber_policy": 0,
+      "pending_migration_creations": 0,
+      "role_reconciliation": 0,
+      "setting_revisions": 7,
+      "settings": 1,
+      "source_snapshot_state": 0,
+      "stripe_entitlement_policy": 0,
+      "stripe_integration_state": 1,
+      "stripe_role_cleanup_policy": 0,
+      "subscriptions": 0,
+      "user_mappings": 0
+    }
+  },
+  "not_carried": {
+    "automatic_switches": {
+      "auto_create_new_subscribers": false,
+      "auto_provision": false,
+      "auto_disable": false
+    }
+  },
+  "tables": {
+    "account_identity_bindings": 0,
+    "account_job_submissions": 0,
+    "account_profiles": 0,
+    "account_renames": 0,
+    "account_role_assignments": 0,
+    "account_roles": 0,
+    "accounts": 0,
+    "admin_alert_config": 0,
+    "admin_alert_receipts": 0,
+    "auth_state": 1,
+    "bot_message_history": 0,
+    "credentials": 0,
+    "destination_catalog_state": 0,
+    "household_access_history": 0,
+    "household_accounts": 0,
+    "household_cutovers": 0,
+    "household_migrations": 0,
+    "household_upgrades": 1,
+    "identity_review_exceptions": 0,
+    "identity_role_sync_tasks": 0,
+    "job_queue": 0,
+    "job_retention": 0,
+    "job_retention_config": 0,
+    "job_summaries": 0,
+    "jobs": 0,
+    "links": 0,
+    "media_ownership": 0,
+    "media_server_identities": 2,
+    "memberships": 0,
+    "migration_drafts": 0,
+    "migration_playlists": 0,
+    "migration_source_bindings": 0,
+    "migration_submissions": 0,
+    "new_subscriber_policy": 0,
+    "pending_migration_creations": 0,
+    "role_reconciliation": 0,
+    "setting_revisions": 7,
+    "settings": 1,
+    "source_snapshot_state": 0,
+    "stripe_entitlement_policy": 0,
+    "stripe_integration_state": 1,
+    "stripe_role_cleanup_policy": 0,
+    "subscriptions": 0,
+    "user_mappings": 0
+  }
+}

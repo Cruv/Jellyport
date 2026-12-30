@@ -20,7 +20,7 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Records } from '../server/contracts.js';
 import { openRecords } from '../server/db/index.js';
-import { claimDemoFolder, leaveDemoFolder } from '../server/demo.js';
+import { claimDemoFolder } from '../server/demo.js';
 import type { Secret, ServerId } from '../server/http/answers.js';
 import { OwnCopy, type OwnCopyHooks } from '../server/own-copy.js';
 
@@ -468,9 +468,10 @@ describe('the folder of a demo', () => {
       if (name !== 'backups') rmSync(join(data, name), { force: true });
     expect(() => claimDemoFolder(data)).toThrow(refused);
 
+    // Nor a demo's folder whose mark somebody took away, once a copy was made there.
     const demo = join(root, 'demo');
     (await startDemo(demo)).close();
-    leaveDemoFolder(demo);
+    rmSync(join(demo, 'jellyport-demo'));
     ownCopy({}, demo).run();
     expect(() => claimDemoFolder(demo)).toThrow(refused);
   });

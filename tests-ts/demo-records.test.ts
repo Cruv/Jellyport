@@ -1,12 +1,20 @@
 /** The folder of a demo (1.7) with the real records (1.1) in it. */
 import { randomBytes } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import type { PersonRead, Records } from '../server/contracts.js';
 import { openRecords } from '../server/db/index.js';
-import { claimDemoFolder, leaveDemoFolder } from '../server/demo.js';
+import { claimDemoFolder, refuseDemoData } from '../server/demo.js';
 import type { DiscordId } from '../server/http/answers.js';
 
 let root: string;
@@ -93,18 +101,25 @@ it('is opened again after the demo was killed', async () => {
   expect(names(again)).toEqual(['juniper']);
 });
 
-it('is never the folder of a real installation, before or after a demo', async () => {
+it("is never the folder of a real installation, and a real one is never a demo's", async () => {
   const real = join(root, 'real');
   close(await records(real));
   expect(refusal(real)).toEqual(refused);
-  // Still a real one, and as it was: the app opens it.
+  // Still a real one, and as it was: the app opens it, and a start that is no demo may.
+  refuseDemoData(real);
   close(await records(real));
 
   const demo = join(root, 'demo');
   close(await startDemo(demo));
-  leaveDemoFolder(demo);
-  close(await records(demo));
-  expect(refusal(demo)).toEqual(refused);
+  const before = readdirSync(demo).sort();
+  // A start that is no demo refuses it before it opens anything, every time.
+  for (const _ of [1, 2])
+    expect(() => refuseDemoData(demo)).toThrow(
+      expect.objectContaining({ code: 'demo_data_found' }),
+    );
+  expect(readdirSync(demo).sort()).toEqual(before);
+  // It is still the demo's.
+  close(await startDemo(demo));
 });
 
 it('is not accepted with the database of another folder', async () => {

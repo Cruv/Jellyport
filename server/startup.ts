@@ -23,6 +23,10 @@ const startFailures: Readonly<Record<StartFailureCode, string>> = {
     'The files in the data directory changed while they were being read. Stop every other Jellyport container that uses this directory and start again.',
   demo_folder_refused:
     'Demo mode requires a separate empty data directory. Keep production data in its original directory and disable JELLYPORT_DEMO.',
+  demo_data_found:
+    'This data directory was made by demo mode and holds invented people. Jellyport does not use it for real: choose another directory, or empty this one and start again. Nothing was changed.',
+  flag_invalid:
+    'JELLYPORT_DEMO, JELLYPORT_OBSERVE_ONLY and JELLYPORT_SECURE_COOKIE must be true or false. One of them has another value, so Jellyport did not start.',
   data_dir_missing:
     'JELLYPORT_DATA_DIR is not set. Set it to the directory that holds the Jellyport database.',
   allowed_hosts_invalid:

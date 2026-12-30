@@ -60,17 +60,16 @@ export const pretendId = (...words: (string | number)[]) =>
 
 const DEMO_MARK = 'jellyport-demo';
 
-function refuseFolder(): never {
-  const failure: StartFailure = Object.assign(new Error('demo_folder_refused'), {
-    code: 'demo_folder_refused' as const,
-  });
+function refuseWith(code: 'demo_folder_refused' | 'demo_data_found'): never {
+  const failure: StartFailure = Object.assign(new Error(code), { code });
   throw failure;
 }
+const refuseFolder = () => refuseWith('demo_folder_refused');
 
 /**
  * Lets demo mode use a folder, or throws the `StartFailure` `demo_folder_refused` before anything
  * is written. Call it before the records are opened, and `seal` once they are open. This, `seal` and
- * `leaveDemoFolder` are the only place that says whether a demo may use a folder.
+ * `refuseDemoData` are the only place that says which start may use a folder.
  *
  * DECISION: the design says that a folder with a real database is refused, not how a demo knows its
  * own database again after a restart. A folder without any database gets a mark. `seal` writes the
@@ -144,11 +143,14 @@ function startsSigned(cipher: SecretCipher, value: string): boolean {
 }
 
 /**
- * Takes the mark away. Every start that is not a demo calls it before it opens the records: from
- * then on real connections may be saved there, and no demo may open that database again.
+ * Refuses the folder of a demo with the `StartFailure` `demo_data_found`, before anything is opened
+ * or written. Every start that is not a demo calls it before it opens the records. A demo's records
+ * hold invented people and connections to servers that do not exist, so they are never used for
+ * real, and a folder never changes sides: a demo refuses a real one, and this refuses a demo's.
+ * The mark alone decides, whatever it is and whatever else is there.
  */
-export function leaveDemoFolder(folder: string): void {
-  rmSync(join(folder, DEMO_MARK), { force: true });
+export function refuseDemoData(folder: string): void {
+  if (lstatSync(join(folder, DEMO_MARK), { throwIfNoEntry: false })) refuseWith('demo_data_found');
 }
 
 const isFile = (path: string) => lstatSync(path, { throwIfNoEntry: false })?.isFile() ?? false;

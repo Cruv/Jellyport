@@ -1,5 +1,7 @@
+import { createServer, type RequestListener, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MediaClient, type FetchTransport } from '../server/media.js';
+import { JELLYFIN_BACKUP_ANSWER_MS, MediaClient, type FetchTransport } from '../server/media.js';
 import { MediaError } from '../server/errors.js';
 import {
   parseJellyfinBackupManifest,
@@ -180,9 +182,169 @@ describe('native Jellyfin backup API', () => {
     const result = expect(pending).rejects.toThrow(
       'Jellyfin request timed out. The operation may have been applied; check before retrying.',
     );
-    await vi.advanceTimersByTimeAsync(30_000);
+    let ended = false;
+    void pending.catch(() => (ended = true));
+    // The limit of every other request does not end this one.
+    await vi.advanceTimersByTimeAsync(JELLYFIN_BACKUP_ANSWER_MS - 1);
+    expect(ended).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
     await result;
     expect(transport).toHaveBeenCalledOnce();
+  });
+
+  it('gives no other request the longer limit', async () => {
+    vi.useFakeTimers();
+    const transport = vi.fn(() => new Promise<Response>(() => {}));
+    const result = expect(
+      client(transport, { timeoutMs: 30_000 }).jellyfinBackups(),
+    ).rejects.toThrow('Jellyfin request timed out.');
+    await vi.advanceTimersByTimeAsync(30_000);
+    await result;
+  });
+
+  describe('over a real connection', () => {
+    let server: Server | undefined;
+    afterEach(async () => {
+      server?.closeAllConnections();
+      await new Promise((resolve) => (server ? server.close(resolve) : resolve(null)));
+      server = undefined;
+    });
+    async function listen(answer: RequestListener, options: { maxResponseBytes?: number } = {}) {
+      server = createServer(answer);
+      await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address() as AddressInfo;
+      const value = new MediaClient(
+        `http://127.0.0.1:${port}/base`,
+        'synthetic-private-key',
+        'jellyfin',
+        options,
+      );
+      clients.push(value);
+      return value;
+    }
+    it('sends the request and reads the answer', async () => {
+      const seen: unknown[] = [];
+      const jellyfin = await listen((request, response) => {
+        let body = '';
+        request.on('data', (part: Buffer) => (body += part.toString()));
+        request.on('end', () => {
+          seen.push(
+            request.method,
+            request.url,
+            request.headers['content-type'],
+            String(request.headers.authorization).includes('Token="synthetic-private-key"'),
+            JSON.parse(body),
+          );
+          response.setHeader('Content-Type', 'application/json');
+          response.end(JSON.stringify(nativeManifest()));
+        });
+      });
+      expect(await jellyfin.createJellyfinBackup()).toEqual(projected);
+      expect(seen).toEqual([
+        'POST',
+        '/base/Backup/Create',
+        'application/json',
+        true,
+        { Database: true, Metadata: false, Trickplay: false, Subtitles: false },
+      ]);
+    });
+    it('keeps a refusal, a redirect and a lost connection apart', async () => {
+      let requests = 0;
+      const jellyfin = await listen((request, response) => {
+        requests++;
+        if (requests === 1) response.writeHead(403).end();
+        else if (requests === 2) response.writeHead(302, { Location: '/elsewhere' }).end();
+        else request.socket.destroy();
+      });
+      await expect(jellyfin.createJellyfinBackup()).rejects.toMatchObject({ statusCode: 403 });
+      await expect(jellyfin.createJellyfinBackup()).rejects.toThrow('HTTP 302');
+      await expect(jellyfin.createJellyfinBackup()).rejects.toThrow(
+        'The operation may have been applied; check before retrying.',
+      );
+      expect(requests).toBe(3);
+    });
+    it('does not go through `fetch`, which gives up after five minutes', async () => {
+      vi.stubGlobal('fetch', () => {
+        throw new Error('The request for a backup used fetch.');
+      });
+      try {
+        const jellyfin = await listen((_request, response) => {
+          response.setHeader('Content-Type', 'application/json');
+          response.end(JSON.stringify(nativeManifest()));
+        });
+        expect(await jellyfin.createJellyfinBackup()).toEqual(projected);
+        // The other requests do, so the stand-in is in use.
+        await expect(jellyfin.jellyfinBackups()).rejects.toThrow('Unable to connect to Jellyfin.');
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+    it('does not follow a redirect, and sends its target nothing', async () => {
+      const reached: unknown[] = [];
+      const target = createServer((request, response) => {
+        reached.push(request.headers);
+        response.setHeader('Content-Type', 'application/json');
+        response.end(JSON.stringify(nativeManifest()));
+      });
+      target.on('connection', () => reached.push('connection'));
+      await new Promise<void>((resolve) => target.listen(0, '127.0.0.1', resolve));
+      try {
+        const { port } = target.address() as AddressInfo;
+        const paths: unknown[] = [];
+        const jellyfin = await listen((request, response) => {
+          paths.push(request.url);
+          response.writeHead(302, { Location: `http://127.0.0.1:${port}/Backup/Create` }).end();
+        });
+        await expect(jellyfin.createJellyfinBackup()).rejects.toMatchObject({ statusCode: 302 });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(paths).toEqual(['/base/Backup/Create']);
+        expect(reached).toEqual([]);
+      } finally {
+        target.closeAllConnections();
+        await new Promise((resolve) => target.close(resolve));
+      }
+    });
+    it.each(['a stated length', 'no stated length'])(
+      'refuses an answer over the size limit like any other request (%s)',
+      async (length) => {
+        const maxResponseBytes = 2048;
+        const large = JSON.stringify({
+          ...nativeManifest(),
+          Padding: 'x'.repeat(maxResponseBytes),
+        });
+        let closed = 0;
+        const jellyfin = await listen(
+          (request, response) => {
+            response.on('close', () => closed++);
+            response.setHeader('Content-Type', 'application/json');
+            // Neither answer is ever finished: only the client can end it.
+            if (length === 'a stated length')
+              response.setHeader('Content-Length', Buffer.byteLength(large) + 1);
+            response.write(large);
+          },
+          { maxResponseBytes },
+        );
+        const refused = 'Jellyfin API response exceeds the supported size.';
+        await expect(jellyfin.jellyfinBackups()).rejects.toThrow(refused);
+        await expect(jellyfin.createJellyfinBackup()).rejects.toThrow(refused);
+        // The rest of the answer is not waited for.
+        await vi.waitFor(() => expect(closed).toBe(2));
+      },
+    );
+    it('ends the request when the app stops', async () => {
+      let closed = false;
+      const arrived = new Promise<void>((resolve) => {
+        void listen((request) => {
+          request.socket.on('close', () => (closed = true));
+          resolve();
+        }).then((jellyfin) => {
+          void jellyfin.createJellyfinBackup().catch(() => {});
+          void arrived.then(() => jellyfin.close());
+        });
+      });
+      await arrived;
+      await vi.waitFor(() => expect(closed).toBe(true));
+    });
   });
 
   it('sanitizes transport exceptions without leaking token, path or response data', async () => {

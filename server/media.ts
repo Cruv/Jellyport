@@ -1,3 +1,6 @@
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   jellyfinLibraryConfigHash,
@@ -166,6 +169,52 @@ export interface MediaClientOptions {
   observeRead?: (event: DestinationReadEvent) => void;
 }
 
+/**
+ * How long Jellyfin may take to answer the request for a backup. It answers when the backup is
+ * finished, which takes minutes for a large library. For that request only.
+ */
+export const JELLYFIN_BACKUP_ANSWER_MS = 15 * 60_000;
+/**
+ * The way that one request is sent. The `fetch` of Node gives up by itself after 5 minutes without
+ * an answer, and only another package could change that.
+ */
+const patientTransport: FetchTransport = (url, init) =>
+  new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const send = target.protocol === 'https:' ? httpsRequest : httpRequest;
+    const outgoing = send(
+      target,
+      {
+        method: init.method,
+        headers: Object.fromEntries(new Headers(init.headers)),
+        agent: false,
+        ...(init.signal ? { signal: init.signal } : {}),
+      },
+      (incoming) => {
+        try {
+          const headers = new Headers();
+          for (const [name, value] of Object.entries(incoming.headers))
+            for (const part of [value ?? []].flat()) headers.append(name, part);
+          const status = incoming.statusCode!;
+          const empty = [204, 205, 304].includes(status);
+          if (empty) incoming.resume();
+          resolve(
+            new Response(empty ? null : (Readable.toWeb(incoming) as ReadableStream<Uint8Array>), {
+              status,
+              headers,
+            }),
+          );
+        } catch (error) {
+          incoming.destroy();
+          reject(error);
+        }
+      },
+    );
+    outgoing.on('error', reject);
+    // A router between the two would forget a connection that is silent for minutes.
+    outgoing.setSocketKeepAlive(true, 30_000);
+    outgoing.end(typeof init.body === 'string' ? init.body : undefined);
+  });
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 1024 * 1024;
 const MIGRATION_CONTRACT_TIMEOUT_MS = 5_000;
@@ -621,6 +670,7 @@ export class MediaClient implements MediaAPI {
   private readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly transport: FetchTransport;
+  private readonly backupTransport: FetchTransport;
   private readonly sleep: (milliseconds: number) => Promise<unknown>;
   private readonly timeoutMs: number;
   private readonly maxResponseBytes: number;
@@ -665,6 +715,7 @@ export class MediaClient implements MediaAPI {
     this.baseUrl = parsed.toString().replace(/\/+$/, '') + '/';
     this.apiKey = apiKey;
     this.transport = options.transport ?? fetch;
+    this.backupTransport = options.transport ?? patientTransport;
     this.sleep = options.sleep ?? delay;
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.catalogIdleMs = options.catalogIdleMs ?? 100;
@@ -712,10 +763,15 @@ export class MediaClient implements MediaAPI {
       timeoutMs?: number;
       maxBytes?: number;
       onAttempt?: () => void;
+      /** Only for the request that asks Jellyfin for a backup. */
+      forBackup?: boolean;
     } = {},
   ): Promise<unknown> {
     const attempts = method === 'GET' && options.retry !== false ? 3 : 1;
-    const timeoutMs = Math.min(this.timeoutMs, options.timeoutMs ?? this.timeoutMs);
+    const timeoutMs = options.forBackup
+      ? JELLYFIN_BACKUP_ANSWER_MS
+      : Math.min(this.timeoutMs, options.timeoutMs ?? this.timeoutMs);
+    const transport = options.forBackup ? this.backupTransport : this.transport;
     const url = new URL(this.baseUrl + path.replace(/^\/+/, ''));
     for (const [key, value] of Object.entries(params ?? {}))
       url.searchParams.set(key, String(value));
@@ -734,7 +790,7 @@ export class MediaClient implements MediaAPI {
       try {
         if (signal.aborted) throw signal.reason;
         options.onAttempt?.();
-        const pending = this.transport(url.toString(), {
+        const pending = transport(url.toString(), {
           method,
           redirect: 'manual',
           headers: {
@@ -918,12 +974,15 @@ export class MediaClient implements MediaAPI {
     if (this.kind !== 'jellyfin')
       throw new MediaError('Native backup automation requires Jellyfin.');
     const manifest = parseJellyfinBackupManifest(
-      await this.request('POST', 'Backup/Create', undefined, {
-        Database: true,
-        Metadata: false,
-        Trickplay: false,
-        Subtitles: false,
-      }),
+      await this.request(
+        'POST',
+        'Backup/Create',
+        undefined,
+        { Database: true, Metadata: false, Trickplay: false, Subtitles: false },
+        true,
+        undefined,
+        { forBackup: true },
+      ),
     );
     if (manifest.metadata || manifest.trickplay || manifest.subtitles)
       throw new MediaError('Jellyfin did not confirm a database-only backup.');

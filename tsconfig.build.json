@@ -14,8 +14,6 @@
     "server/reset-auth.ts", // until task 2.8
     "server/backup-verification.ts", // until task 2.8
     "server/verify-backup-cli.ts", // until task 2.8
-    "server/source-snapshots.ts", // until task 1.4
-    "server/destination-catalogs.ts", // until task 1.4
     "server/setup-discord.ts", // until task 1.5
     "server/setup-paths.ts" // until task 2.4
   ]

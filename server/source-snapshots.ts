@@ -1,19 +1,34 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Store } from './store.js';
+import type {
+  Connected,
+  EmbyHistory,
+  FileId,
+  FileReady,
+  Fingerprint,
+  NightlyInputs,
+  Result,
+  SavedState,
+} from './contracts.js';
+import type {
+  BackupStatus,
+  MediaServer,
+  Refusal,
+  ServerAccountId,
+  ServerId,
+  TimeOfDay,
+} from './http/answers.js';
+import { SHARED_CODES, WORK_CODES, type FileReasonCode, type WorkCode } from './http/codes.js';
 import type { ClientFactory, MediaItem } from './media.js';
-import type { MediaServerObservation, Settings } from './types.js';
 import type { MigrationScope } from './migration.js';
-import { ServiceError } from './errors.js';
-import { restoreCapturedIdentity } from './media-server-identity.js';
+import { MediaError, ServiceError } from './errors.js';
+import { refuse } from './refuse.js';
 import { snapshotProcess } from './snapshot-process.js';
 import type { SnapshotHistoryDiagnostics } from './emby-snapshot-reader.js';
 import {
   dailyImportSchedule,
-  dailyImportDate,
   ImportCoordinator,
-  validateDailyImportConfig,
   type DailyImportConfig,
   type ImportOutcome,
 } from './daily-import-schedule.js';
@@ -22,7 +37,6 @@ import {
   readEnvelope,
   snapshotId,
   snapshotKey,
-  snapshotCaptureMethod,
   snapshotHistoryTime,
   snapshotIdentitiesMatch,
   snapshotOrphanIdentityVersion,
@@ -35,15 +49,122 @@ import {
   type CaptureRequest,
   type CaptureResult,
   type SnapshotBinding,
-  type SnapshotCaptureMethod,
 } from './snapshot-files.js';
 
 const MAX_AGE = SNAPSHOT_MAX_AGE;
 const CLEANUP_ERROR =
   'Temporary snapshot cleanup failed. Clear saved data or review private storage permissions.';
-interface Config extends DailyImportConfig {
-  scope: MigrationScope;
+/** How many fingerprints of Emby files stay known. One arrives each night. */
+const KNOWN_FILES = 100;
+
+// --- shared by the two backup classes ---------------------------------------------------------
+
+/** Why the last run failed, as `BackupStatus` carries it (E). */
+export type NightlyCode = FileReasonCode | WorkCode;
+
+/**
+ * What both classes throw. `refusal` is what may leave the module. The message is for a developer:
+ * it is never answered or logged.
+ */
+export class NightlyError extends ServiceError {
+  constructor(
+    message: string,
+    readonly refusal: Refusal,
+  ) {
+    super(message);
+    this.name = 'NightlyError';
+  }
 }
+/**
+ * DECISION: the table of casts in section 5 names these classes for outside IDs only, but a file gets
+ * its ID here and nowhere else, so this is the home of `FileId` too.
+ */
+export const fileId = (id: string) => id as FileId;
+export const changed = () => refuse('changed', { seen: null, account: null, is_on: null });
+export const busy = () => refuse('busy', { work_id: null });
+
+export function nightlyRefusal(error: unknown, server: MediaServer): Refusal {
+  if (error instanceof NightlyError) return error.refusal;
+  if (error instanceof MediaError) {
+    if (error.statusCode === 401 || error.statusCode === 403)
+      return refuse('media_refused', { server });
+    // Without a status there was no answer, or none that could be read.
+    if (error.statusCode === undefined || error.statusCode >= 500)
+      return refuse('media_offline', { server });
+  }
+  return refuse('unexpected');
+}
+export function nightlyCode(refusal: Refusal): NightlyCode {
+  if (refusal.code === 'history_not_ready' || refusal.code === 'items_not_ready')
+    return refusal.facts.reason;
+  return [...WORK_CODES, ...SHARED_CODES].find((code) => code === refusal.code) ?? 'unexpected';
+}
+/** The reason when there is no usable file at all: the more exact one of the last run, if known. */
+export function noFileReason(code: NightlyCode | null | undefined) {
+  return code === 'file_unreadable' || code === 'file_too_old' || code === 'wrong_server'
+    ? code
+    : 'no_file';
+}
+/** There is no on and off (I): a nightly file is due whenever its server is connected. */
+export function nightlySchedule(at: TimeOfDay, connected: boolean): DailyImportConfig {
+  let time_zone = process.env.TZ || 'Etc/UTC';
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: time_zone });
+  } catch {
+    // DECISION: a `TZ` that is not a zone name means UTC, as for Node itself. Without this no night
+    // would ever be due.
+    time_zone = 'Etc/UTC';
+  }
+  return { enabled: connected, hour: at.hour, minute: at.minute, time_zone, revision: '' };
+}
+/** How long a night waits before it tries again after a failure with nothing sent. */
+export const NIGHTLY_RETRY_MS = 60_000;
+/** The state could not be saved. The text of the cause may be private and goes no further. */
+export class SaveError extends NightlyError {
+  constructor() {
+    super('The state of the nightly files could not be saved.', refuse('unexpected'));
+  }
+}
+export function saveState<T>(state: SavedState<T>, value: T): void {
+  try {
+    state.save(value);
+  } catch {
+    throw new SaveError();
+  }
+}
+/**
+ * Whether the night goes on after this failure of `refresh`: a media server did not answer a look,
+ * or the state could not be saved. Nothing was asked for in either case. A missing helper or another
+ * server at the address will not change within the hour, and is reported once.
+ */
+export const mayTryAgain = (error: unknown): boolean =>
+  error instanceof MediaError || error instanceof SaveError;
+/** What the last run left behind, and the night it used up. A refused manual try puts it back. */
+export const resultOf = (
+  state: Pick<
+    EmbyHistoryState,
+    | 'last_attempt_at'
+    | 'last_finished_at'
+    | 'last_outcome'
+    | 'last_error'
+    | 'last_code'
+    | 'last_scheduled_date'
+  >,
+) => ({
+  last_attempt_at: state.last_attempt_at,
+  last_finished_at: state.last_finished_at,
+  last_outcome: state.last_outcome,
+  last_error: state.last_error,
+  last_code: state.last_code,
+  last_scheduled_date: state.last_scheduled_date,
+});
+export const connectionChanged = (
+  before: Connected<MediaServer>,
+  now: Connected<MediaServer> | null,
+) => !now || now.url !== before.url || now.key !== before.key || now.server_id !== before.server_id;
+
+// --- the Emby history file --------------------------------------------------------------------
+
 export interface SnapshotMetadata {
   id: string;
   source_server_url: string;
@@ -60,7 +181,7 @@ export interface SnapshotMetadata {
   playlist_entries: number;
   bytes: number;
   avatar: boolean;
-  source_type: SnapshotCaptureMethod;
+  source_type: 'plugin_backup';
   schema: string;
   orphan_identity_version?: 1;
   backup_created_at?: string;
@@ -68,30 +189,42 @@ export interface SnapshotMetadata {
   plugin_version?: string;
   diagnostics?: SnapshotHistoryDiagnostics;
 }
-interface State {
-  config: Config;
-  last_capture_method?: SnapshotCaptureMethod;
+/** What `saved_state` keeps under `emby_history` (C). */
+export interface EmbyHistoryState {
   active?: CaptureRequest;
   generations: string[];
+  /** Fingerprints of every Emby file seen, newest first, also of files that are gone (D). */
+  known: Fingerprint[];
   last_attempt_at: string | null;
   last_finished_at: string | null;
   last_successful_at?: string;
+  /** When the newest good file was made. Stays when the file itself is gone. */
+  last_good_at: string | null;
   last_error: string | null;
+  last_code: NightlyCode | null;
   last_outcome?: ImportOutcome;
   last_scheduled_date?: string;
 }
-const sourceUrl = (settings: Settings) => new URL(settings.emby_url).toString().replace(/\/$/, '');
+const sourceUrl = (connection: Connected<'emby'>) =>
+  new URL(connection.url).toString().replace(/\/$/, '');
+const notReady = (reason: FileReasonCode, made_at: string | null) =>
+  refuse('history_not_ready', { reason, made_at });
+const fresh = (made_at: string) =>
+  Date.now() - Date.parse(made_at) <= MAX_AGE && Date.parse(made_at) <= Date.now() + 60_000;
 export class SourceSnapshots {
   private readonly directory = process.env.JELLYPORT_SNAPSHOT_DIR || '';
   private key?: Buffer;
-  private state: State;
+  private state: EmbyHistoryState;
   private timer?: ReturnType<typeof setInterval>;
   private ticking = false;
   private stopping = false;
   private clearing = false;
   private starting = false;
+  private retryAt = 0;
   private readonly imports: ImportCoordinator;
   private readonly reads = new AbortController();
+  /** Imports this start asked for. In an observe-only start only their files are removed (J). */
+  private readonly requested = new Set<string>();
   private readonly previewPins = new Map<string, number>();
   private readonly jobReaders = new Map<string, number>();
   private readonly pendingCleanup = new Set<string>();
@@ -105,81 +238,78 @@ export class SourceSnapshots {
     }
   >();
   constructor(
-    private readonly store: Store,
+    private readonly inputs: NightlyInputs<'emby', EmbyHistoryState>,
     private readonly options: {
       demo?: boolean;
-      clientFactory: () => ClientFactory;
+      clientFactory: ClientFactory;
+      /** The lock that both nightly classes share. */
       imports?: ImportCoordinator;
     },
   ) {
-    const row = store.db.prepare('SELECT encrypted FROM source_snapshot_state WHERE id=1').get();
-    this.state = row
-      ? store.decrypt<State>(row.encrypted as Uint8Array)
-      : {
-          config: {
-            enabled: false,
-            hour: 3,
-            minute: 0,
-            time_zone: process.env.TZ || 'Etc/UTC',
-            scope: 'complete',
-            revision: randomUUID(),
-          },
-          generations: [],
-          last_attempt_at: null,
-          last_finished_at: null,
-          last_error: null,
-        };
+    this.state = inputs.state.load() ?? {
+      generations: [],
+      known: [],
+      last_attempt_at: null,
+      last_finished_at: null,
+      last_good_at: null,
+      last_error: null,
+      last_code: null,
+    };
     this.imports = options.imports ?? new ImportCoordinator();
     if (this.state.active) this.imports.restore(`emby:${this.state.active.id}`);
     if (!this.state.active && this.state.last_outcome === 'running') {
       this.state.last_outcome = 'interrupted';
       this.state.last_finished_at = new Date().toISOString();
+      this.state.last_code = 'unexpected';
       this.state.last_error =
         'Emby import preparation was interrupted before a helper request was saved. Check status before starting a new import. Any previously saved copy is preserved.';
       this.save();
     }
-    // Older installations used the last attempt's local date before durable
-    // scheduled-date claims were introduced. Preserve that no-repeat behavior.
-    if (
-      this.state.config.enabled &&
-      !this.state.last_scheduled_date &&
-      this.state.last_attempt_at &&
-      Number.isFinite(Date.parse(this.state.last_attempt_at))
-    ) {
-      this.state.last_scheduled_date = dailyImportDate(
-        Date.parse(this.state.last_attempt_at),
-        this.state.config.time_zone,
-      );
-      this.save();
-    }
   }
   private save() {
-    this.store.db
-      .prepare('INSERT OR REPLACE INTO source_snapshot_state VALUES (1,?)')
-      .run(this.store.encrypt(this.state));
+    saveState(this.inputs.state, this.state);
+  }
+  private schedule() {
+    return dailyImportSchedule(
+      nightlySchedule(this.inputs.schedule().at, this.inputs.connection() !== null),
+      this.state.last_scheduled_date,
+    );
+  }
+  private nextRun(): string | null {
+    const { due, next_run_at } = this.schedule();
+    return due && this.retryAt > Date.now() ? new Date(this.retryAt).toISOString() : next_run_at;
+  }
+  private mayRemove(id: string): boolean {
+    return !this.inputs.observe_only || this.requested.has(id);
+  }
+  private async removeCapture(id: string): Promise<void> {
+    if (!this.mayRemove(id)) return;
+    for (const extension of ['db.enc', 'result'])
+      await rm(join(this.directory, `${id}.${extension}`), { force: true });
   }
   async start(): Promise<void> {
     if (!this.directory || this.options.demo || this.timer) return;
-    this.key = await snapshotKey(this.directory, true);
-    // An authenticated retained capture is independent evidence on upgrades.
-    const settings = this.store.settings();
-    if (!this.store.serverIdentity('emby') && settings.emby_url)
-      for (const id of this.state.generations) {
-        const capture = await this.result(id).catch(() => null);
-        if (capture && capture.binding.url === sourceUrl(settings)) {
-          restoreCapturedIdentity(this.store, settings, capture.binding.server_id);
-          break;
-        }
-      }
-    for (const name of await readdir(this.directory))
-      if (/^read-[a-f0-9-]{36}-[A-Za-z0-9]+$/.test(name))
-        await rm(join(this.directory, name), { recursive: true, force: true });
-    this.timer = setInterval(() => void this.tick(), 2000);
+    this.timer = setInterval(() => void this.tick().catch(() => {}), 2000);
     this.timer.unref();
     await this.tick();
   }
+  /** A shared folder that is not there yet, or not writable, is tried again on every tick. */
+  private async openFolder(): Promise<void> {
+    if (this.key || !this.directory || this.options.demo) return;
+    let key: Buffer;
+    try {
+      key = await snapshotKey(this.directory, true);
+      if (!this.inputs.observe_only)
+        for (const name of await readdir(this.directory))
+          if (/^read-[a-f0-9-]{36}-[A-Za-z0-9]+$/.test(name))
+            await rm(join(this.directory, name), { recursive: true, force: true });
+    } catch {
+      return;
+    }
+    this.key = key;
+  }
+  /** Only a helper that reads the Emby plugin's backup counts (B). */
   private async helperStatus(): Promise<{
-    capture_method: SnapshotCaptureMethod;
     plugin_backup_schema?: typeof SNAPSHOT_PROJECTION_SCHEMA;
   } | null> {
     if (!this.key || this.options.demo) return null;
@@ -192,25 +322,21 @@ export class SourceSnapshots {
       }>(join(this.directory, 'helper.status'), this.key);
       if (!(status.version === 1 && Math.abs(Date.now() - Date.parse(status.updated_at)) < 20_000))
         return null;
-      const capture_method = snapshotCaptureMethod(status.capture_method);
+      if (status.capture_method !== 'plugin_backup') return null;
       const plugin_backup_schema = status.plugin_backup_schema;
-      if (
-        plugin_backup_schema !== undefined &&
-        (capture_method !== 'plugin_backup' || plugin_backup_schema !== SNAPSHOT_PROJECTION_SCHEMA)
-      )
+      if (plugin_backup_schema !== undefined && plugin_backup_schema !== SNAPSHOT_PROJECTION_SCHEMA)
         return null;
-      if (this.state.last_capture_method !== capture_method) {
-        this.state.last_capture_method = capture_method;
-        this.save();
-      }
-      return { capture_method, plugin_backup_schema };
+      return { plugin_backup_schema };
     } catch {
       return null;
     }
   }
   private async result(id: string): Promise<CaptureResult> {
     if (!snapshotId.test(id) || !this.key)
-      throw new ServiceError('The selected database capture is unavailable.');
+      throw new NightlyError(
+        'The selected database capture is unavailable.',
+        notReady('file_unreadable', this.state.last_good_at),
+      );
     try {
       const value = await readEnvelope<CaptureResult>(
         join(this.directory, `${id}.result`),
@@ -220,12 +346,9 @@ export class SourceSnapshots {
       snapshotOrphanIdentityVersion(value.orphan_identity_version);
       if (
         !value.ok ||
+        value.capture_method !== 'plugin_backup' ||
         value.schema !== SNAPSHOT_PROJECTION_SCHEMA ||
-        !snapshotIdentitiesMatch(
-          value.identities,
-          value.user_ids,
-          snapshotCaptureMethod(value.capture_method),
-        ) ||
+        !snapshotIdentitiesMatch(value.identities, value.user_ids, value.capture_method) ||
         typeof value.bytes !== 'number' ||
         !Number.isSafeInteger(value.bytes) ||
         value.bytes < 1 ||
@@ -241,8 +364,9 @@ export class SourceSnapshots {
         throw new Error('Missing or changed capture.');
       return value;
     } catch {
-      throw new ServiceError(
+      throw new NightlyError(
         'The selected database capture is missing, corrupt or unsupported. Capture it again.',
+        notReady('file_unreadable', this.state.last_good_at),
       );
     }
   }
@@ -251,10 +375,8 @@ export class SourceSnapshots {
     userId = '',
     username = 'All Emby users',
   ): SnapshotMetadata {
-    const method = snapshotCaptureMethod(value.capture_method);
     const sourceVersion = snapshotVersionProvenance(
-      method !== 'plugin_backup' ||
-        (value.backup_server_version === undefined && value.plugin_backup_schema === undefined)
+      value.backup_server_version === undefined && value.plugin_backup_schema === undefined
         ? value.binding.version
         : value.backup_server_version,
     );
@@ -278,153 +400,211 @@ export class SourceSnapshots {
       playlist_entries: 0,
       bytes: value.bytes!,
       avatar: false,
-      source_type: method,
+      source_type: 'plugin_backup',
       schema: value.schema!,
       ...(value.orphan_identity_version === undefined
         ? {}
         : { orphan_identity_version: value.orphan_identity_version }),
-      ...(method === 'plugin_backup'
-        ? {
-            backup_created_at: value.backup_created_at,
-            backup_fingerprint: value.backup_fingerprint,
-            ...(pluginVersion === undefined ? {} : { plugin_version: pluginVersion }),
-          }
-        : {}),
+      backup_created_at: value.backup_created_at,
+      backup_fingerprint: value.backup_fingerprint,
+      ...(pluginVersion === undefined ? {} : { plugin_version: pluginVersion }),
     };
   }
-  async status(observation?: MediaServerObservation) {
+  /** Whether the file is from the linked server, and if not, which reason says so. */
+  private foreign(value: CaptureResult): 'no_file' | 'wrong_server' | null {
+    const connection = this.inputs.connection();
+    // DECISION: while Emby is not connected there is no linked server, so no file counts.
+    if (!connection) return 'no_file';
+    if (value.binding.server_id !== connection.server_id) return 'wrong_server';
+    // The same server at a new address: the next import is the first one from there.
+    return value.binding.url === sourceUrl(connection) ? null : 'no_file';
+  }
+  /** Details, with texts for a developer. What may be answered is `nightly()` and `ready()`. */
+  async status() {
     const records: SnapshotMetadata[] = [];
-    let usable = false;
-    const settings = this.store.settings();
     if (this.key)
       for (const id of this.state.generations)
         try {
-          const result = await this.result(id);
-          const record = this.metadata(result);
-          records.push(record);
-          if (id === this.state.generations[0]) {
-            const observed =
-              observation && observation.observed_at >= Date.parse(result.requested_at)
-                ? observation
-                : undefined;
-            usable =
-              Date.parse(record.expires_at) > Date.now() &&
-              Date.parse(snapshotHistoryTime(result)) <= Date.now() + 60_000 &&
-              result.binding.url === sourceUrl(settings) &&
-              (!observed?.id || observed.id === result.binding.server_id);
-          }
+          records.push(this.metadata(await this.result(id)));
         } catch {
           /* Retained error is reported separately. */
         }
-    const helper = await this.helperStatus();
-    const rememberedMethod =
-      helper?.capture_method ??
-      this.state.last_capture_method ??
-      this.state.active?.capture_method ??
-      records[0]?.source_type;
+    const running = this.starting || !!this.state.active;
     return {
-      config: this.state.config,
-      next_run_at: dailyImportSchedule(this.state.config, this.state.last_scheduled_date)
-        .next_run_at,
-      available: helper !== null,
+      next_run_at: this.key ? this.nextRun() : null,
+      available: (await this.helperStatus()) !== null,
       configured: !!this.key,
-      usable,
-      capture_method: snapshotCaptureMethod(rememberedMethod),
-      history_source_known: !this.key || rememberedMethod !== undefined,
-      running: this.starting || !!this.state.active,
+      usable: (await this.ready()).ready,
+      running,
       last_attempt_at: this.state.last_attempt_at,
       last_finished_at: this.state.last_finished_at,
-      last_successful_at:
-        this.state.last_successful_at ??
-        records[0]?.finished_at ??
-        (this.state.last_outcome === 'succeeded' ? this.state.last_finished_at : null),
+      last_successful_at: this.state.last_successful_at ?? null,
       last_error: this.state.last_error,
-      last_outcome:
-        this.starting || this.state.active
-          ? ('running' as const)
-          : (this.state.last_outcome ??
-            (this.state.last_error ? 'failed' : this.state.last_finished_at ? 'succeeded' : null)),
-      users_total: 0,
-      users_processed: 0,
-      users_succeeded: 0,
-      users_failed: 0,
+      last_code: this.state.last_code,
+      last_outcome: running ? ('running' as const) : (this.state.last_outcome ?? null),
       snapshots: records.length,
       encrypted_bytes: records.reduce((total, record) => total + record.bytes, 0),
       records,
     };
   }
-  async configure(input: Omit<Config, 'revision'> & { expected_revision: string }) {
-    if (this.options.demo) throw new ServiceError('Snapshot changes are unavailable in demo mode.');
-    if (input.expected_revision !== this.state.config.revision)
-      throw new ServiceError('The snapshot schedule changed. Reload it before saving.');
-    validateDailyImportConfig(input);
-    if (input.enabled && !this.key)
-      throw new ServiceError('Configure the snapshot helper and shared directory first.');
-    if (
-      !Number.isInteger(input.hour) ||
-      input.hour < 0 ||
-      input.hour > 23 ||
-      !Number.isInteger(input.minute) ||
-      input.minute < 0 ||
-      input.minute > 59 ||
-      !['complete', 'watched_only'].includes(input.scope)
-    )
-      throw new ServiceError('Choose a valid snapshot schedule.');
-    this.state.config = {
-      enabled: input.enabled,
-      hour: input.hour,
-      minute: input.minute,
-      time_zone: input.time_zone,
-      scope: input.scope,
-      revision: randomUUID(),
+  /** This file's part of `BackupStatus` (E, I), with the two facts about the helper. */
+  async nightly(): Promise<
+    Pick<BackupStatus, 'emby_history'> & { readonly helper: boolean; readonly folder: boolean }
+  > {
+    const status = await this.status();
+    return {
+      helper: status.available,
+      folder: status.configured,
+      emby_history: {
+        at: this.inputs.schedule().at,
+        next_run_at: status.next_run_at,
+        running: status.running,
+        last_good_at: this.state.last_good_at,
+        code: status.last_code,
+      },
     };
-    this.save();
-    return this.status();
   }
-  async refresh() {
+  /** Whether the newest file can be used for a copy now (B, D). It needs no helper: only a new one does. */
+  async ready(): Promise<FileReady> {
+    const last_good_at = this.state.last_good_at;
+    const no = (reason: Exclude<FileReasonCode, 'account_not_in_file'>): FileReady => ({
+      ready: false,
+      reason,
+      last_good_at,
+    });
+    if (!this.key) return no('folder_missing');
+    const id = this.state.generations[0];
+    if (!id)
+      return no(
+        (await this.helperStatus()) ? noFileReason(this.state.last_code) : 'helper_missing',
+      );
+    let value: CaptureResult;
+    try {
+      value = await this.result(id);
+    } catch {
+      return no('file_unreadable');
+    }
+    const foreign = this.foreign(value);
+    if (foreign) return no(foreign);
+    const made_at = snapshotHistoryTime(value);
+    if (!fresh(made_at)) return no('file_too_old');
+    return {
+      ready: true,
+      id: fileId(id),
+      fingerprint: value.backup_fingerprint!,
+      made_at: new Date(made_at).toISOString(),
+      import_began_at: value.requested_at,
+    };
+  }
+  /** Every Emby file the app has seen, for "the next Emby file" (D). */
+  known(): readonly Fingerprint[] {
+    return [...this.state.known];
+  }
+  /** `POST /api/backups/run` for this file (E). It writes on no server, so observe-only allows it. */
+  async run(): Promise<Result<void>> {
+    try {
+      await this.refresh(true);
+      return { ok: true, value: undefined };
+    } catch (error) {
+      return { ok: false, refusal: nightlyRefusal(error, 'emby') };
+    }
+  }
+  /** One account's history from one file (D). Titles stay in memory. */
+  async history(
+    file: FileId,
+    account: ServerAccountId<'emby'>,
+    signal?: AbortSignal,
+  ): Promise<Result<EmbyHistory, 'history_not_ready'>> {
+    try {
+      const selected = await this.select(account, file);
+      const entries = await this.items(selected, account, 'played_favorites', signal);
+      return {
+        ok: true,
+        value: {
+          file,
+          made_at: new Date(snapshotHistoryTime(selected.result)).toISOString(),
+          from: {
+            server_id: selected.result.binding.server_id as ServerId<'emby'>,
+            // What the file says, not what was asked for: the copy compares the two (D).
+            account_id: selected.account as ServerAccountId<'emby'>,
+          },
+          entries,
+        },
+      };
+    } catch (error) {
+      if (signal?.aborted || this.stopping) throw error;
+      const refusal = nightlyRefusal(error, 'emby');
+      return {
+        ok: false,
+        refusal:
+          refusal.code === 'history_not_ready'
+            ? refusal
+            : notReady('file_unreadable', this.state.last_good_at),
+      };
+    }
+  }
+  async refresh(by_hand = false) {
     if (this.clearing || this.stopping)
-      throw new ServiceError('Snapshot changes are in progress. Retry shortly.');
+      throw new NightlyError('Snapshot changes are in progress. Retry shortly.', busy());
+    if (this.options.demo)
+      throw new NightlyError('Snapshot changes are unavailable in demo mode.', refuse('demo'));
+    const connection = this.inputs.connection();
+    if (!connection)
+      throw new NightlyError(
+        'Emby is not connected.',
+        refuse('not_connected', { service: 'emby' }),
+      );
     const id = randomUUID();
     const owner = `emby:${id}`;
     if (this.state.active || !this.imports.acquire(owner))
-      throw new ServiceError(
+      throw new NightlyError(
         'A backup import or capture is already running. Wait for it to finish.',
+        busy(),
       );
     this.starting = true;
+    const before = resultOf(this.state);
     this.state.last_attempt_at = new Date().toISOString();
     this.state.last_finished_at = null;
     this.state.last_outcome = 'running';
     this.state.last_error = null;
+    this.state.last_code = null;
+    const claimed = this.state.last_scheduled_date;
     try {
-      const due = dailyImportSchedule(this.state.config, this.state.last_scheduled_date).due;
+      const due = this.schedule().due;
       if (due) this.state.last_scheduled_date = due.date;
       this.save();
       const helper = await this.helperStatus();
-      if (this.options.demo || !this.key || !helper)
-        throw new ServiceError(
+      if (!this.key || !helper)
+        throw new NightlyError(
           'The snapshot helper is unavailable. Check its same-host read-only mount and shared directory.',
+          notReady(this.key ? 'helper_missing' : 'folder_missing', this.state.last_good_at),
         );
       if (this.state.active || this.clearing || this.stopping)
-        throw new ServiceError('A database capture or change is already running.');
+        throw new NightlyError('A database capture or change is already running.', busy());
       await this.prune();
       if (this.state.generations.length >= 8)
-        throw new ServiceError(
+        throw new NightlyError(
           'Older captures are still used by queued or running jobs. Finish those jobs before capturing again.',
+          busy(),
         );
-      const settings = this.store.settings();
-      const client = this.options.clientFactory()(settings.emby_url, settings.emby_api_key, 'emby');
+      const client = this.options.clientFactory(connection.url, connection.key, 'emby');
       let binding: SnapshotBinding;
       let userIds: string[];
       try {
         const info = await client.systemInfo();
         if (typeof info.Id !== 'string' || !info.Id)
-          throw new ServiceError(
+          throw new NightlyError(
             'Emby did not return a verifiable server identity. Check the Emby connection.',
+            refuse('unexpected'),
           );
-        this.store.assertMediaIdentity('emby', settings, info.Id);
+        if (info.Id !== connection.server_id)
+          throw new NightlyError(
+            'Another Emby server answers at the saved address.',
+            refuse('wrong_server', { server: 'emby' }),
+          );
         const version = snapshotVersionProvenance(info.Version);
         binding = {
-          url: sourceUrl(settings),
+          url: sourceUrl(connection),
           server_id: info.Id,
           ...(version === undefined ? {} : { version }),
         };
@@ -434,31 +614,32 @@ export class SourceSnapshots {
           userIds.length > 1000 ||
           userIds.some((id) => !/^[a-f0-9]{32}$/.test(id))
         )
-          throw new ServiceError(
+          throw new NightlyError(
             'Emby returned unsupported user identities. Database capture was not started.',
+            refuse('unexpected'),
           );
       } finally {
         await client.close();
       }
       // Recheck after the network read: two concurrent administrator requests cannot enqueue two copies.
       if (this.state.active || this.clearing || this.stopping)
-        throw new ServiceError('A database capture or change is already running.');
-      const latestSettings = this.store.settings();
-      if (
-        latestSettings.emby_url !== settings.emby_url ||
-        latestSettings.emby_api_key !== settings.emby_api_key
-      )
-        throw new ServiceError('The Emby connection changed. Review it before capturing.');
+        throw new NightlyError('A database capture or change is already running.', busy());
+      if (connectionChanged(connection, this.inputs.connection()))
+        throw new NightlyError(
+          'The Emby connection changed. Review it before capturing.',
+          changed(),
+        );
       const request: CaptureRequest = {
         id,
         requested_at: new Date().toISOString(),
         binding,
         user_ids: userIds,
-        capture_method: helper.capture_method,
+        capture_method: 'plugin_backup',
         ...(helper.plugin_backup_schema
           ? { plugin_backup_schema: helper.plugin_backup_schema }
           : {}),
       };
+      this.requested.add(id);
       this.state.active = request;
       this.state.last_attempt_at = request.requested_at;
       this.state.last_error = null;
@@ -467,17 +648,26 @@ export class SourceSnapshots {
         await writeEnvelope(join(this.directory, `${request.id}.request`), request, this.key);
       } catch {
         delete this.state.active;
-        this.state.last_error = 'Unable to request a database capture.';
-        this.save();
-        throw new ServiceError(this.state.last_error);
+        throw new NightlyError(
+          'Unable to request a database capture.',
+          notReady('folder_missing', this.state.last_good_at),
+        );
       }
       return this.status();
     } catch (error) {
       delete this.state.active;
+      if (mayTryAgain(error)) {
+        // Nothing was asked for, so the night is not used up.
+        this.state.last_scheduled_date = claimed;
+        this.retryAt = Date.now() + NIGHTLY_RETRY_MS;
+      }
       this.state.last_finished_at = new Date().toISOString();
       this.state.last_outcome = 'failed';
+      this.state.last_code = nightlyCode(nightlyRefusal(error, 'emby'));
       this.state.last_error =
         'Emby backup import or capture could not start. Check the helper and configured Emby connection. Any previously saved copy is preserved.';
+      // Asked for by hand and refused: the owner has the answer, and the last run keeps its result.
+      if (by_hand) Object.assign(this.state, before);
       this.save();
       throw error;
     } finally {
@@ -486,12 +676,14 @@ export class SourceSnapshots {
     }
   }
   private async tick(): Promise<void> {
-    if (this.ticking || this.stopping || this.clearing || this.starting || !this.key) return;
+    if (this.ticking || this.stopping || this.clearing || this.starting) return;
     this.ticking = true;
     try {
+      await this.openFolder();
+      if (!this.key) return;
       const active = this.state.active;
       if (active) {
-        const due = dailyImportSchedule(this.state.config, this.state.last_scheduled_date).due;
+        const due = this.schedule().due;
         if (due) {
           this.state.last_scheduled_date = due.date;
           this.save();
@@ -511,33 +703,27 @@ export class SourceSnapshots {
           result.binding.server_id === active.binding.server_id
         ) {
           if (
-            snapshotCaptureMethod(result.capture_method) !==
-              snapshotCaptureMethod(active.capture_method) ||
+            result.capture_method !== active.capture_method ||
             result.plugin_backup_schema !== active.plugin_backup_schema
           )
             throw new Error('The capture method changed during the request.');
           if (result.ok) {
             await this.result(active.id);
-            if (
-              !snapshotIdentitiesMatch(
-                result.identities,
-                active.user_ids,
-                snapshotCaptureMethod(result.capture_method),
-              )
-            )
+            if (!snapshotIdentitiesMatch(result.identities, active.user_ids, 'plugin_backup'))
               throw new Error('The mounted database does not contain the configured server users.');
-            if (
-              snapshotCaptureMethod(result.capture_method) !== 'plugin_backup' ||
-              (await this.adoptPluginBackup(result))
-            ) {
+            if (await this.adoptPluginBackup(result)) {
               this.state.generations.unshift(active.id);
-              this.state.last_finished_at = result.finished_at;
               this.state.last_successful_at = result.finished_at;
+              this.state.last_good_at = new Date(snapshotHistoryTime(result)).toISOString();
             }
             this.state.last_error = null;
-          } else
+            this.state.last_code = null;
+          } else {
+            this.state.last_code = 'file_unreadable';
+            // Not the text of the helper: no raw error is recorded, only our own words and a code.
             this.state.last_error =
-              result.error || 'Database capture failed; any previously saved copy is preserved.';
+              'Database capture failed; any previously saved copy is preserved.';
+          }
           this.state.last_finished_at = Number.isFinite(Date.parse(result.finished_at))
             ? result.finished_at
             : new Date().toISOString();
@@ -549,8 +735,11 @@ export class SourceSnapshots {
           delete this.state.active;
           this.imports.release(`emby:${active.id}`);
           this.save();
-          await this.prune();
+          // The import is settled. A file that cannot be tidied away now is tried again by the next
+          // import.
+          await this.prune().catch(() => {});
         } else if (Date.now() - Date.parse(active.requested_at) > 10 * 60_000) {
+          this.state.last_code = 'helper_missing';
           this.state.last_error =
             'Database capture timed out. Check the helper; any previously saved copy is preserved.';
           this.state.last_finished_at = new Date().toISOString();
@@ -558,27 +747,30 @@ export class SourceSnapshots {
           delete this.state.active;
           this.imports.release(`emby:${active.id}`);
           this.save();
-          await rm(join(this.directory, `${active.id}.request`), { force: true });
+          if (this.mayRemove(active.id))
+            await rm(join(this.directory, `${active.id}.request`), { force: true });
         }
       }
-      if (this.state.config.enabled) {
-        const due = dailyImportSchedule(this.state.config, this.state.last_scheduled_date).due;
-        if (due && this.state.active) {
-          // A manual import spanning the scheduled time satisfies today's run.
-          this.state.last_scheduled_date = due.date;
-          this.save();
-        } else if (due && !this.imports.busy) {
-          this.state.last_scheduled_date = due.date;
-          this.save();
-          try {
-            await this.refresh();
-          } catch {
-            /* refresh records a sanitized failed attempt. */
-          }
+      const due = this.schedule().due;
+      if (due && this.state.active) {
+        // A manual import spanning the scheduled time satisfies today's run.
+        this.state.last_scheduled_date = due.date;
+        this.save();
+      } else if (due && !this.imports.busy && Date.now() >= this.retryAt) {
+        try {
+          await this.refresh();
+        } catch {
+          /* refresh records a sanitized failed attempt. */
         }
       }
-    } catch {
+    } catch (error) {
       const failed = this.state.active;
+      this.state.last_code =
+        error instanceof NightlyError
+          ? nightlyCode(error.refusal)
+          : failed
+            ? 'file_unreadable'
+            : 'unexpected';
       this.state.last_error =
         'Database capture could not be validated. Any previously saved copy is preserved.';
       this.state.last_finished_at = new Date().toISOString();
@@ -586,12 +778,7 @@ export class SourceSnapshots {
       delete this.state.active;
       if (failed) this.imports.release(`emby:${failed.id}`);
       this.save();
-      if (failed)
-        await Promise.allSettled(
-          ['db.enc', 'result'].map((extension) =>
-            rm(join(this.directory, `${failed.id}.${extension}`), { force: true }),
-          ),
-        );
+      if (failed) await this.removeCapture(failed.id).catch(() => {});
     } finally {
       this.ticking = false;
     }
@@ -599,8 +786,15 @@ export class SourceSnapshots {
   /** Reimporting history never renews its age. A new identity capability may replace a legacy projection. */
   private async adoptPluginBackup(value: CaptureResult): Promise<boolean> {
     const time = Date.parse(snapshotHistoryTime(value));
-    if (Date.now() - time > MAX_AGE || time > Date.now() + 60_000)
-      throw new Error('The plugin backup is stale or has a future timestamp.');
+    this.state.known = [
+      value.backup_fingerprint!,
+      ...this.state.known.filter((known) => known !== value.backup_fingerprint),
+    ].slice(0, KNOWN_FILES);
+    if (!fresh(value.backup_created_at!))
+      throw new NightlyError(
+        'The plugin backup is stale or has a future timestamp.',
+        notReady(time > Date.now() ? 'file_unreadable' : 'file_too_old', this.state.last_good_at),
+      );
     let duplicate = false;
     for (const id of this.state.generations) {
       let previous: CaptureResult;
@@ -611,8 +805,7 @@ export class SourceSnapshots {
       }
       if (
         previous.binding.url !== value.binding.url ||
-        previous.binding.server_id !== value.binding.server_id ||
-        snapshotCaptureMethod(previous.capture_method) !== 'plugin_backup'
+        previous.binding.server_id !== value.binding.server_id
       )
         continue;
       if (time < Date.parse(snapshotHistoryTime(previous)))
@@ -624,43 +817,55 @@ export class SourceSnapshots {
           duplicate = true;
       }
     }
-    if (duplicate) {
-      await rm(join(this.directory, `${value.id}.db.enc`), { force: true });
-      await rm(join(this.directory, `${value.id}.result`), { force: true });
-    }
+    if (duplicate) await this.removeCapture(value.id);
     return !duplicate;
   }
   async select(
     userId: string,
-    settings: Settings,
-    serverId: string,
     id?: string,
-  ): Promise<{ id: string; metadata: SnapshotMetadata; result: CaptureResult }> {
+  ): Promise<{
+    id: string;
+    /** The account as the file has it. */
+    account: string;
+    metadata: SnapshotMetadata;
+    result: CaptureResult;
+  }> {
     if (this.clearing || this.stopping)
-      throw new ServiceError(
+      throw new NightlyError(
         'Database snapshots are being cleared or stopped. Review a new preview.',
+        busy(),
       );
     const selected = id ?? this.state.generations[0];
     if (!selected || !this.state.generations.includes(selected))
-      throw new ServiceError('No completed database capture is available. Capture Emby first.');
+      throw new NightlyError(
+        'No completed database capture is available. Capture Emby first.',
+        notReady('no_file', this.state.last_good_at),
+      );
     const result = await this.result(selected);
-    if (result.binding.url !== sourceUrl(settings) || result.binding.server_id !== serverId)
-      throw new ServiceError(
+    const made_at = new Date(snapshotHistoryTime(result)).toISOString();
+    const foreign = this.foreign(result);
+    if (foreign)
+      throw new NightlyError(
         'The saved database belongs to a different Emby connection. Capture the configured server again.',
+        notReady(foreign, made_at),
       );
-    if (
-      Date.now() - Date.parse(snapshotHistoryTime(result)) > MAX_AGE ||
-      Date.parse(snapshotHistoryTime(result)) > Date.now() + 60_000
-    )
-      throw new ServiceError(
+    if (!fresh(made_at))
+      throw new NightlyError(
         'The saved database is more than 48 hours old. Capture Emby again before migrating.',
+        notReady('file_too_old', made_at),
       );
-    if (!Object.hasOwn(result.identities!, userId.toLowerCase().replaceAll('-', '')))
-      throw new ServiceError(
+    const wanted = userId.toLowerCase().replaceAll('-', '');
+    const account = Object.keys(result.identities!).find((known) => known === wanted);
+    if (!account)
+      throw new NightlyError(
         'This Emby user is absent from the database capture. Capture it again.',
+        notReady('account_not_in_file', made_at),
       );
     this.previewPins.set(selected, Date.now() + 30 * 60_000);
-    return { id: selected, metadata: this.metadata(result, userId), result };
+    return { id: selected, account, metadata: this.metadata(result, userId), result };
+  }
+  private unreadable(message: string): NightlyError {
+    return new NightlyError(message, notReady('file_unreadable', this.state.last_good_at));
   }
   async items(
     selected: Awaited<ReturnType<SourceSnapshots['select']>>,
@@ -674,12 +879,12 @@ export class SourceSnapshots {
       this.clearing ||
       !this.state.generations.includes(selected.id)
     )
-      throw new ServiceError('Database snapshots are unavailable. Review a new preview.');
+      throw this.unreadable('Database snapshots are unavailable. Review a new preview.');
     let entry = this.databases.get(selected.id);
     if (!entry) {
       // Do not accumulate more plaintext after a failed removal. Existing
       // readers can drain; clear/stop retry the tracked private directories.
-      if (this.pendingCleanup.size) throw new ServiceError(CLEANUP_ERROR);
+      if (this.pendingCleanup.size) throw this.unreadable(CLEANUP_ERROR);
       const created = { promise: Promise.resolve(''), users: 0 } as {
         promise: Promise<string>;
         directory?: string;
@@ -700,7 +905,7 @@ export class SourceSnapshots {
           return path;
         } catch {
           await rm(created.directory, { recursive: true, force: true });
-          throw new ServiceError('Database authentication failed. Capture Emby again.');
+          throw this.unreadable('Database authentication failed. Capture Emby again.');
         }
       })();
       entry = created;
@@ -734,7 +939,7 @@ export class SourceSnapshots {
         items.length > 100_000 ||
         Buffer.byteLength(JSON.stringify(items)) > 32 * 1024 * 1024
       )
-        throw new ServiceError('The saved database returned unsupported or oversized history.');
+        throw this.unreadable('The saved database returned unsupported or oversized history.');
       if (Array.isArray(value)) delete selected.metadata.diagnostics;
       else {
         const diagnostics = value?.diagnostics;
@@ -750,7 +955,7 @@ export class SourceSnapshots {
               : diagnostics.recovered_orphan_state_items,
           ].some((count) => !Number.isSafeInteger(count) || count < 0 || count > 100_000)
         )
-          throw new ServiceError('The saved database returned invalid history diagnostics.');
+          throw this.unreadable('The saved database returned invalid history diagnostics.');
         selected.metadata.diagnostics = {
           unsupported_state_items: diagnostics.unsupported_state_items,
           invalid_resume_positions: diagnostics.invalid_resume_positions,
@@ -783,7 +988,7 @@ export class SourceSnapshots {
       generations.size > 8 ||
       [...generations].some((id) => !snapshotId.test(id))
     )
-      throw new ServiceError('Saved database job references are unavailable or invalid.');
+      throw this.unreadable('Saved database job references are unavailable or invalid.');
     for (const id of generations) {
       this.jobReaders.set(id, (this.jobReaders.get(id) ?? 0) + 1);
       clearTimeout(this.databases.get(id)?.timer);
@@ -803,7 +1008,7 @@ export class SourceSnapshots {
       }
       const results = await Promise.allSettled(idle.map((id) => this.removeDatabase(id)));
       if (results.some((result) => result.status === 'rejected'))
-        throw new ServiceError('Temporary snapshot cleanup failed.');
+        throw this.unreadable('Temporary snapshot cleanup failed.');
     };
   }
   private async removeDatabase(id: string) {
@@ -825,10 +1030,11 @@ export class SourceSnapshots {
       // Keep failed removals separate from active cache entries so a replacement
       // read can never be deleted by an older cleanup, and clear/stop can retry.
       this.recordCleanupError();
-      throw new ServiceError(CLEANUP_ERROR);
+      throw this.unreadable(CLEANUP_ERROR);
     }
   }
   private recordCleanupError(): void {
+    this.state.last_code = 'unexpected';
     this.state.last_error = CLEANUP_ERROR;
     try {
       this.save();
@@ -836,8 +1042,8 @@ export class SourceSnapshots {
       // Shutdown may already have closed the store; never reject an idle timer.
     }
   }
-  private pins(): Set<string> {
-    return this.store.activeSnapshotPins('source');
+  private pins(): ReadonlySet<string> {
+    return this.inputs.in_use();
   }
   private async prune() {
     for (const [id, expires] of this.previewPins)
@@ -848,12 +1054,12 @@ export class SourceSnapshots {
       ...this.previewPins.keys(),
       ...this.databases.keys(),
     ]);
-    for (const id of this.state.generations)
-      if (!keep.has(id)) {
-        await rm(join(this.directory, `${id}.db.enc`), { force: true });
-        await rm(join(this.directory, `${id}.result`), { force: true });
-      }
-    this.state.generations = this.state.generations.filter((id) => keep.has(id));
+    for (const id of [...this.state.generations]) {
+      // Asked again for each file: work may have begun to use it while the last one was removed.
+      if (keep.has(id) || this.pins().has(id) || !this.mayRemove(id)) continue;
+      this.state.generations = this.state.generations.filter((known) => known !== id);
+      await this.removeCapture(id);
+    }
     this.save();
     // Failed/interrupted helper output is not an unbounded archive. Never touch current work.
     for (const name of await readdir(this.directory)) {
@@ -861,7 +1067,9 @@ export class SourceSnapshots {
       if (
         !match ||
         !snapshotId.test(match[1]!) ||
+        !this.mayRemove(match[1]!) ||
         keep.has(match[1]!) ||
+        this.state.generations.includes(match[1]!) ||
         this.state.active?.id === match[1]
       )
         continue;
@@ -876,7 +1084,13 @@ export class SourceSnapshots {
     }
   }
   async clear() {
-    if (this.options.demo) throw new ServiceError('Snapshot changes are unavailable in demo mode.');
+    if (this.options.demo)
+      throw new NightlyError('Snapshot changes are unavailable in demo mode.', refuse('demo'));
+    if (this.inputs.observe_only)
+      throw new NightlyError(
+        'Nothing is removed in an observe-only start.',
+        refuse('observe_only'),
+      );
     if (
       this.clearing ||
       this.starting ||
@@ -885,20 +1099,21 @@ export class SourceSnapshots {
       this.pins().size ||
       [...this.databases.values()].some((value) => value.users)
     )
-      throw new ServiceError(
+      throw new NightlyError(
         'A capture or migration is using saved data. Finish it before clearing snapshots.',
+        busy(),
       );
     this.clearing = true;
     try {
       for (const id of this.databases.keys()) await this.removeDatabase(id);
       for (const directory of this.pendingCleanup) await this.cleanReadDirectory(directory);
-      for (const id of this.state.generations) {
-        await rm(join(this.directory, `${id}.db.enc`), { force: true });
-        await rm(join(this.directory, `${id}.result`), { force: true });
-      }
+      for (const id of this.state.generations) await this.removeCapture(id);
       this.state.generations = [];
       this.previewPins.clear();
-      if (this.state.last_error === CLEANUP_ERROR) this.state.last_error = null;
+      if (this.state.last_error === CLEANUP_ERROR) {
+        this.state.last_error = null;
+        this.state.last_code = null;
+      }
       this.save();
       return await this.status();
     } finally {

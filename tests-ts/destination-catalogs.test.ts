@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { DestinationCatalogs } from '../server/destination-catalogs.js';
+import { DestinationCatalogs, type JellyfinBackupState } from '../server/destination-catalogs.js';
 import {
   DESTINATION_CATALOG_RECOVERY_DEADLINE,
   destinationCatalogPrefix,
@@ -19,15 +19,16 @@ import {
 } from '../server/snapshot-files.js';
 import * as snapshotFiles from '../server/snapshot-files.js';
 import { snapshotProcess } from '../server/snapshot-process.js';
-import { DEFAULT_SETTINGS, Store } from '../server/store.js';
+import type { EmbyHistory, FileId } from '../server/contracts.js';
+import type { ServerId, TimeOfDay } from '../server/http/answers.js';
 import type { MediaAPI, MediaItem } from '../server/media.js';
-import type { Job } from '../server/service.js';
 import { ImportCoordinator } from '../server/daily-import-schedule.js';
+import { memoryState, nightlyInputs, nightlyWorld } from './fixtures/nightly.js';
 
 vi.mock('../server/snapshot-process.js', () => ({ snapshotProcess: vi.fn() }));
 const worker = vi.mocked(snapshotProcess);
 const serverId = 'a'.repeat(32);
-const resources: Array<{ manager: DestinationCatalogs; store: Store; directory: string }> = [];
+const resources: Array<{ manager: DestinationCatalogs; directory: string }> = [];
 const item: MediaItem = { Id: 'b'.repeat(32), Type: 'Movie', ProviderIds: { Tmdb: 'synthetic-1' } };
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -44,24 +45,23 @@ beforeEach(() => {
 });
 
 describe('Jellyfin daily backup import schedule', () => {
-  async function enable(
-    f: Awaited<ReturnType<typeof fixture>>,
-    extra: Record<string, unknown> = {},
-  ) {
-    const config = (await f.manager.status()).config;
-    return f.manager.configure({
-      ...config,
-      enabled: true,
-      expected_revision: config.revision,
-      ...extra,
+  // An observe-only start asks Jellyfin for no backup, so its night only reads the newest one. That
+  // makes these the old import-only scenarios. A night that makes a backup is in
+  // `jellyfin-backup-schedule.test.ts`.
+  const nightly = (imports?: ImportCoordinator, at: TimeOfDay = { hour: 3, minute: 0 }) =>
+    fixture({ imports, at, observe_only: true });
+  it('starts a daily import through the actual background timer', async () => {
+    vi.setSystemTime(new Date('2026-10-09T02:59:00Z'));
+    const f = await fixture({
+      at: { hour: 3, minute: 0 },
+      observe_only: true,
+      keepTimer: true,
     });
-  }
-  it('starts an enabled daily import through the actual background timer without an inline save mutation', async () => {
-    vi.setSystemTime(new Date('2026-10-09T03:20:00Z'));
-    const f = await fixture('backup', undefined, true);
     await f.heartbeat();
-    await enable(f);
     expect(f.factory).not.toHaveBeenCalled();
+    vi.setSystemTime(new Date('2026-10-09T02:59:59Z'));
+    await f.heartbeat();
+    vi.setSystemTime(new Date('2026-10-09T03:00:01Z'));
     await vi.waitFor(
       async () => {
         expect((await readdir(f.shared)).filter((name) => name.endsWith('.request'))).toHaveLength(
@@ -73,38 +73,10 @@ describe('Jellyfin daily backup import schedule', () => {
     expect(f.factory).toHaveBeenCalledOnce();
     expect((await f.manager.status()).last_outcome).toBe('running');
   });
-  it('upgrades legacy state with a disabled schedule while retaining the validated catalog', async () => {
-    const f = await fixture('backup');
-    const good = await f.complete();
-    f.store.db.prepare('INSERT OR REPLACE INTO destination_catalog_state VALUES(1,?)').run(
-      f.store.encrypt({
-        configured: true,
-        generations: [good],
-        last_attempt_at: good.requested_at,
-        last_error: null,
-      }),
-    );
-    await f.restart();
-    expect(await f.manager.status()).toMatchObject({
-      config: { enabled: false, hour: 3, minute: 0, time_zone: 'Etc/UTC' },
-      next_run_at: null,
-      record: { id: good.id },
-      last_outcome: 'succeeded',
-    });
-    expect(f.factory).toHaveBeenCalledOnce();
-  });
   it('reports preparation interrupted across restart when no helper request had been saved', async () => {
-    const f = await fixture('backup');
+    const f = await fixture();
     const good = await f.complete();
-    const row = f.store.db
-      .prepare('SELECT encrypted FROM destination_catalog_state WHERE id=1')
-      .get()!;
-    const state = f.store.decrypt<Record<string, unknown>>(row.encrypted as Uint8Array);
-    state.last_outcome = 'running';
-    state.last_finished_at = null;
-    f.store.db
-      .prepare('UPDATE destination_catalog_state SET encrypted=? WHERE id=1')
-      .run(f.store.encrypt(state));
+    f.state.save({ ...f.state.saved(), last_outcome: 'running', last_finished_at: null });
     await f.restart();
     expect(await f.manager.status()).toMatchObject({
       running: false,
@@ -113,32 +85,26 @@ describe('Jellyfin daily backup import schedule', () => {
     });
     expect(f.factory).toHaveBeenCalledOnce();
   });
-  it('independently saves revisioned settings, persists restart and leaves global settings unchanged', async () => {
+  it('takes the time and the zone from its arguments on every look', async () => {
     vi.setSystemTime(new Date('2026-10-09T02:00:00Z'));
-    const f = await fixture('backup');
-    const oldSettings = f.store.settings();
-    const saved = await enable(f, { hour: 4, minute: 15, time_zone: 'America/New_York' });
-    expect(saved.next_run_at).toBe('2026-10-09T08:15:00.000Z');
+    vi.stubEnv('TZ', 'America/New_York');
+    const f = await nightly(undefined, { hour: 4, minute: 15 });
+    expect((await f.manager.status()).next_run_at).toBe('2026-10-09T08:15:00.000Z');
+    f.world.at = { hour: 5, minute: 0 };
+    expect((await f.manager.nightly()).jellyfin).toMatchObject({
+      at: { hour: 5, minute: 0 },
+      next_run_at: '2026-10-09T09:00:00.000Z',
+    });
+    vi.stubEnv('TZ', 'Etc/UTC');
+    expect((await f.manager.status()).next_run_at).toBe('2026-10-09T05:00:00.000Z');
+    f.world.connection = null;
+    expect((await f.manager.status()).next_run_at).toBeNull();
     expect(f.factory).not.toHaveBeenCalled();
-    await expect(
-      f.manager.configure({ ...saved.config, expected_revision: 'stale' }),
-    ).rejects.toThrow('schedule changed');
-    await expect(
-      f.manager.configure({
-        ...saved.config,
-        time_zone: 'Invalid/Zone',
-        expected_revision: saved.config.revision,
-      }),
-    ).rejects.toThrow('valid IANA');
-    await f.restart();
-    expect((await f.manager.status()).config).toEqual(saved.config);
-    expect(f.store.settings()).toEqual(oldSettings);
   });
   it('runs the real encrypted request workflow once and recovers its active owner across restart', async () => {
     vi.setSystemTime(new Date('2026-10-09T02:00:00Z'));
     const imports = new ImportCoordinator();
-    const f = await fixture('backup', imports);
-    const saved = await enable(f);
+    const f = await nightly(imports);
     vi.setSystemTime(new Date('2026-10-09T03:20:00Z'));
     await f.heartbeat();
     await f.tick();
@@ -157,7 +123,6 @@ describe('Jellyfin daily backup import schedule', () => {
     expect(await f.manager.status()).toMatchObject({
       running: false,
       last_outcome: 'succeeded',
-      config: saved.config,
       record: { id: request.id },
     });
     expect(imports.busy).toBe(false);
@@ -167,8 +132,7 @@ describe('Jellyfin daily backup import schedule', () => {
   it('records unavailable-helper failure once without automatically retrying that daily occurrence', async () => {
     vi.setSystemTime(new Date('2026-10-09T02:00:00Z'));
     const imports = new ImportCoordinator();
-    const f = await fixture('backup', imports);
-    await enable(f);
+    const f = await nightly(imports);
     vi.setSystemTime(new Date('2026-10-09T03:20:00Z'));
     await f.tick();
     expect(await f.manager.status()).toMatchObject({
@@ -187,8 +151,7 @@ describe('Jellyfin daily backup import schedule', () => {
   });
   it('keeps the daily claim monotonic when an edit targets yesterday across midnight', async () => {
     vi.setSystemTime(new Date('2026-10-08T23:00:00Z'));
-    const f = await fixture('backup');
-    await enable(f, { hour: 0, minute: 5 });
+    const f = await nightly(undefined, { hour: 0, minute: 5 });
     vi.setSystemTime(new Date('2026-10-09T00:06:00Z'));
     await f.heartbeat();
     await f.tick();
@@ -198,13 +161,13 @@ describe('Jellyfin daily backup import schedule', () => {
 
     // At 00:10, 23:30 refers to yesterday within catch-up, not another allowed run.
     vi.setSystemTime(new Date('2026-10-09T00:10:00Z'));
-    await enable(f, { hour: 23, minute: 30 });
+    f.world.at = { hour: 23, minute: 30 };
     await f.heartbeat();
     await f.tick();
     expect(f.factory).toHaveBeenCalledOnce();
     expect((await f.manager.status()).next_run_at).toBe('2026-10-10T23:30:00.000Z');
 
-    await enable(f, { hour: 0, minute: 15 });
+    f.world.at = { hour: 0, minute: 15 };
     vi.setSystemTime(new Date('2026-10-09T00:15:00Z'));
     await f.heartbeat();
     await f.tick();
@@ -219,8 +182,7 @@ describe('Jellyfin daily backup import schedule', () => {
   it('defers while another import owns the helper without claiming or queueing the occurrence', async () => {
     vi.setSystemTime(new Date('2026-10-09T02:00:00Z'));
     const imports = new ImportCoordinator();
-    const f = await fixture('backup', imports);
-    await enable(f);
+    const f = await nightly(imports);
     imports.restore('emby:synthetic-running');
     vi.setSystemTime(new Date('2026-10-09T03:20:00Z'));
     await f.heartbeat();
@@ -232,30 +194,20 @@ describe('Jellyfin daily backup import schedule', () => {
     await f.tick();
     expect(f.factory).toHaveBeenCalledOnce();
   });
-  it('does not replay a missed run or mutate its saved schedule during a manual import', async () => {
+  it('does not replay a missed run after a manual import', async () => {
     vi.setSystemTime(new Date('2026-10-09T02:00:00Z'));
-    const f = await fixture('backup');
-    const saved = await enable(f);
+    const f = await nightly();
     vi.setSystemTime(new Date('2026-10-09T04:00:00Z'));
     await f.heartbeat();
     await f.tick();
     expect(f.factory).not.toHaveBeenCalled();
     const imported = await f.complete();
-    expect((await f.manager.status()).config).toEqual(saved.config);
     expect((await f.manager.status()).last_finished_at).toBe(imported.finished_at);
-    const disabled = await f.manager.configure({
-      ...saved.config,
-      enabled: false,
-      expected_revision: saved.config.revision,
-    });
-    expect(disabled.next_run_at).toBeNull();
-    await f.restart();
-    expect((await f.manager.status()).config.enabled).toBe(false);
+    expect((await f.manager.status()).next_run_at).toBe('2026-10-10T03:00:00.000Z');
   });
   it('lets a manual import spanning the schedule satisfy the occurrence without a duplicate import', async () => {
     vi.setSystemTime(new Date('2026-10-09T02:00:00Z'));
-    const f = await fixture('backup');
-    await enable(f);
+    const f = await nightly();
     vi.setSystemTime(new Date('2026-10-09T02:59:00Z'));
     const request = await f.request();
     vi.setSystemTime(new Date('2026-10-09T03:01:00Z'));
@@ -267,7 +219,7 @@ describe('Jellyfin daily backup import schedule', () => {
   });
   it('contains lookup failures and interrupted results while preserving the last valid catalog', async () => {
     const imports = new ImportCoordinator();
-    const f = await fixture('backup', imports);
+    const f = await fixture({ imports });
     const good = await f.complete();
     f.client.systemInfo.mockRejectedValueOnce(new Error('synthetic-private-diagnostic'));
     await expect(f.manager.refresh()).rejects.toThrow();
@@ -290,7 +242,7 @@ describe('Jellyfin daily backup import schedule', () => {
   it.each([false, true])(
     'reports conditional failure retention with a previous Jellyfin catalog: %s',
     async (retained) => {
-      const f = await fixture('backup');
+      const f = await fixture();
       const good = retained ? await f.complete() : undefined;
       await f.finish(await f.request(), { ok: false, error: 'Synthetic backup import failed.' });
       expect(await f.manager.status()).toMatchObject({
@@ -303,8 +255,9 @@ describe('Jellyfin daily backup import schedule', () => {
       });
       await f.restart();
       expect((await f.manager.status()).record?.id).toBe(good?.id);
-      if (good) expect(f.manager.queuedSelection(f.settings)).toBe(good.id);
-      else expect(() => f.manager.queuedSelection(f.settings)).toThrow('current Jellyfin');
+      expect(await f.manager.ready()).toMatchObject(
+        good ? { ready: true, id: good.id } : { ready: false, reason: 'file_unreadable' },
+      );
     },
   );
 });
@@ -320,7 +273,7 @@ describe('safe Jellyfin import diagnostics', () => {
     bytes: 0,
   });
   it('prunes old orphan observations while keeping recent and active attempts', async () => {
-    const f = await fixture('backup');
+    const f = await fixture();
     const active = await f.request();
     const stale = join(f.shared, `${destinationCatalogPrefix(randomUUID())}.progress`);
     const recent = join(f.shared, `${destinationCatalogPrefix(randomUUID())}.progress`);
@@ -336,7 +289,7 @@ describe('safe Jellyfin import diagnostics', () => {
     expect((await f.manager.status()).running).toBe(true);
   });
   it('accepts only authenticated progress bound to the active attempt and retains it across restart', async () => {
-    const f = await fixture('backup');
+    const f = await fixture();
     const request = await f.request();
     const diagnostic = observation(request.requested_at);
     const path = join(f.shared, `${destinationCatalogPrefix(request.id)}.progress`);
@@ -376,7 +329,7 @@ describe('safe Jellyfin import diagnostics', () => {
   it.each([false, true])(
     'preserves the safe expired-backup cause and diagnostic without adopting or leaking failed output (retained=%s)',
     async (retained) => {
-      const f = await fixture('backup');
+      const f = await fixture();
       const good = retained ? await f.complete() : undefined;
       const request = await f.request();
       const diagnostic = {
@@ -417,7 +370,7 @@ describe('safe Jellyfin import diagnostics', () => {
   it('retains the import lease after five minutes and throughout legal helper delay before accepting success', async () => {
     vi.setSystemTime(new Date('2026-10-18T12:00:00Z'));
     const imports = new ImportCoordinator();
-    const f = await fixture('backup', imports);
+    const f = await fixture({ imports });
     const request = await f.request();
     const requested = Date.parse(request.requested_at);
     const helperStarted = new Date(requested + 5 * 60_000 - 1).toISOString();
@@ -458,7 +411,7 @@ describe('safe Jellyfin import diagnostics', () => {
   it('does not let fresh progress extend the absolute recovery deadline or replace the last saved catalog', async () => {
     vi.setSystemTime(new Date('2026-10-18T12:00:00Z'));
     const imports = new ImportCoordinator();
-    const f = await fixture('backup', imports);
+    const f = await fixture({ imports });
     const good = await f.complete();
     const request = await f.request();
     expect(DESTINATION_CATALOG_RECOVERY_DEADLINE).toBe(36 * 60_000);
@@ -492,34 +445,43 @@ afterEach(async () => {
   vi.restoreAllMocks();
   for (const resource of resources.splice(0)) {
     await resource.manager.stop();
-    resource.store.close();
     await rm(resource.directory, { recursive: true, force: true });
   }
   vi.unstubAllEnvs();
   vi.useRealTimers();
 });
-async function fixture(mode?: string, imports?: ImportCoordinator, keepTimer = false) {
-  vi.stubEnv('JELLYPORT_JELLYFIN_CATALOG_MODE', mode);
+/** Twelve hours from now, so that no test meets the nightly run by chance. */
+const farFromNow = (): TimeOfDay => ({ hour: (new Date().getUTCHours() + 12) % 24, minute: 0 });
+async function fixture(
+  options: {
+    imports?: ImportCoordinator;
+    at?: TimeOfDay;
+    observe_only?: boolean;
+    keepTimer?: boolean;
+  } = {},
+) {
+  const { imports } = options;
   const directory = await mkdtemp(join(tmpdir(), 'jellyport-synthetic-destination-catalogs-'));
   const shared = join(directory, 'shared');
   vi.stubEnv('JELLYPORT_SNAPSHOT_DIR', shared);
-  const store = new Store(join(directory, 'state'));
-  const settings = {
-    ...structuredClone(DEFAULT_SETTINGS),
-    jellyfin_url: 'http://jellyfin:8096/',
-    jellyfin_api_key: 'synthetic-private-key',
-  };
-  store.saveSettings(settings);
+  const state = memoryState<JellyfinBackupState>();
+  const world = nightlyWorld<'jellyfin'>(
+    { url: 'http://jellyfin.test:8096/', key: 'synthetic-private-key', server_id: serverId },
+    { at: options.at ?? farFromNow(), observe_only: options.observe_only },
+  );
   const client = {
     systemInfo: vi.fn<MediaAPI['systemInfo']>(async () => ({ Id: serverId, Version: '12.2.0' })),
     close: vi.fn(async () => {}),
   };
   const factory = vi.fn(() => client as unknown as MediaAPI);
-  let manager = new DestinationCatalogs(store, { clientFactory: () => factory, imports });
-  const resource = { manager, store, directory };
+  let manager = new DestinationCatalogs(nightlyInputs(world, state), {
+    clientFactory: factory,
+    imports,
+  });
+  const resource = { manager, directory };
   resources.push(resource);
   await manager.start();
-  if (!keepTimer)
+  if (!options.keepTimer)
     clearInterval((manager as unknown as { timer: ReturnType<typeof setInterval> }).timer);
   const key = await snapshotKey(shared);
   async function heartbeat(updatedAt = new Date(Date.now()).toISOString()) {
@@ -580,23 +542,13 @@ async function fixture(mode?: string, imports?: ImportCoordinator, keepTimer = f
   async function complete(override: Partial<DestinationCatalogResult> = {}) {
     return finish(await request(), override);
   }
-  function pin(id: string, status = 'running') {
-    const job: Job = {
-      id: randomUUID(),
-      kind: 'migrate',
-      status,
-      created_at: new Date(Date.now()).toISOString(),
-      updated_at: new Date(Date.now()).toISOString(),
-      progress: { processed: 0, total: 1 },
-      results: [],
-      destination_catalog_id: id,
-    };
-    store.saveJob(job);
-    return job;
-  }
+  const pin = (id: string) => world.in_use.add(id as FileId);
   async function restart() {
     await manager.stop();
-    manager = new DestinationCatalogs(store, { clientFactory: () => factory, imports });
+    manager = new DestinationCatalogs(nightlyInputs(world, state), {
+      clientFactory: factory,
+      imports,
+    });
     resource.manager = manager;
     await manager.start();
     clearInterval((manager as unknown as { timer: ReturnType<typeof setInterval> }).timer);
@@ -604,8 +556,8 @@ async function fixture(mode?: string, imports?: ImportCoordinator, keepTimer = f
   return {
     directory,
     shared,
-    store,
-    settings,
+    state,
+    world,
     key,
     client,
     factory,
@@ -627,40 +579,37 @@ async function read(
   source: MediaItem[] = [item],
   signal?: AbortSignal,
 ) {
-  return f.manager.candidates(id, f.settings, serverId, source, [], signal);
+  return f.manager.candidates(id, source, [], signal);
 }
 
 describe('saved destination catalog manager', () => {
-  it('fails closed before the first helper heartbeat when backup mode is explicitly configured', async () => {
-    const f = await fixture('backup');
-    expect(await f.manager.status()).toMatchObject({
-      configured: true,
-      available: false,
-      usable: false,
-      record: null,
-    });
-    expect(() => f.manager.queuedSelection(f.settings)).toThrow('Live library scans are disabled');
-    vi.stubEnv('JELLYPORT_JELLYFIN_CATALOG_MODE', undefined);
-    await f.restart();
-    expect(() => f.manager.queuedSelection(f.settings)).toThrow('Live library scans are disabled');
-  });
-  it('keeps legacy discovery unconfigured until a valid helper advertisement', async () => {
-    const f = await fixture();
-    expect(f.manager.queuedSelection(f.settings)).toBeUndefined();
-    await f.heartbeat('invalid');
-    expect((await f.manager.status()).configured).toBe(false);
-    await f.heartbeat();
-    expect((await f.manager.status()).configured).toBe(true);
-    await rm(join(f.shared, 'helper.status'));
-    expect(await f.manager.status()).toMatchObject({ configured: true, available: false });
-    expect(() => f.manager.queuedSelection(f.settings)).toThrow('Live library scans');
+  it('has no file before the first helper heartbeat, whatever the mode variable says', async () => {
+    for (const mode of [undefined, '', 'backup']) {
+      vi.stubEnv('JELLYPORT_JELLYFIN_CATALOG_MODE', mode);
+      const f = await fixture();
+      expect(await f.manager.status()).toMatchObject({
+        configured: true,
+        available: false,
+        usable: false,
+        record: null,
+      });
+      expect(await f.manager.ready()).toEqual({
+        ready: false,
+        reason: 'helper_missing',
+        last_good_at: null,
+      });
+      await f.heartbeat('invalid');
+      expect((await f.manager.status()).available).toBe(false);
+      await f.heartbeat();
+      expect(await f.manager.ready()).toMatchObject({ ready: false, reason: 'no_file' });
+    }
   });
   it('rejects invalid explicit modes at construction without exposing their content', async () => {
     const f = await fixture();
     vi.stubEnv('JELLYPORT_JELLYFIN_CATALOG_MODE', 'live');
-    expect(() => new DestinationCatalogs(f.store, { clientFactory: () => f.factory })).toThrow(
-      'must be backup or unset',
-    );
+    expect(
+      () => new DestinationCatalogs(nightlyInputs(f.world, f.state), { clientFactory: f.factory }),
+    ).toThrow('must be backup or unset');
   });
   it('adopts a complete bound encrypted record and preserves it through restart or helper downtime', async () => {
     const f = await fixture();
@@ -673,43 +622,46 @@ describe('saved destination catalog manager', () => {
       usable: true,
       record: { id: record.id, backup_created_at: record.backup_created_at },
     });
-    expect(f.manager.queuedSelection(f.settings)).toBe(record.id);
-    expect(f.manager.queuedSelection(f.settings, { Id: serverId })).toBe(record.id);
-    expect(() => f.manager.queuedSelection(f.settings, { Id: 'f'.repeat(32) })).toThrow(
-      /server identity.*Import a backup/,
-    );
-    expect(await f.manager.metadata(record.id, f.settings, serverId)).toMatchObject({
+    expect(await f.manager.ready()).toEqual({
+      ready: true,
+      id: record.id,
+      fingerprint: record.backup_fingerprint,
+      made_at: record.backup_created_at,
+      import_began_at: record.requested_at,
+    });
+    expect(await f.manager.metadata(record.id)).toMatchObject({
       id: record.id,
       server_version: '12.2.0.0',
       observed_server_version: '12.2.0',
     });
-    await expect(f.manager.metadata(record.id, f.settings, 'f'.repeat(32))).rejects.toThrow(
-      'pinned Jellyfin catalog',
-    );
+    f.world.connection = {
+      ...f.world.connection!,
+      server_id: 'f'.repeat(32) as ServerId<'jellyfin'>,
+    };
+    await expect(f.manager.metadata(record.id)).rejects.toThrow('pinned Jellyfin catalog');
+    expect(await f.manager.ready()).toMatchObject({ ready: false, reason: 'wrong_server' });
     expect(worker).not.toHaveBeenCalled();
   });
-  it('retains a usable catalog after an upgrade and flags replaced servers or missing files', async () => {
-    const f = await fixture('backup');
+  it('retains a usable catalog and flags replaced servers or missing files', async () => {
+    const f = await fixture();
     const record = await f.complete();
-    const newerVersion = { id: serverId, version: '12.3.0', observed_at: Date.now() };
     f.factory.mockClear();
     expect(await f.manager.status()).toMatchObject({ usable: true });
-    expect(await f.manager.status(newerVersion)).toMatchObject({ usable: true });
-    expect(await f.manager.status({ ...newerVersion, id: 'f'.repeat(32) })).toMatchObject({
-      usable: false,
-    });
-    expect(
-      await f.manager.status({
-        ...newerVersion,
-        observed_at: Date.parse(record.requested_at) - 1,
-      }),
-    ).toMatchObject({ usable: true });
+    const linked = f.world.connection!;
+    f.world.connection = { ...linked, server_id: 'f'.repeat(32) as ServerId<'jellyfin'> };
+    expect(await f.manager.status()).toMatchObject({ usable: false });
+    // Jellyfin writes the same ID in either case.
+    f.world.connection = { ...linked, server_id: serverId.toUpperCase() as ServerId<'jellyfin'> };
+    expect(await f.manager.status()).toMatchObject({ usable: true });
+    f.world.connection = { ...linked, url: 'http://elsewhere.test:8096' };
+    expect(await f.manager.ready()).toMatchObject({ ready: false, reason: 'no_file' });
+    f.world.connection = linked;
     await rm(join(f.shared, `${destinationCatalogPrefix(record.id)}.db.enc`));
     expect(await f.manager.status()).toMatchObject({ usable: false, record: { id: record.id } });
     expect(f.factory).not.toHaveBeenCalled();
   });
   it('adopts and reads a legacy-shaped catalog without any release metadata', async () => {
-    const f = await fixture('backup');
+    const f = await fixture();
     f.client.systemInfo.mockResolvedValue({ Id: serverId });
     const request = await f.request();
     expect(request.binding).not.toHaveProperty('version');
@@ -718,13 +670,12 @@ describe('saved destination catalog manager', () => {
       backup_engine_version: undefined,
     });
     await f.restart();
-    const observation = { id: serverId, version: 'invalid\nlabel', observed_at: Date.now() };
-    const status = await f.manager.status(observation);
+    const status = await f.manager.status();
     expect(status).toMatchObject({ usable: true, record: { id: record.id } });
     expect(status.record).not.toHaveProperty('server_version');
     expect(status.record).not.toHaveProperty('backup_engine_version');
     expect(status.record).not.toHaveProperty('observed_server_version');
-    expect(f.manager.queuedSelection(f.settings, { Id: serverId })).toBe(record.id);
+    expect(await f.manager.ready()).toMatchObject({ ready: true, id: record.id });
     expect(await read(f, record.id)).toEqual([item]);
   });
   it.each(['missing', 'truncate', 'symlink'] as const)(
@@ -765,12 +716,12 @@ describe('saved destination catalog manager', () => {
       backup_created_at: legacy.backup_created_at,
     });
     expect((await f.manager.status()).record?.id).toBe(upgraded.id);
-    expect(await f.manager.metadata(upgraded.id, f.settings, serverId)).toMatchObject({
+    expect(await f.manager.metadata(upgraded.id)).toMatchObject({
       projection_format: 2,
       backup_created_at: legacy.backup_created_at,
     });
     await f.restart();
-    expect(f.manager.queuedSelection(f.settings)).toBe(upgraded.id);
+    expect(await f.manager.ready()).toMatchObject({ ready: true, id: upgraded.id });
   });
   it('keeps the newer projection when an outdated helper returns an older format', async () => {
     const f = await fixture();
@@ -859,19 +810,16 @@ describe('saved destination catalog manager', () => {
   it('retains pinned generations and refuses clearing while a job needs one', async () => {
     const f = await fixture();
     const first = await f.complete();
-    const job = f.pin(first.id);
+    f.pin(first.id);
     await f.complete();
     await f.complete();
-    expect(await f.manager.metadata(first.id, f.settings, serverId)).toMatchObject({
+    expect(await f.manager.metadata(first.id)).toMatchObject({
       id: first.id,
     });
     await expect(f.manager.clear()).rejects.toThrow('using this catalog');
-    job.status = 'completed';
-    f.store.saveJob(job);
+    f.world.in_use.clear();
     await f.tick();
-    await expect(f.manager.metadata(first.id, f.settings, serverId)).rejects.toThrow(
-      'expired, changed or incompatible',
-    );
+    await expect(f.manager.metadata(first.id)).rejects.toThrow('expired, changed or incompatible');
   });
   it('expires from backup creation time rather than import time', async () => {
     const f = await fixture();
@@ -881,7 +829,7 @@ describe('saved destination catalog manager', () => {
     const now = Date.now();
     vi.spyOn(Date, 'now').mockReturnValue(now + 2 * 3600000);
     expect((await f.manager.status()).usable).toBe(false);
-    expect(() => f.manager.queuedSelection(f.settings)).toThrow('current Jellyfin');
+    expect(await f.manager.ready()).toMatchObject({ ready: false, reason: 'file_too_old' });
     await expect(read(f, record.id)).rejects.toThrow('expired');
   });
   it('shares one in-flight decryption and strips all personal fields before worker IPC', async () => {
@@ -940,14 +888,13 @@ describe('saved destination catalog manager', () => {
     const f = await fixture();
     const first = await f.complete();
     await read(f, first.id);
-    const job = f.pin(first.id);
+    f.pin(first.id);
     await f.complete();
     await f.tick();
     expect(
       (await readdir(f.shared)).filter((name) => name.startsWith(`read-jellyfin-${first.id}-`)),
     ).toHaveLength(1);
-    job.status = 'completed';
-    f.store.saveJob(job);
+    f.world.in_use.clear();
     await f.tick();
     expect(
       (await readdir(f.shared)).filter((name) => name.startsWith(`read-jellyfin-${first.id}-`)),
@@ -984,7 +931,7 @@ describe('saved destination catalog manager', () => {
       (await readdir(f.shared)).filter((name) => name.startsWith('read-jellyfin-')),
     ).toHaveLength(0);
   });
-  it('clears data without re-enabling live scans and blocks an earlier refresh from publishing after clear', async () => {
+  it('clears data and blocks an earlier refresh from publishing after clear', async () => {
     const f = await fixture();
     await f.complete();
     const gate = deferred<{ Id: string; Version: string }>(),
@@ -1004,7 +951,60 @@ describe('saved destination catalog manager', () => {
       usable: false,
       record: null,
     });
-    expect(() => f.manager.queuedSelection(f.settings)).toThrow('Live library scans');
+    expect(await f.manager.ready()).toMatchObject({ ready: false, reason: 'no_file' });
     expect((await readdir(f.shared)).some((name) => name.endsWith('.request'))).toBe(false);
+  });
+  it('gives the titles for one history with the file and the server they are from', async () => {
+    const f = await fixture();
+    const record = await f.complete();
+    const history = {
+      file: randomUUID() as FileId,
+      made_at: new Date().toISOString(),
+      from: { server_id: 'fixture-emby', account_id: 'fixture-account' },
+      entries: [{ ...item, UserData: { Played: true, IsFavorite: true } }],
+    } as unknown as EmbyHistory;
+    const folders = [{ source: '/synthetic/a', target: '/synthetic/b' }];
+    // Even a reader that returned marks could not put them into the shared list.
+    worker.mockResolvedValueOnce([{ ...item, UserData: { Played: true, IsFavorite: true } }]);
+    expect(await f.manager.items(record.id as FileId, history, folders)).toEqual({
+      ok: true,
+      value: {
+        file: record.id,
+        made_at: record.backup_created_at,
+        server_id: serverId,
+        items: [item],
+      },
+    });
+    const asked = worker.mock.calls[0]![0] as { source: MediaItem[] };
+    expect(asked).toMatchObject({ operation: 'destination_read', mappings: folders });
+    expect(asked.source).toEqual([item]);
+    worker.mockRejectedValueOnce(new Error('synthetic-private-diagnostic'));
+    expect(await f.manager.items(record.id as FileId, history, folders)).toEqual({
+      ok: false,
+      refusal: { code: 'items_not_ready', facts: { reason: 'file_unreadable', made_at: null } },
+    });
+    expect(await f.manager.items(randomUUID() as FileId, history, folders)).toMatchObject({
+      ok: false,
+      refusal: { code: 'items_not_ready', facts: { reason: 'no_file' } },
+    });
+  });
+  it('names the server of the file, not the linked one', async () => {
+    const f = await fixture();
+    f.world.connection = {
+      ...f.world.connection!,
+      server_id: serverId.toUpperCase() as ServerId<'jellyfin'>,
+    };
+    const record = await f.complete();
+    worker.mockResolvedValueOnce([]);
+    const history = {
+      file: randomUUID() as FileId,
+      made_at: new Date().toISOString(),
+      from: { server_id: 'fixture-emby', account_id: 'fixture-account' },
+      entries: [],
+    } as unknown as EmbyHistory;
+    expect(await f.manager.items(record.id as FileId, history, [])).toMatchObject({
+      ok: true,
+      value: { server_id: serverId },
+    });
   });
 });

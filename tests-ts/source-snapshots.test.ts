@@ -1,14 +1,17 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm, stat, writeFile, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { Store, DEFAULT_SETTINGS } from '../server/store.js';
-import { SourceSnapshots } from '../server/source-snapshots.js';
-import { MediaOwnerships } from '../server/media-ownership.js';
+import {
+  NightlyError,
+  SourceSnapshots,
+  type EmbyHistoryState,
+} from '../server/source-snapshots.js';
 import { ImportCoordinator } from '../server/daily-import-schedule.js';
 import type { ClientFactory, MediaAPI, MediaItem } from '../server/media.js';
-import type { Job } from '../server/service.js';
+import type { FileId } from '../server/contracts.js';
+import type { ServerAccountId, ServerId, TimeOfDay } from '../server/http/answers.js';
 import {
   encryptDatabase,
   readEnvelope,
@@ -21,22 +24,23 @@ import {
 } from '../server/snapshot-files.js';
 import { snapshotProcess } from '../server/snapshot-process.js';
 import * as snapshotFiles from '../server/snapshot-files.js';
+import { MediaError } from '../server/errors.js';
+import { memoryState, nightlyInputs, nightlyWorld } from './fixtures/nightly.js';
 
 vi.mock('../server/snapshot-process.js', () => ({ snapshotProcess: vi.fn() }));
 
 const userId = '0123456789ab4cde81230123456789ab';
 const otherUserId = '123456789abc4def8123123456789abc';
 const FIXTURE_EMBY_VERSION = '4.10.1.0';
-const resources: Array<{ manager: SourceSnapshots; store: Store; directory: string }> = [];
+const resources: Array<{ manager: SourceSnapshots; directory: string }> = [];
 const worker = vi.mocked(snapshotProcess);
 
 beforeEach(() => {
   worker.mockReset();
 });
 afterEach(async () => {
-  for (const { manager, store, directory } of resources.splice(0)) {
+  for (const { manager, directory } of resources.splice(0)) {
     await manager.stop();
-    store.close();
     await rm(directory, { recursive: true, force: true });
   }
   vi.restoreAllMocks();
@@ -44,20 +48,30 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
-async function fixture(demo = false, imports?: ImportCoordinator) {
+/** Twelve hours from now, so that no test meets the nightly run by chance. */
+const farFromNow = (): TimeOfDay => ({ hour: (new Date().getUTCHours() + 12) % 24, minute: 0 });
+async function fixture(
+  options: {
+    demo?: boolean;
+    imports?: ImportCoordinator;
+    at?: TimeOfDay;
+    observe_only?: boolean;
+  } = {},
+) {
+  const { demo = false, imports } = options;
   const directory = await mkdtemp(join(tmpdir(), 'jellyport-snapshot-manager-'));
   const shared = join(directory, 'snapshots');
   vi.stubEnv('JELLYPORT_SNAPSHOT_DIR', shared);
-  vi.stubEnv('TZ', 'Etc/UTC');
-  const store = new Store(join(directory, 'state'));
-  const settings = {
-    ...structuredClone(DEFAULT_SETTINGS),
-    emby_url: 'http://emby:8096/',
-    emby_api_key: 'private-source-fixture-key',
-    jellyfin_url: 'http://jellyfin:8096',
-    jellyfin_api_key: 'private-target-fixture-key',
-  };
-  store.saveSettings(settings);
+  if (process.env.TZ !== 'America/New_York') vi.stubEnv('TZ', 'Etc/UTC');
+  const state = memoryState<EmbyHistoryState>();
+  const world = nightlyWorld<'emby'>(
+    {
+      url: 'http://emby.test:8096/',
+      key: 'private-source-fixture-key',
+      server_id: 'fixture-emby-server',
+    },
+    { at: options.at ?? farFromNow(), observe_only: options.observe_only },
+  );
   const client = {
     systemInfo: vi.fn<() => Promise<{ Id: string; Version?: unknown }>>(async () => ({
       Id: 'fixture-emby-server',
@@ -67,8 +81,12 @@ async function fixture(demo = false, imports?: ImportCoordinator) {
     close: vi.fn(async () => {}),
   };
   const factory = vi.fn<ClientFactory>(() => client as unknown as MediaAPI);
-  let manager = new SourceSnapshots(store, { demo, clientFactory: () => factory, imports });
-  const resource = { manager, store, directory };
+  let manager = new SourceSnapshots(nightlyInputs(world, state), {
+    demo,
+    clientFactory: factory,
+    imports,
+  });
+  const resource = { manager, directory };
   resources.push(resource);
   await manager.start();
   // Keep scheduling deterministic: these tests explicitly tick the file protocol.
@@ -77,7 +95,7 @@ async function fixture(demo = false, imports?: ImportCoordinator) {
   async function heartbeat(
     updatedAt = new Date().toISOString(),
     version = FIXTURE_EMBY_VERSION,
-    captureMethod?: unknown,
+    captureMethod: unknown = 'plugin_backup',
     versions?: unknown,
     pluginBackupSchema?: unknown,
   ) {
@@ -88,7 +106,7 @@ async function fixture(demo = false, imports?: ImportCoordinator) {
         emby_version: version,
         ...(versions === undefined ? {} : { emby_versions: versions }),
         updated_at: updatedAt,
-        ...(captureMethod === undefined ? {} : { capture_method: captureMethod }),
+        ...(captureMethod === null ? {} : { capture_method: captureMethod }),
         ...(pluginBackupSchema === undefined ? {} : { plugin_backup_schema: pluginBackupSchema }),
       },
       key!,
@@ -122,6 +140,9 @@ async function fixture(demo = false, imports?: ImportCoordinator) {
       schema: 'emby-4.10.1.0',
       bytes: Buffer.byteLength(plaintext),
       identities: { [userId]: 7 },
+      backup_created_at: new Date().toISOString(),
+      backup_fingerprint: requested.id.replaceAll('-', '').repeat(2),
+      plugin_version: '1.8.7.0',
       ...overrides,
     };
     await writeEnvelope(join(shared, `${requested.id}.result`), completed, key!);
@@ -134,7 +155,11 @@ async function fixture(demo = false, imports?: ImportCoordinator) {
   }
   async function restart() {
     await manager.stop();
-    manager = new SourceSnapshots(store, { demo, clientFactory: () => factory, imports });
+    manager = new SourceSnapshots(nightlyInputs(world, state), {
+      demo,
+      clientFactory: factory,
+      imports,
+    });
     resource.manager = manager;
     await manager.start();
     clearInterval((manager as unknown as { timer?: ReturnType<typeof setInterval> }).timer);
@@ -142,8 +167,8 @@ async function fixture(demo = false, imports?: ImportCoordinator) {
   return {
     directory,
     shared,
-    store,
-    settings,
+    state,
+    world,
     client,
     factory,
     get manager() {
@@ -193,12 +218,8 @@ it.each([false, true])(
     expect((await f.manager.status()).records.map((record) => record.id)).toEqual(
       good ? [good.id] : [],
     );
-    if (good)
-      expect((await f.manager.select(userId, f.settings, 'fixture-emby-server')).id).toBe(good.id);
-    else
-      await expect(f.manager.select(userId, f.settings, 'fixture-emby-server')).rejects.toThrow(
-        'No completed',
-      );
+    if (good) expect((await f.manager.select(userId)).id).toBe(good.id);
+    else await expect(f.manager.select(userId)).rejects.toThrow('No completed');
   },
 );
 
@@ -212,7 +233,6 @@ it('imports plugin provenance with original history age and permits accounts cre
   const capture = await pluginCapture(f, { backup_created_at: backupTime });
   expect(await f.manager.status()).toMatchObject({
     running: false,
-    capture_method: 'plugin_backup',
     snapshots: 1,
     records: [
       {
@@ -226,10 +246,8 @@ it('imports plugin provenance with original history age and permits accounts cre
       },
     ],
   });
-  expect((await f.manager.select(userId, f.settings, 'fixture-emby-server')).id).toBe(capture.id);
-  await expect(f.manager.select(otherUserId, f.settings, 'fixture-emby-server')).rejects.toThrow(
-    'user is absent',
-  );
+  expect((await f.manager.select(userId)).id).toBe(capture.id);
+  await expect(f.manager.select(otherUserId)).rejects.toThrow('user is absent');
   await f.restart();
   expect((await f.manager.status()).records[0]?.backup_created_at).toBe(backupTime);
   expect(f.factory).toHaveBeenCalledOnce();
@@ -280,9 +298,7 @@ it('does not renew the original plugin age through a new import and stops migrat
     backup_created_at: new Date(now - 47 * 60 * 60_000).toISOString(),
   });
   vi.spyOn(Date, 'now').mockReturnValue(now + 2 * 60 * 60_000);
-  await expect(
-    f.manager.select(userId, f.settings, 'fixture-emby-server', capture.id),
-  ).rejects.toThrow('48 hours');
+  await expect(f.manager.select(userId, capture.id)).rejects.toThrow('48 hours');
   expect(worker).not.toHaveBeenCalled();
 });
 
@@ -302,18 +318,12 @@ it.each<Record<string, number>>([
   },
 );
 
-it('reuses complete captures for favorites even with a legacy watched-only schedule', async () => {
+it('reuses complete captures for favorites', async () => {
   const f = await fixture();
-  const config = (await f.manager.status()).config;
-  await f.manager.configure({
-    ...config,
-    scope: 'watched_only',
-    expected_revision: config.revision,
-  });
   const request = await f.request();
   expect(request).not.toHaveProperty('scope');
   await f.finish(request);
-  const selected = await f.manager.select(userId, f.settings, 'fixture-emby-server');
+  const selected = await f.manager.select(userId);
   expect(selected.metadata.scope).toBe('complete');
   const favorite = {
     Id: 'favorite-only-series',
@@ -332,8 +342,8 @@ it('reuses complete captures for favorites even with a legacy watched-only sched
 it('keeps per-user history diagnostics on that read instead of the shared decrypted database cache', async () => {
   const f = await fixture();
   await f.complete({ identities: { [userId]: 7, [otherUserId]: 8 } });
-  const first = await f.manager.select(userId, f.settings, 'fixture-emby-server');
-  const second = await f.manager.select(otherUserId, f.settings, 'fixture-emby-server');
+  const first = await f.manager.select(userId);
+  const second = await f.manager.select(otherUserId);
   const diagnostics = {
     unsupported_state_items: 2,
     invalid_resume_positions: 1,
@@ -438,7 +448,7 @@ it.each([
 ])('rejects malformed or unbounded snapshot diagnostics (%j)', async (value) => {
   const f = await fixture();
   await f.complete();
-  const selected = await f.manager.select(userId, f.settings, 'fixture-emby-server');
+  const selected = await f.manager.select(userId);
   worker.mockResolvedValueOnce(value);
   await expect(f.manager.items(selected, userId, 'complete')).rejects.toThrow(/history/);
   expect(selected.metadata.diagnostics).toBeUndefined();
@@ -461,23 +471,13 @@ it.each([null, 0, 2, '1'])(
 it('adopts a capable projection of the same plugin backup while preserving legacy pins and original age', async () => {
   const f = await fixture();
   const legacy = await pluginCapture(f);
-  const pinned = await f.manager.select(userId, f.settings, 'fixture-emby-server', legacy.id);
-  const job: Job = {
-    id: randomUUID(),
-    kind: 'migrate',
-    status: 'queued',
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-    progress: { processed: 0, total: 1 },
-    results: [],
-    source_snapshot_ids: { [userId]: legacy.id },
-  };
-  f.store.saveJob(job);
+  const pinned = await f.manager.select(userId, legacy.id);
+  f.world.in_use.add(legacy.id as FileId);
   const capable = await pluginCapture(f, {
     backup_created_at: legacy.backup_created_at,
     orphan_identity_version: 1,
   });
-  const selected = await f.manager.select(userId, f.settings, 'fixture-emby-server');
+  const selected = await f.manager.select(userId);
   expect(selected.id).toBe(capable.id);
   expect(selected.metadata).toMatchObject({
     orphan_identity_version: 1,
@@ -490,8 +490,7 @@ it('adopts a capable projection of the same plugin backup while preserving legac
   ]);
   expect((await stat(join(f.shared, `${legacy.id}.db.enc`))).isFile()).toBe(true);
   expect(
-    (await f.manager.select(userId, f.settings, 'fixture-emby-server', legacy.id)).metadata
-      .orphan_identity_version,
+    (await f.manager.select(userId, legacy.id)).metadata.orphan_identity_version,
   ).toBeUndefined();
   for (const orphan_identity_version of [1, undefined] as const) {
     const duplicate = await pluginCapture(f, {
@@ -517,13 +516,10 @@ it('adopts a capable projection of the same plugin backup while preserving legac
     capable.id,
     legacy.id,
   ]);
-  expect(f.store.job(job.id)?.source_snapshot_ids).toEqual({ [userId]: legacy.id });
   vi.spyOn(Date, 'now').mockReturnValue(
     Date.parse(legacy.backup_created_at!) + 48 * 60 * 60_000 + 1,
   );
-  await expect(
-    f.manager.select(userId, f.settings, 'fixture-emby-server', capable.id),
-  ).rejects.toThrow('48 hours');
+  await expect(f.manager.select(userId, capable.id)).rejects.toThrow('48 hours');
 });
 
 it('deduplicates the same plugin backup without replacing its generation or renewing history age', async () => {
@@ -559,29 +555,10 @@ it('does not regress source history or let a changed timestamp relabel the same 
   expect((await f.manager.status()).records.map((record) => record.id)).toEqual([good.id]);
 });
 
-it('allows switching from a fresher legacy capture to a valid older plugin backup without renewing its original age', async () => {
-  const f = await fixture();
-  const good = await f.complete();
-  const backup = await pluginCapture(f);
-  expect((await f.manager.status()).records.map((record) => record.id)).toEqual([
-    backup.id,
-    good.id,
-  ]);
-  const selected = await f.manager.select(userId, f.settings, 'fixture-emby-server');
-  expect(selected.id).toBe(backup.id);
-  expect(selected.metadata.backup_created_at).toBe(backup.backup_created_at);
-  expect(selected.metadata.expires_at).toBe(
-    new Date(Date.parse(backup.backup_created_at!) + 48 * 60 * 60_000).toISOString(),
-  );
-});
-
 it('allows original plugin history to replace a capture from a different bound connection', async () => {
   const f = await fixture();
   await f.complete();
-  f.store.saveSettings(
-    { ...f.settings, emby_url: 'http://replacement-emby:8096' },
-    'fixture-emby-server',
-  );
+  f.world.connection = { ...f.world.connection!, url: 'http://replacement-emby.test:8096' };
   const next = await pluginCapture(f);
   expect((await f.manager.status()).records[0]?.id).toBe(next.id);
 });
@@ -615,22 +592,49 @@ it('recovers a completed plugin import with newly created users absent while rej
   await expect(stat(working)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
-it('starts disabled at 03:00 in the server time zone and never initializes helper files in demo mode', async () => {
-  const f = await fixture(true);
+it('runs every night at the given time in the server time zone, without any switch', async () => {
+  vi.setSystemTime(new Date('2026-10-09T02:00:00Z'));
+  const f = await fixture({ at: { hour: 5, minute: 0 } });
   expect(await f.manager.status()).toMatchObject({
-    config: { enabled: false, hour: 3, minute: 0, time_zone: 'Etc/UTC', scope: 'complete' },
+    next_run_at: '2026-10-09T05:00:00.000Z',
+    running: false,
+    snapshots: 0,
+  });
+  f.world.at = { hour: 6, minute: 30 };
+  expect((await f.manager.nightly()).emby_history).toMatchObject({
+    at: { hour: 6, minute: 30 },
+    next_run_at: '2026-10-09T06:30:00.000Z',
+  });
+  // Without a connected server there is nothing to run, and the night is not claimed.
+  const connection = f.world.connection;
+  f.world.connection = null;
+  vi.setSystemTime(new Date('2026-10-09T06:31:00Z'));
+  await f.heartbeat();
+  await f.tick();
+  expect((await f.manager.status()).next_run_at).toBeNull();
+  expect(f.factory).not.toHaveBeenCalled();
+  expect(await f.manager.run()).toEqual({
+    ok: false,
+    refusal: { code: 'not_connected', facts: { service: 'emby' } },
+  });
+  f.world.connection = connection;
+  await f.tick();
+  expect(f.factory).toHaveBeenCalledOnce();
+  expect(await f.pendingRequest()).toMatchObject({ requested_at: '2026-10-09T06:31:00.000Z' });
+});
+
+it('never initializes helper files in demo mode', async () => {
+  const f = await fixture({ demo: true });
+  expect(await f.manager.status()).toMatchObject({
     available: false,
     running: false,
     snapshots: 0,
     records: [],
   });
   await expect(stat(f.shared)).rejects.toMatchObject({ code: 'ENOENT' });
-  await expect(f.manager.refresh()).rejects.toThrow('snapshot helper is unavailable');
+  await expect(f.manager.refresh()).rejects.toThrow('demo mode');
   await expect(f.manager.clear()).rejects.toThrow('demo mode');
-  const config = (await f.manager.status()).config;
-  await expect(
-    f.manager.configure({ ...config, expected_revision: config.revision }),
-  ).rejects.toThrow('demo mode');
+  expect(await f.manager.run()).toEqual({ ok: false, refusal: { code: 'demo', facts: {} } });
   expect(f.factory).not.toHaveBeenCalled();
 });
 
@@ -639,15 +643,15 @@ it('requests an encrypted capture bound to verified source identity and its publ
   const request = await f.request();
   expect(request).toMatchObject({
     binding: {
-      url: 'http://emby:8096',
+      url: 'http://emby.test:8096',
       server_id: 'fixture-emby-server',
       version: FIXTURE_EMBY_VERSION,
     },
     user_ids: [userId],
   });
   expect(f.factory).toHaveBeenCalledExactlyOnceWith(
-    f.settings.emby_url,
-    f.settings.emby_api_key,
+    'http://emby.test:8096/',
+    'private-source-fixture-key',
     'emby',
   );
   expect(f.client.close).toHaveBeenCalledOnce();
@@ -674,115 +678,41 @@ it('collects stale unfinished ciphertext while preserving recent work and the la
   expect((await stat(join(f.shared, `${completed.id}.db.enc`))).isFile()).toBe(true);
 });
 
-it('pins a file-copy helper method and preserves its provenance across restart and helper changes', async () => {
-  const f = await fixture();
-  await f.heartbeat(new Date().toISOString(), FIXTURE_EMBY_VERSION, 'file_copy');
-  expect(await f.manager.status()).toMatchObject({ available: true, capture_method: 'file_copy' });
-  await f.manager.refresh();
-  const request = await f.pendingRequest();
-  expect(request.capture_method).toBe('file_copy');
-  const capture = await f.finish(request);
-  expect(
-    (await f.manager.select(userId, f.settings, 'fixture-emby-server')).metadata.source_type,
-  ).toBe('file_copy');
-  await f.restart();
-  await f.heartbeat(new Date().toISOString(), FIXTURE_EMBY_VERSION, 'sqlite_online_backup');
-  expect(await f.manager.status()).toMatchObject({
-    capture_method: 'sqlite_online_backup',
-    records: [{ id: capture.id, source_type: 'file_copy' }],
-  });
-  await f.heartbeat(new Date(Date.now() - 30_000).toISOString(), FIXTURE_EMBY_VERSION, 'file_copy');
-  expect(await f.manager.status()).toMatchObject({
-    available: false,
-    capture_method: 'sqlite_online_backup',
-    history_source_known: true,
-    records: [{ id: capture.id, source_type: 'file_copy' }],
-  });
-});
+it.each([null, 'file_copy', 'sqlite_online_backup'])(
+  'accepts no helper that reads anything but the plugin backup (%s)',
+  async (method) => {
+    const f = await fixture();
+    const good = await f.complete();
+    f.factory.mockClear();
+    await f.heartbeat(new Date().toISOString(), FIXTURE_EMBY_VERSION, method);
+    expect(await f.manager.status()).toMatchObject({ available: false, usable: true });
+    await expect(f.manager.refresh()).rejects.toThrow('helper is unavailable');
+    expect(f.factory).not.toHaveBeenCalled();
+    expect((await f.manager.status()).records.map((record) => record.id)).toEqual([good.id]);
+  },
+);
 
-it('remembers an authenticated plugin source without any imported generation through helper failure and restart', async () => {
-  const f = await fixture();
-  await f.heartbeat(new Date().toISOString(), FIXTURE_EMBY_VERSION, 'plugin_backup');
-  expect(await f.manager.status()).toMatchObject({
-    available: true,
-    history_source_known: true,
-    capture_method: 'plugin_backup',
-    snapshots: 0,
-  });
-  await f.heartbeat(
-    new Date(Date.now() - 30_000).toISOString(),
-    FIXTURE_EMBY_VERSION,
-    'plugin_backup',
-  );
-  expect(await f.manager.status()).toMatchObject({
-    available: false,
-    history_source_known: true,
-    capture_method: 'plugin_backup',
-    snapshots: 0,
-  });
-  await rm(join(f.shared, 'helper.status'));
-  await f.restart();
-  expect(await f.manager.status()).toMatchObject({
-    available: false,
-    history_source_known: true,
-    capture_method: 'plugin_backup',
-    snapshots: 0,
-  });
-  expect(f.factory).not.toHaveBeenCalled();
-  expect(worker).not.toHaveBeenCalled();
-});
-
-it('marks an unobserved configured source as unknown instead of authorizing a default live path', async () => {
-  const f = await fixture();
-  await rm(join(f.shared, 'helper.status'));
-  expect(await f.manager.status()).toMatchObject({
-    available: false,
-    history_source_known: false,
-    snapshots: 0,
-  });
-  await f.heartbeat(
-    new Date(Date.now() - 30_000).toISOString(),
-    FIXTURE_EMBY_VERSION,
-    'plugin_backup',
-  );
-  expect((await f.manager.status()).history_source_known).toBe(false);
-  await f.heartbeat(new Date().toISOString(), FIXTURE_EMBY_VERSION, 'plugin_backup');
-  expect(await f.manager.status()).toMatchObject({
-    available: true,
-    history_source_known: true,
-    capture_method: 'plugin_backup',
-  });
-});
-
-it('rejects an authenticated result that silently changes file-copy capture to online backup', async () => {
-  const f = await fixture();
-  const good = await f.complete();
-  await f.heartbeat(new Date().toISOString(), FIXTURE_EMBY_VERSION, 'file_copy');
-  await f.manager.refresh();
-  const request = await f.pendingRequest();
-  await f.finish(request, { capture_method: 'sqlite_online_backup' });
-  expect(await f.manager.status()).toMatchObject({
-    running: false,
-    records: [{ id: good.id }],
-    last_error: 'Database capture could not be validated. Any previously saved copy is preserved.',
-  });
-});
+it.each([undefined, 'file_copy', 'sqlite_online_backup'] as const)(
+  'rejects an authenticated result that was not read from the plugin backup (%s)',
+  async (capture_method) => {
+    const f = await fixture();
+    const good = await f.complete();
+    await f.complete({ capture_method });
+    expect(await f.manager.status()).toMatchObject({
+      running: false,
+      records: [{ id: good.id }],
+      last_error:
+        'Database capture could not be validated. Any previously saved copy is preserved.',
+      last_code: 'file_unreadable',
+    });
+  },
+);
 
 it('rejects unknown helper capture methods before making any Emby API request', async () => {
   const f = await fixture();
   await f.heartbeat(new Date().toISOString(), FIXTURE_EMBY_VERSION, 'unrecognized-capture-method');
   await expect(f.manager.refresh()).rejects.toThrow('helper is unavailable');
   expect(f.factory).not.toHaveBeenCalled();
-});
-
-it('reads legacy capture manifests without a method as SQLite online backups', async () => {
-  const f = await fixture();
-  const capture = await f.complete({ capture_method: undefined });
-  await f.restart();
-  expect(
-    (await f.manager.select(userId, f.settings, 'fixture-emby-server', capture.id)).metadata
-      .source_type,
-  ).toBe('sqlite_online_backup');
 });
 
 it('fails closed for stale helpers, missing server identities and unsupported public user IDs', async () => {
@@ -799,57 +729,31 @@ it('fails closed for stale helpers, missing server identities and unsupported pu
   expect((await readdir(f.shared)).filter((name) => name.endsWith('.request'))).toEqual([]);
 });
 
-it('rejects stale schedules rather than overwriting another administrator’s configuration', async () => {
-  const f = await fixture();
-  const initial = (await f.manager.status()).config;
-  const input = { ...initial, enabled: true, minute: 15, expected_revision: initial.revision };
-  const saved = await f.manager.configure(input);
-  expect(saved.config).toMatchObject({ enabled: true, hour: 3, minute: 15 });
-  expect(saved.config.revision).not.toBe(initial.revision);
-  await expect(f.manager.configure(input)).rejects.toThrow('schedule changed');
-  await expect(
-    f.manager.configure({
-      ...input,
-      time_zone: 'Invalid/Zone',
-      expected_revision: saved.config.revision,
-    }),
-  ).rejects.toThrow('valid IANA');
-  expect((await f.manager.status()).config).toEqual(saved.config);
-});
-
 it('selects only captures for the configured server, user and age without falling back to live data', async () => {
   const f = await fixture();
   const capture = await f.complete();
-  const selected = await f.manager.select(userId, f.settings, 'fixture-emby-server');
+  const selected = await f.manager.select(userId);
   expect(selected.id).toBe(capture.id);
   expect(selected.metadata).toMatchObject({
-    source_type: 'sqlite_online_backup',
+    source_type: 'plugin_backup',
     schema: 'emby-4.10.1.0',
     source_server_version: FIXTURE_EMBY_VERSION,
     source_user_id: userId,
     scope: 'complete',
   });
-  await expect(f.manager.select(otherUserId, f.settings, 'fixture-emby-server')).rejects.toThrow(
-    'user is absent',
-  );
-  await expect(
-    f.manager.select(
-      userId,
-      { ...f.settings, emby_url: 'http://other-emby:8096' },
-      'fixture-emby-server',
-    ),
-  ).rejects.toThrow('different Emby connection');
-  await expect(f.manager.select(userId, f.settings, 'other-server')).rejects.toThrow(
-    'different Emby connection',
-  );
-  await expect(
-    f.manager.select(userId, f.settings, 'fixture-emby-server', randomUUID()),
-  ).rejects.toThrow('No completed');
+  await expect(f.manager.select(otherUserId)).rejects.toThrow('user is absent');
+  const linked = f.world.connection!;
+  f.world.connection = { ...linked, url: 'http://other-emby.test:8096' };
+  await expect(f.manager.select(userId)).rejects.toThrow('different Emby connection');
+  f.world.connection = { ...linked, server_id: 'other-server' as ServerId<'emby'> };
+  await expect(f.manager.select(userId)).rejects.toThrow('different Emby connection');
+  f.world.connection = null;
+  await expect(f.manager.select(userId)).rejects.toThrow('different Emby connection');
+  f.world.connection = linked;
+  await expect(f.manager.select(userId, randomUUID())).rejects.toThrow('No completed');
   const now = Date.now();
   vi.spyOn(Date, 'now').mockReturnValue(now + 49 * 60 * 60_000);
-  await expect(
-    f.manager.select(userId, f.settings, 'fixture-emby-server', capture.id),
-  ).rejects.toThrow('48 hours');
+  await expect(f.manager.select(userId, capture.id)).rejects.toThrow('48 hours');
   expect(worker).not.toHaveBeenCalled();
 });
 
@@ -866,7 +770,7 @@ it('preserves the last good generation when a result is corrupt, unsupported or 
   const status = await f.manager.status();
   expect(status.records.map((record) => record.id)).toEqual([good.id]);
   expect(status.last_error).not.toMatch(/fixture|private|\.db|\/tmp/);
-  expect((await f.manager.select(userId, f.settings, 'fixture-emby-server')).id).toBe(good.id);
+  expect((await f.manager.select(userId)).id).toBe(good.id);
   const request = await f.request();
   await writeFile(join(f.shared, `${request.id}.result`), 'invalid-unauthenticated-result');
   await f.tick();
@@ -876,26 +780,14 @@ it('preserves the last good generation when a result is corrupt, unsupported or 
 it('retains the exact generation pinned by a queued job while newer captures replace unpinned history', async () => {
   const f = await fixture();
   const first = await f.complete();
-  const job: Job = {
-    id: randomUUID(),
-    kind: 'migrate',
-    status: 'queued',
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-    progress: { processed: 0, total: 1 },
-    results: [],
-    source_snapshot_ids: { [userId]: first.id },
-  };
-  f.store.saveJob(job);
+  f.world.in_use.add(first.id as FileId);
   await f.complete();
   const latest = await f.complete();
   expect((await f.manager.status()).records).toHaveLength(3);
-  expect((await f.manager.select(userId, f.settings, 'fixture-emby-server', first.id)).id).toBe(
-    first.id,
-  );
-  expect((await f.manager.select(userId, f.settings, 'fixture-emby-server')).id).toBe(latest.id);
+  expect((await f.manager.select(userId, first.id)).id).toBe(first.id);
+  expect((await f.manager.select(userId)).id).toBe(latest.id);
   await expect(f.manager.clear()).rejects.toThrow('using saved data');
-  f.store.saveJob({ ...job, status: 'completed' });
+  f.world.in_use.clear();
   // Preview pins expire independently of job pins.
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31 * 60_000);
   await (f.manager as unknown as { prune(): Promise<void> }).prune();
@@ -908,7 +800,7 @@ it('retains the exact generation pinned by a queued job while newer captures rep
 it('prevents clear during decryption and offline reads, then removes ciphertext and decrypted cache on clear', async () => {
   const f = await fixture();
   const capture = await f.complete();
-  const selected = await f.manager.select(userId, f.settings, 'fixture-emby-server');
+  const selected = await f.manager.select(userId);
   let release!: (items: MediaItem[]) => void;
   worker.mockImplementation(async (request) => {
     const path = (request as { path: string }).path;
@@ -947,7 +839,7 @@ it('prevents clear during decryption and offline reads, then removes ciphertext 
 it('authenticates database bytes against the selected generation and deletes failed plaintext', async () => {
   const f = await fixture();
   const capture = await f.complete();
-  const selected = await f.manager.select(userId, f.settings, 'fixture-emby-server');
+  const selected = await f.manager.select(userId);
   const corrupt = await readFile(join(f.shared, `${capture.id}.db.enc`));
   corrupt[12] ^= 1;
   await writeFile(join(f.shared, `${capture.id}.db.enc`), corrupt);
@@ -961,7 +853,7 @@ it('authenticates database bytes against the selected generation and deletes fai
 it('decrypts once for 100 bulk-job users across long write intervals and promptly removes plaintext on release', async () => {
   const f = await fixture();
   const capture = await f.complete({ identities: { [userId]: 7, [otherUserId]: 8 } });
-  const selected = await f.manager.select(userId, f.settings, 'fixture-emby-server');
+  const selected = await f.manager.select(userId);
   const decrypt = vi.spyOn(snapshotFiles, 'decryptDatabase');
   const paths = new Set<string>();
   worker.mockImplementation(async (request) => {
@@ -991,7 +883,7 @@ it('decrypts once for 100 bulk-job users across long write intervals and promptl
 it('keeps independent job references until the final release without retaining per-user state', async () => {
   const f = await fixture();
   await f.complete();
-  const selected = await f.manager.select(userId, f.settings, 'fixture-emby-server');
+  const selected = await f.manager.select(userId);
   worker.mockResolvedValue([]);
   const first = f.manager.retainForJob([selected.id]);
   const second = f.manager.retainForJob([selected.id]);
@@ -1006,7 +898,7 @@ it('keeps independent job references until the final release without retaining p
 it('removes job plaintext after a failed worker and does not let job references delay shutdown', async () => {
   const f = await fixture();
   await f.complete();
-  const selected = await f.manager.select(userId, f.settings, 'fixture-emby-server');
+  const selected = await f.manager.select(userId);
   const release = f.manager.retainForJob([selected.id]);
   worker.mockRejectedValueOnce(new Error('fixture read failed'));
   await expect(f.manager.items(selected, userId, 'complete')).rejects.toThrow(
@@ -1041,9 +933,7 @@ it.each(['clear', 'stop'] as const)(
     const first = await f.complete();
     const second = await f.complete();
     const selections = await Promise.all(
-      [first.id, second.id].map((id) =>
-        f.manager.select(userId, f.settings, 'fixture-emby-server', id),
-      ),
+      [first.id, second.id].map((id) => f.manager.select(userId, id)),
     );
     const release = f.manager.retainForJob([first.id, second.id]);
     worker.mockResolvedValue([]);
@@ -1066,7 +956,7 @@ it.each(['clear', 'stop'] as const)(
 it('handles idle cleanup rejection without an unhandled promise or further plaintext accumulation', async () => {
   const f = await fixture();
   await f.complete();
-  const selected = await f.manager.select(userId, f.settings, 'fixture-emby-server');
+  const selected = await f.manager.select(userId);
   worker.mockResolvedValue([]);
   vi.useFakeTimers();
   await f.manager.items(selected, userId, 'complete');
@@ -1088,7 +978,7 @@ it('handles idle cleanup rejection without an unhandled promise or further plain
 it('stop aborts externally signaled workers, waits for them to drain and removes all decrypted data', async () => {
   const f = await fixture();
   await f.complete();
-  const selected = await f.manager.select(userId, f.settings, 'fixture-emby-server');
+  const selected = await f.manager.select(userId);
   let workerStarted = false;
   let drained = false;
   worker.mockImplementation(
@@ -1123,7 +1013,7 @@ it('stop aborts externally signaled workers, waits for them to drain and removes
 it('blocks new reads while clear awaits idle cache removal and rejects a stale selected generation afterward', async () => {
   const f = await fixture();
   await f.complete();
-  const selected = await f.manager.select(userId, f.settings, 'fixture-emby-server');
+  const selected = await f.manager.select(userId);
   worker.mockResolvedValue([]);
   await f.manager.items(selected, userId, 'complete');
   const internal = f.manager as unknown as { removeDatabase(id: string): Promise<void> };
@@ -1141,25 +1031,21 @@ it('blocks new reads while clear awaits idle cache removal and rejects a stale s
   const clearing = f.manager.clear();
   await vi.waitFor(() => expect(removing).toBe(true));
   await expect(f.manager.items(selected, userId, 'complete')).rejects.toThrow('unavailable');
-  await expect(
-    f.manager.select(userId, f.settings, 'fixture-emby-server', selected.id),
-  ).rejects.toThrow('cleared or stopped');
+  await expect(f.manager.select(userId, selected.id)).rejects.toThrow('cleared or stopped');
   await expect(f.manager.refresh()).rejects.toThrow('changes are in progress');
   release();
   expect(await clearing).toMatchObject({ snapshots: 0 });
   await expect(f.manager.items(selected, userId, 'complete')).rejects.toThrow(
     'Review a new preview',
   );
-  await expect(
-    f.manager.select(userId, f.settings, 'fixture-emby-server', selected.id),
-  ).rejects.toThrow('No completed');
+  await expect(f.manager.select(userId, selected.id)).rejects.toThrow('No completed');
   expect(worker).toHaveBeenCalledOnce();
 });
 
 it('cancels decryption during stop and cleans its partial plaintext before resolving shutdown', async () => {
   const f = await fixture();
   await f.complete();
-  const selected = await f.manager.select(userId, f.settings, 'fixture-emby-server');
+  const selected = await f.manager.select(userId);
   const decrypt = snapshotFiles.decryptDatabase;
   let entered = false;
   let release!: () => void;
@@ -1193,9 +1079,9 @@ it('does not report a completed capture when its authenticated manifest has no m
   const capture = await f.complete();
   await rm(join(f.shared, `${capture.id}.db.enc`));
   expect(await f.manager.status()).toMatchObject({ snapshots: 0, records: [] });
-  await expect(
-    f.manager.select(userId, f.settings, 'fixture-emby-server', capture.id),
-  ).rejects.toThrow('missing, corrupt or unsupported');
+  await expect(f.manager.select(userId, capture.id)).rejects.toThrow(
+    'missing, corrupt or unsupported',
+  );
   expect(worker).not.toHaveBeenCalled();
 });
 
@@ -1220,19 +1106,9 @@ it('does not enqueue a helper request after shutdown interrupts source identity 
   expect(f.client.close).toHaveBeenCalledOnce();
 });
 
-it('keeps daily capture off until enabled and only catches up within one hour of the configured time', async () => {
-  vi.setSystemTime(new Date('2026-10-08T03:45:00Z'));
-  const f = await fixture();
-  await f.tick();
-  expect(f.factory).not.toHaveBeenCalled();
-  const config = (await f.manager.status()).config;
-  await f.manager.configure({
-    ...config,
-    enabled: true,
-    hour: 3,
-    minute: 15,
-    expected_revision: config.revision,
-  });
+it('only catches up within one hour of the configured time', async () => {
+  vi.setSystemTime(new Date('2026-10-08T04:45:00Z'));
+  const f = await fixture({ at: { hour: 3, minute: 15 } });
   vi.setSystemTime(new Date('2026-10-09T03:14:00Z'));
   await f.heartbeat();
   await f.tick();
@@ -1250,67 +1126,38 @@ it('keeps daily capture off until enabled and only catches up within one hour of
 
 it('restores the named-zone schedule and last daily attempt across a manager restart', async () => {
   vi.setSystemTime(new Date('2026-01-15T08:30:00Z')); // 03:30 America/New_York.
-  const f = await fixture();
-  const config = (await f.manager.status()).config;
-  const saved = await f.manager.configure({
-    ...config,
-    enabled: true,
-    hour: 3,
-    minute: 15,
-    time_zone: 'America/New_York',
-    expected_revision: config.revision,
-  });
+  vi.stubEnv('TZ', 'America/New_York');
+  const f = await fixture({ at: { hour: 3, minute: 15 } });
+  expect((await f.manager.status()).last_outcome).toBe('failed');
+  // The first start found no helper. The next night is a new one.
+  vi.setSystemTime(new Date('2026-01-16T08:30:00Z'));
+  await f.heartbeat();
   await f.tick();
   expect(f.factory).toHaveBeenCalledOnce();
   await f.finish(await f.pendingRequest());
-  vi.setSystemTime(new Date('2026-01-15T08:40:00Z'));
+  vi.setSystemTime(new Date('2026-01-16T08:40:00Z'));
   await f.heartbeat();
   await f.restart();
-  expect((await f.manager.status()).config).toEqual(saved.config);
   expect(f.factory).toHaveBeenCalledOnce();
   await f.tick();
   expect(f.factory).toHaveBeenCalledOnce();
-  vi.setSystemTime(new Date('2026-01-16T08:14:00Z'));
+  vi.setSystemTime(new Date('2026-01-17T08:14:00Z'));
   await f.heartbeat();
   await f.tick();
   expect(f.factory).toHaveBeenCalledOnce();
-  vi.setSystemTime(new Date('2026-01-16T08:15:00Z'));
+  vi.setSystemTime(new Date('2026-01-17T08:15:00Z'));
   await f.heartbeat();
   await f.tick();
   expect(f.factory).toHaveBeenCalledTimes(2);
-  expect(await f.pendingRequest()).toMatchObject({ requested_at: '2026-01-16T08:15:00.000Z' });
-});
-
-it('uses the file-copy method for daily scheduled captures without repeating the daily attempt', async () => {
-  vi.setSystemTime(new Date('2026-10-09T03:30:00Z'));
-  const f = await fixture();
-  await f.heartbeat(new Date().toISOString(), FIXTURE_EMBY_VERSION, 'file_copy');
-  const config = (await f.manager.status()).config;
-  await f.manager.configure({ ...config, enabled: true, expected_revision: config.revision });
-  await f.tick();
-  const request = await f.pendingRequest();
-  expect(request.capture_method).toBe('file_copy');
-  await f.finish(request);
-  await f.tick();
-  expect(f.factory).toHaveBeenCalledOnce();
-  expect(await f.manager.status()).toMatchObject({
-    capture_method: 'file_copy',
-    records: [{ source_type: 'file_copy' }],
-  });
+  expect(await f.pendingRequest()).toMatchObject({ requested_at: '2026-01-17T08:15:00.000Z' });
 });
 
 it('does not capture twice when daylight saving repeats the scheduled local wall-clock time', async () => {
+  vi.stubEnv('TZ', 'America/New_York');
+  vi.setSystemTime(new Date('2026-11-01T04:00:00Z'));
+  const f = await fixture({ at: { hour: 1, minute: 30 } });
   vi.setSystemTime(new Date('2026-11-01T05:30:00Z')); // First 01:30, still EDT.
-  const f = await fixture();
-  const config = (await f.manager.status()).config;
-  await f.manager.configure({
-    ...config,
-    enabled: true,
-    hour: 1,
-    minute: 30,
-    time_zone: 'America/New_York',
-    expected_revision: config.revision,
-  });
+  await f.heartbeat();
   await f.tick();
   expect(f.factory).toHaveBeenCalledOnce();
   await f.finish(await f.pendingRequest());
@@ -1328,15 +1175,7 @@ it('does not capture twice when daylight saving repeats the scheduled local wall
 
 it('catches up a late-night schedule after midnight once across restart and permits the next night', async () => {
   vi.setSystemTime(new Date('2026-10-08T22:00:00Z'));
-  const f = await fixture();
-  const config = (await f.manager.status()).config;
-  await f.manager.configure({
-    ...config,
-    enabled: true,
-    hour: 23,
-    minute: 30,
-    expected_revision: config.revision,
-  });
+  const f = await fixture({ at: { hour: 23, minute: 30 } });
   await f.tick();
   expect(f.factory).not.toHaveBeenCalled();
   vi.setSystemTime(new Date('2026-10-09T00:10:00Z'));
@@ -1360,7 +1199,7 @@ it('catches up a late-night schedule after midnight once across restart and perm
 
 it('owns the shared helper throughout asynchronous identity lookup and releases it only after completion', async () => {
   const imports = new ImportCoordinator();
-  const f = await fixture(false, imports);
+  const f = await fixture({ imports });
   await f.heartbeat();
   let release!: (value: { Id: string; Version: string }) => void;
   let entered!: () => void;
@@ -1389,13 +1228,8 @@ it('owns the shared helper throughout asynchronous identity lookup and releases 
 it('records a failed scheduled start once and retains its schedule/outcome through restart', async () => {
   vi.setSystemTime(new Date('2026-10-09T02:00:00Z'));
   const imports = new ImportCoordinator();
-  const f = await fixture(false, imports);
-  const config = (await f.manager.status()).config;
-  const saved = await f.manager.configure({
-    ...config,
-    enabled: true,
-    expected_revision: config.revision,
-  });
+  const f = await fixture({ imports, at: { hour: 3, minute: 0 } });
+  await rm(join(f.shared, 'helper.status'));
   vi.setSystemTime(new Date('2026-10-09T03:20:00Z'));
   await f.tick();
   expect(await f.manager.status()).toMatchObject({
@@ -1409,19 +1243,12 @@ it('records a failed scheduled start once and retains its schedule/outcome throu
   await f.restart();
   await f.tick();
   expect(f.factory).not.toHaveBeenCalled();
-  expect((await f.manager.status()).config).toEqual(saved.config);
 });
 
 it('reports interrupted source preparation across restart without adopting or replaying any work', async () => {
   const f = await fixture();
   const good = await f.complete();
-  const row = f.store.db.prepare('SELECT encrypted FROM source_snapshot_state WHERE id=1').get()!;
-  const state = f.store.decrypt<Record<string, unknown>>(row.encrypted as Uint8Array);
-  state.last_outcome = 'running';
-  state.last_finished_at = null;
-  f.store.db
-    .prepare('UPDATE source_snapshot_state SET encrypted=? WHERE id=1')
-    .run(f.store.encrypt(state));
+  f.state.save({ ...f.state.saved(), last_outcome: 'running', last_finished_at: null });
   await f.restart();
   expect(await f.manager.status()).toMatchObject({
     running: false,
@@ -1433,13 +1260,7 @@ it('reports interrupted source preparation across restart without adopting or re
 
 it('treats a manual capture spanning its scheduled occurrence as the one daily attempt', async () => {
   vi.setSystemTime(new Date('2026-10-09T02:00:00Z'));
-  const f = await fixture();
-  const config = (await f.manager.status()).config;
-  const saved = await f.manager.configure({
-    ...config,
-    enabled: true,
-    expected_revision: config.revision,
-  });
+  const f = await fixture({ at: { hour: 3, minute: 0 } });
   vi.setSystemTime(new Date('2026-10-09T02:59:00Z'));
   const request = await f.request();
   vi.setSystemTime(new Date('2026-10-09T03:01:00Z'));
@@ -1447,22 +1268,13 @@ it('treats a manual capture spanning its scheduled occurrence as the one daily a
   await f.finish(request);
   await f.tick();
   expect(f.factory).toHaveBeenCalledOnce();
-  expect((await f.manager.status()).config).toEqual(saved.config);
   expect((await f.manager.status()).next_run_at).toBe('2026-10-10T03:00:00.000Z');
 });
 
 it('skips a nonexistent spring-forward wall-clock time in the actual scheduler', async () => {
   vi.setSystemTime(new Date('2026-03-08T05:00:00Z'));
-  const f = await fixture();
-  const config = (await f.manager.status()).config;
-  await f.manager.configure({
-    ...config,
-    enabled: true,
-    hour: 2,
-    minute: 30,
-    time_zone: 'America/New_York',
-    expected_revision: config.revision,
-  });
+  vi.stubEnv('TZ', 'America/New_York');
+  const f = await fixture({ at: { hour: 2, minute: 30 } });
   vi.setSystemTime(new Date('2026-03-08T07:00:00Z'));
   await f.heartbeat();
   await f.tick();
@@ -1486,7 +1298,7 @@ it('accepts legacy helper envelopes without checking their advertised Emby versi
     plugin_version: '1.8.7.0',
   });
   await f.restart();
-  const selected = await f.manager.select(userId, f.settings, 'fixture-emby-server', result.id);
+  const selected = await f.manager.select(userId, result.id);
   expect(selected.metadata.source_server_version).toBe('4.10.2.0');
   expect(selected.metadata.schema).toBe('emby-4.10.1.0');
 });
@@ -1519,27 +1331,28 @@ it('imports by schema and reuses the exact same server backup across Emby upgrad
   );
   const capture = await importAtVersion('4.10.3.0');
   await f.restart();
-  const observation = { id: serverId, version: '5.0.0.0', observed_at: Date.now() };
-  expect(await f.manager.status(observation)).toMatchObject({
+  expect(await f.manager.status()).toMatchObject({
     usable: true,
     records: [{ id: capture.id, source_server_version: '4.10.2.0', plugin_version: '1.8.8.0' }],
   });
-  expect((await f.manager.select(userId, f.settings, serverId, capture.id)).id).toBe(capture.id);
+  expect((await f.manager.select(userId, capture.id)).id).toBe(capture.id);
   const newerAttempt = await importAtVersion('5.0.0.0');
-  expect((await f.manager.status(observation)).records.map(({ id }) => id)).toEqual([capture.id]);
+  expect((await f.manager.status()).records.map(({ id }) => id)).toEqual([capture.id]);
   await expect(stat(join(f.shared, `${newerAttempt.id}.db.enc`))).rejects.toMatchObject({
     code: 'ENOENT',
   });
   await importAtVersion('5.0.0.0', { schema: 'unsupported-projection' });
-  expect(await f.manager.status(observation)).toMatchObject({
+  expect(await f.manager.status()).toMatchObject({
     snapshots: 1,
     records: [{ id: capture.id }],
     last_outcome: 'failed',
   });
-  expect((await f.manager.status({ ...observation, id: 'replacement' })).usable).toBe(false);
-  await expect(f.manager.select(userId, f.settings, 'replacement', capture.id)).rejects.toThrow(
-    'different Emby connection',
-  );
+  f.world.connection = {
+    ...f.world.connection!,
+    server_id: 'replacement' as ServerId<'emby'>,
+  };
+  expect((await f.manager.status()).usable).toBe(false);
+  await expect(f.manager.select(userId, capture.id)).rejects.toThrow('different Emby connection');
 });
 
 it.each([
@@ -1560,7 +1373,7 @@ it('retains plugin history with absent or malformed release provenance across a 
     plugin_version: '../invalid-plugin-label',
   });
   await f.restart();
-  const selected = await f.manager.select(userId, f.settings, 'fixture-emby-server', capture.id);
+  const selected = await f.manager.select(userId, capture.id);
   expect(selected.metadata).not.toHaveProperty('source_server_version');
   expect(selected.metadata).not.toHaveProperty('plugin_version');
   expect(selected.metadata.backup_created_at).toBe(capture.backup_created_at);
@@ -1571,12 +1384,7 @@ it.each([undefined, '4.10.2.0', { private: 'fixture' }, '../private-fixture', '4
   async (version) => {
     const f = await fixture();
     const result = await f.complete();
-    expect(
-      await f.manager.status({
-        id: 'fixture-emby-server',
-        observed_at: Date.now(),
-      }),
-    ).toMatchObject({ usable: true });
+    expect(await f.manager.status()).toMatchObject({ usable: true });
     f.client.systemInfo.mockResolvedValueOnce({ Id: 'fixture-emby-server', Version: version });
     const request = await f.request();
     const provenance = version === '4.10.2.0' ? version : undefined;
@@ -1587,7 +1395,7 @@ it.each([undefined, '4.10.2.0', { private: 'fixture' }, '../private-fixture', '4
     const captured = await f.finish(request, {
       binding: { ...request.binding, version: observedVersion },
     });
-    const selected = await f.manager.select(userId, f.settings, 'fixture-emby-server', captured.id);
+    const selected = await f.manager.select(userId, captured.id);
     expect(selected.metadata.source_server_version).toBe(provenance ? observedVersion : undefined);
     expect((await f.manager.status()).records.map((record) => record.id)).toEqual([
       captured.id,
@@ -1596,39 +1404,204 @@ it.each([undefined, '4.10.2.0', { private: 'fixture' }, '../private-fixture', '4
   },
 );
 
-it('recovers authenticated Emby identity from a retained capture before accepting a replacement at the same address', async () => {
+it('refuses another server at the same address and keeps the saved file', async () => {
   const f = await fixture();
-  await f.complete();
-  f.store.db.prepare("DELETE FROM media_server_identities WHERE kind='emby'").run();
-  await f.restart();
-  expect(f.store.serverIdentity('emby')?.id).toBe('fixture-emby-server');
+  const good = await f.complete();
   f.client.systemInfo.mockResolvedValue({ Id: 'replacement' });
-  await expect(f.manager.refresh()).rejects.toThrow(/Emby server changed/);
-  expect((await f.manager.status()).records).toHaveLength(1);
+  await f.heartbeat();
+  expect(await f.manager.run()).toEqual({
+    ok: false,
+    refusal: { code: 'wrong_server', facts: { server: 'emby' } },
+  });
+  // The night records it, a refused try by hand does not.
+  expect((await f.manager.status()).last_code).toBeNull();
+  await expect(f.manager.refresh()).rejects.toMatchObject({ refusal: { code: 'wrong_server' } });
+  await f.restart();
+  expect(await f.manager.status()).toMatchObject({
+    records: [{ id: good.id }],
+    last_code: 'wrong_server',
+  });
+  expect((await readdir(f.shared)).filter((name) => name.endsWith('.request'))).toEqual([]);
 });
 
-it('keeps startup available but rejects both Emby identities when a retained capture conflicts with a legacy owner', async () => {
-  const f = await fixture();
-  await f.complete();
-  f.store.db.prepare("DELETE FROM media_server_identities WHERE kind='emby'").run();
-  new MediaOwnerships(f.store).save(
-    [
-      {
-        kind: 'emby',
-        server_id: 'legacy-owner-server',
-        account_id: userId,
-        username: 'fixture-user',
-        slot: 1,
-        discord_user_id: '111111',
-      },
-    ],
-    f.settings,
-  );
-  await f.restart();
-  expect(f.store.serverIdentity('emby')).toBeNull();
-  for (const id of ['fixture-emby-server', 'legacy-owner-server'])
-    expect(() => f.store.assertMediaIdentity('emby', f.settings, id)).toThrow(
-      /Emby server changed/,
+describe('what the rest of the app asks of the Emby file', () => {
+  const account = userId as ServerAccountId<'emby'>;
+  it('names the reason when there is no file to use', async () => {
+    const f = await fixture();
+    await rm(join(f.shared, 'helper.status'));
+    const no = (reason: string, last_good_at: string | null = null) => ({
+      ready: false,
+      reason,
+      last_good_at,
+    });
+    expect(await f.manager.ready()).toEqual(no('helper_missing'));
+    await f.heartbeat();
+    expect(await f.manager.ready()).toEqual(no('no_file'));
+    await f.complete({ ok: false, error: 'Synthetic failure.' });
+    expect(await f.manager.ready()).toEqual(no('file_unreadable'));
+    const capture = await f.complete();
+    const made_at = capture.backup_created_at!;
+    expect(await f.manager.ready()).toEqual({
+      ready: true,
+      id: capture.id,
+      fingerprint: capture.backup_fingerprint,
+      made_at,
+      import_began_at: capture.requested_at,
+    });
+    // A good file can be read without the helper.
+    await rm(join(f.shared, 'helper.status'));
+    expect(await f.manager.ready()).toMatchObject({ ready: true, id: capture.id });
+    const linked = f.world.connection!;
+    f.world.connection = { ...linked, server_id: 'other' as ServerId<'emby'> };
+    expect(await f.manager.ready()).toEqual(no('wrong_server', made_at));
+    f.world.connection = null;
+    expect(await f.manager.ready()).toEqual(no('no_file', made_at));
+    f.world.connection = linked;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 49 * 60 * 60_000);
+    expect(await f.manager.ready()).toEqual(no('file_too_old', made_at));
+    clock.mockRestore();
+    await rm(join(f.shared, `${capture.id}.db.enc`));
+    expect(await f.manager.ready()).toEqual(no('file_unreadable', made_at));
+  });
+  it('says when the shared folder cannot be used, and goes on when it can', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'jellyport-snapshot-manager-'));
+    const shared = join(directory, 'snapshots');
+    await writeFile(shared, 'not a folder');
+    vi.stubEnv('JELLYPORT_SNAPSHOT_DIR', shared);
+    vi.stubEnv('TZ', 'Etc/UTC');
+    const factory = vi.fn<ClientFactory>();
+    const world = nightlyWorld<'emby'>(
+      { url: 'http://emby.test:8096', key: 'private-source-fixture-key', server_id: 'fixture' },
+      { at: farFromNow() },
     );
-  expect((await f.manager.status()).records).toHaveLength(1);
+    const manager = new SourceSnapshots(nightlyInputs(world, memoryState<EmbyHistoryState>()), {
+      clientFactory: factory,
+    });
+    resources.push({ manager, directory });
+    await manager.start();
+    expect(await manager.ready()).toMatchObject({ ready: false, reason: 'folder_missing' });
+    expect(await manager.nightly()).toMatchObject({ helper: false, folder: false });
+    expect(await manager.run()).toEqual({
+      ok: false,
+      refusal: {
+        code: 'history_not_ready',
+        facts: { reason: 'folder_missing', made_at: null },
+      },
+    });
+    expect(factory).not.toHaveBeenCalled();
+    await rm(shared);
+    await (manager as unknown as { tick(): Promise<void> }).tick();
+    expect(await manager.nightly()).toMatchObject({ helper: false, folder: true });
+  });
+  it('gives one account its history with the file and the server it is from', async () => {
+    const f = await fixture();
+    const capture = await f.complete();
+    const entries = [{ Id: 'fixture-item', UserData: { Played: true } }];
+    worker.mockResolvedValueOnce(entries);
+    expect(await f.manager.history(capture.id as FileId, account)).toEqual({
+      ok: true,
+      value: {
+        file: capture.id,
+        made_at: capture.backup_created_at,
+        from: { server_id: 'fixture-emby-server', account_id: userId },
+        entries,
+      },
+    });
+    expect(worker.mock.calls[0][0]).toMatchObject({ scope: 'played_favorites' });
+    expect(
+      await f.manager.history(capture.id as FileId, otherUserId as ServerAccountId<'emby'>),
+    ).toEqual({
+      ok: false,
+      refusal: {
+        code: 'history_not_ready',
+        facts: { reason: 'account_not_in_file', made_at: capture.backup_created_at },
+      },
+    });
+    worker.mockRejectedValueOnce(new Error('synthetic-private-diagnostic'));
+    expect(await f.manager.history(capture.id as FileId, account)).toMatchObject({
+      ok: false,
+      refusal: { code: 'history_not_ready', facts: { reason: 'file_unreadable' } },
+    });
+    expect(await f.manager.history(randomUUID() as FileId, account)).toMatchObject({
+      ok: false,
+      refusal: { facts: { reason: 'no_file' } },
+    });
+  });
+  it('proves the account and the server with the file, not with what was asked or linked', async () => {
+    const f = await fixture();
+    const capture = await f.complete();
+    const spelled = `${userId.slice(0, 8)}-${userId.slice(8)}`.toUpperCase();
+    worker.mockImplementationOnce(async () => {
+      // The owner links another server while the file is being read.
+      f.world.connection = {
+        ...f.world.connection!,
+        server_id: 'another-emby-server' as ServerId<'emby'>,
+      };
+      return [];
+    });
+    expect(
+      await f.manager.history(capture.id as FileId, spelled as ServerAccountId<'emby'>),
+    ).toMatchObject({
+      ok: true,
+      value: { from: { server_id: 'fixture-emby-server', account_id: userId } },
+    });
+  });
+  it('knows every file it has seen, also an old one and one that is gone', async () => {
+    const f = await fixture();
+    const first = await f.complete();
+    const stale = await f.complete({
+      backup_created_at: new Date(Date.now() - 49 * 60 * 60_000).toISOString(),
+    });
+    expect(await f.manager.status()).toMatchObject({ snapshots: 1, last_code: 'file_too_old' });
+    const second = await f.complete();
+    const third = await f.complete();
+    await f.complete({ backup_fingerprint: third.backup_fingerprint });
+    expect((await f.manager.status()).records).toHaveLength(2);
+    await f.restart();
+    expect([...f.manager.known()].sort()).toEqual(
+      [first, stale, second, third].map((capture) => capture.backup_fingerprint!).sort(),
+    );
+  });
+  it('answers a failed run with a code and never with the text of the error', async () => {
+    const f = await fixture();
+    for (const [error, code] of [
+      [new MediaError('synthetic-private-diagnostic', 401), 'media_refused'],
+      [new MediaError('synthetic-private-diagnostic', 502), 'media_offline'],
+      [new MediaError('synthetic-private-diagnostic'), 'media_offline'],
+    ] as const) {
+      f.client.systemInfo.mockRejectedValueOnce(error);
+      expect(await f.manager.run()).toEqual({
+        ok: false,
+        refusal: { code, facts: { server: 'emby' } },
+      });
+      // The answer was given; the status keeps the result of the last run, and there was none.
+      expect((await f.manager.nightly()).emby_history).toMatchObject({
+        code: null,
+        running: false,
+      });
+      f.client.systemInfo.mockRejectedValueOnce(error);
+      await expect(f.manager.refresh()).rejects.toBe(error);
+      expect((await f.manager.nightly()).emby_history).toMatchObject({ code, running: false });
+      f.state.save({ ...f.state.saved(), last_code: null });
+      await f.restart();
+      expect(JSON.stringify(f.state.saved())).not.toContain('synthetic-private');
+    }
+    f.client.systemInfo.mockRejectedValueOnce(new Error('synthetic-private-diagnostic'));
+    expect(await f.manager.run()).toEqual({
+      ok: false,
+      refusal: { code: 'unexpected', facts: {} },
+    });
+    expect(await f.manager.run()).toEqual({ ok: true, value: undefined });
+    expect(await f.manager.run()).toEqual({
+      ok: false,
+      refusal: { code: 'busy', facts: { work_id: null } },
+    });
+    await expect(f.manager.refresh()).rejects.toBeInstanceOf(NightlyError);
+    const capture = await f.finish(await f.pendingRequest());
+    expect((await f.manager.nightly()).emby_history).toMatchObject({
+      code: null,
+      running: false,
+      last_good_at: capture.backup_created_at,
+    });
+  });
 });

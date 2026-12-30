@@ -46,7 +46,7 @@ import type {
 import type { SharedCode, WorkCode } from './http/codes.js';
 import { MediaError } from './errors.js';
 import { nameKey } from './identity.js';
-import { validName } from './names.js';
+import { plainId, validName } from './names.js';
 import type { MediaWorkload } from './media-workload.js';
 import {
   isObject,
@@ -105,6 +105,8 @@ class StoppedMark extends MediaError {
  */
 const BETWEEN_LISTS_MS = 60_000;
 const AFTER_SENDING_MS = 5 * 60_000;
+/** The public information of a server is a few hundred bytes. */
+const PUBLIC_INFO_BYTES = 64 * 1024;
 /** Marks between two checks of the account (4.1, 7). */
 const MARKS_PER_CHECK = 100;
 
@@ -125,9 +127,6 @@ const DONE: { readonly state: 'done'; readonly value: NoFacts } = { state: 'done
 
 /** The key of a step, only as text. The step itself is never copied. */
 const keyOf = (step: StepKey): string => `${step.work_id}/${step.n}/${step.attempt}`;
-
-/** Jellyfin writes one ID with and without dashes. Used only where "the same" protects more. */
-const plainId = (id: string): string => id.replaceAll('-', '').toLowerCase();
 
 const idKey = (server_id: ServerId, id: string): string => `${server_id}/${plainId(id)}`;
 const makeKey = ({ server_id, name }: StepTargets['make_account']): string =>
@@ -281,6 +280,8 @@ interface Link<S extends MediaServer = MediaServer> {
   readonly server: S;
   readonly server_id: ServerId<S>;
   readonly client: MediaAPI;
+  /** What the client sends with, for the one request that must not carry its key. */
+  readonly transport: FetchTransport;
   readonly seen: {
     /** The HTTP status of the last read that failed. */
     status: number | undefined;
@@ -294,6 +295,11 @@ interface Link<S extends MediaServer = MediaServer> {
   /** Called directly before a write goes out. If it throws, nothing goes out. */
   goes_out: (() => void) | null;
 }
+
+type Found<S extends MediaServer> = Result<
+  ServerId<S>,
+  'media_offline' | 'media_refused' | 'unexpected' | 'wrong_server'
+>;
 
 type Address<S extends MediaServer> = Pick<Connected<S>, 'url' | 'key' | 'server_id'>;
 
@@ -366,16 +372,18 @@ class Gate implements MediaGate {
       if (signing_in) seen.sign_in = response.status;
       return response;
     };
+    const guarded = observe_only ? readOnlyTransport(transport) : transport;
     const client =
       client_factory?.(to.url, to.key, server) ??
       new MediaClient(to.url, to.key, server, {
-        transport: observe_only ? readOnlyTransport(transport) : transport,
+        transport: guarded,
         ...(timeout_ms === undefined ? {} : { timeoutMs: timeout_ms }),
         ...(server === 'emby' ? { workload } : {}),
       });
     const link: Link<S> = {
       server,
       server_id: to.server_id,
+      transport: guarded,
       client: observe_only ? readOnlyClient(client) : client,
       seen,
       goes_out: null,
@@ -420,6 +428,7 @@ class Gate implements MediaGate {
   ): Promise<Result<T, 'media_offline' | 'media_refused' | 'unexpected'>> {
     try {
       this.lifetime.signal.throwIfAborted();
+      link.seen.answered = false; // A client from a factory does not say so itself.
       return yes(await read(link.client));
     } catch (error) {
       const status = error instanceof MediaError ? error.statusCode : undefined;
@@ -526,18 +535,62 @@ class Gate implements MediaGate {
     server: S,
     url: PlainText,
     key: Secret,
-  ): Promise<Result<ServerId<S>, 'media_offline' | 'media_refused' | 'unexpected'>> {
-    type Found = Result<ServerId<S>, 'media_offline' | 'media_refused' | 'unexpected'>;
-    // The ID is what is asked for, so nothing is compared with it here.
+    expected: ServerId<S> | null = null,
+  ): Promise<Found<S>> {
+    // The ID is what is asked for, so the link itself has none to compare with.
     const to: Address<S> = { url, key, server_id: '' as ServerId<S> };
-    return this.at<S, Found>(server, to, no, async (link) => {
-      const info = await this.read(link, (client) => client.systemInfo());
-      if (!info.ok) return no(info.refusal);
-      const { Id } = info.value;
-      return typeof Id === 'string' && Id.trim()
-        ? yes(Id as ServerId<S>)
-        : no(refuse('unexpected'));
+    const fits = (found: Found<S>): Found<S> =>
+      found.ok && expected !== null && found.value !== expected
+        ? no(refuse('wrong_server', { server }))
+        : found;
+    return this.at<S, Found<S>>(server, to, no, async (link) => {
+      // A saved key goes only to its own server, so ask who is there before it is sent.
+      // DECISION: not for the pretend clients of the demo, which send nothing anywhere: a request
+      // from here would leave the demo. A real client is asked first, also one from a factory.
+      if (expected !== null && link.client instanceof MediaClient) {
+        const open = fits(await this.idFrom(link, () => this.publicInfo(link, url)));
+        if (!open.ok)
+          // Without a key there is none that could be refused: such an answer is nonsense.
+          return open.refusal.code === 'media_refused' ? no(refuse('unexpected')) : open;
+      }
+      return fits(await this.idFrom(link, (client) => client.systemInfo()));
     });
+  }
+
+  private async idFrom<S extends MediaServer>(
+    link: Link<S>,
+    read: (client: MediaAPI) => Promise<unknown>,
+  ): Promise<Found<S>> {
+    const info = await this.read(link, read);
+    if (!info.ok) return info;
+    const id = isObject(info.value) ? info.value.Id : undefined;
+    return typeof id === 'string' && id.trim() ? yes(id as ServerId<S>) : no(refuse('unexpected'));
+  }
+
+  /**
+   * What a server says about itself to anybody. Asked without the client, because every request of
+   * a client carries the key. A redirect is not followed. The client has already checked the address.
+   */
+  private async publicInfo(link: Link, url: PlainText): Promise<unknown> {
+    const base = new URL(url.trim()).toString().replace(/\/+$/, '');
+    const response = await link.transport(`${base}/System/Info/Public`, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: { Accept: 'application/json', 'User-Agent': 'Jellyport' },
+      signal: AbortSignal.timeout(this.options.timeout_ms ?? 30_000),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new MediaError('The public information was not given.', response.status);
+    }
+    const parts: Uint8Array[] = [];
+    let size = 0;
+    for await (const part of response.body ?? []) {
+      size += part.byteLength;
+      if (size > PUBLIC_INFO_BYTES) throw new MediaError('The public information is too large.');
+      parts.push(part);
+    }
+    return JSON.parse(Buffer.concat(parts).toString('utf8')) as unknown;
   }
 
   async accounts<S extends MediaServer>(server: S): Promise<AccountList<S>> {

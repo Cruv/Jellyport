@@ -33,10 +33,17 @@ import {
   CatalogChangedError,
   MediaClient,
   type ClientFactory,
+  type MediaAPI,
   type MediaItem,
 } from '../server/media.js';
 import { migrateItemState, migrationDetails } from '../server/migration.js';
-import { startMediaServer, type StandIn, type StandInUser } from './fixtures/media-stand-in.js';
+import {
+  startMediaServer,
+  type Fault,
+  type StandIn,
+  type StandInRequest,
+  type StandInUser,
+} from './fixtures/media-stand-in.js';
 
 let jellyfin: StandIn;
 let emby: StandIn;
@@ -286,6 +293,109 @@ describe('reading', () => {
     expect(value(await gate.folders())).toMatchObject({
       emby: [{ Locations: ['/emby/films'] }],
       jellyfin: [{ Locations: ['/jellyfin/films'] }],
+    });
+  });
+
+  describe.each(['emby', 'jellyfin'] as const)('a saved key and the address of %s', (kind) => {
+    const KEY = 'invented-saved-key';
+    const server = () => (kind === 'emby' ? emby : jellyfin);
+    const identify = (expected?: string | null, from = gate) =>
+      from.identify(kind, server().url, secret(KEY), expected as ServerId | null | undefined);
+    const paths = () => server().requests.map(({ method, path }) => `${method} ${path}`);
+    /** Whether anything of a request, its address and headers included, holds the key. */
+    const keyed = () => server().requests.map((request) => JSON.stringify(request).includes(KEY));
+    const PUBLIC = 'GET /System/Info/Public';
+    const wrong_server = {
+      ok: false,
+      refusal: { code: 'wrong_server', facts: { server: kind } },
+    };
+
+    it('another server gets one request, without the key', async () => {
+      expect(await identify('the-saved-server')).toEqual(wrong_server);
+      expect(paths()).toEqual([PUBLIC]);
+      expect(keyed()).toEqual([false]);
+      const [{ headers, url }] = server().requests as [StandInRequest];
+      expect(url).toBe('/System/Info/Public');
+      expect(
+        Object.keys(headers).filter((name) => /auth|token|cookie|key|emby/.test(name)),
+      ).toEqual([]);
+    });
+
+    it.each([false, true])('its own server gets the key second, observe-only %s', async (only) => {
+      const from = makeGate({ observe_only: only });
+      expect(await identify(server().server_id, from)).toEqual({
+        ok: true,
+        value: server().server_id,
+      });
+      expect(paths()).toEqual([PUBLIC, 'GET /System/Info']);
+      expect(keyed()).toEqual([false, true]);
+    });
+
+    it.each([
+      ['no answer', () => 'lost', 'media_offline'],
+      ['a server that hangs', () => 'hangs', 'media_offline'],
+      ['a 500', () => 500, 'media_offline'],
+      ['a 404', () => 404, 'unexpected'],
+      ['a redirect', () => 302, 'unexpected'],
+      ['a 401', () => 401, 'unexpected'],
+      ['no ID', () => void (server().public_info = { ProductName: 'x' }), 'unexpected'],
+      ['an empty ID', () => void (server().public_info = { Id: ' ' }), 'unexpected'],
+      ['an ID that is no text', () => void (server().public_info = { Id: 7 }), 'unexpected'],
+      ['no object', () => void (server().public_info = ['x']), 'unexpected'],
+      [
+        'far too much',
+        () => void (server().public_info = { Id: server().server_id, x: 'x'.repeat(100_000) }),
+        'unexpected',
+      ],
+    ] as [string, () => Fault, string][])('%s keeps the key here', async (_, before, code) => {
+      server().before = before;
+      const from = makeGate({ timeout_ms: 150 });
+      expect(await identify(server().server_id, from)).toMatchObject({
+        ok: false,
+        refusal: { code },
+      });
+      expect(paths()).toEqual([PUBLIC]);
+      expect(keyed()).toEqual([false]);
+    });
+
+    it('the ID of the answer with the key has to fit too', async () => {
+      const expected = server().server_id;
+      server().public_info = { Id: expected };
+      server().server_id = 'other';
+      expect(await identify(expected)).toEqual(wrong_server);
+      expect(paths()).toEqual([PUBLIC, 'GET /System/Info']);
+    });
+
+    it.each([undefined, null])('with %s expected the key goes at once, as before', async (none) => {
+      expect(await identify(none)).toEqual({ ok: true, value: server().server_id });
+      expect(paths()).toEqual(['GET /System/Info']);
+    });
+
+    it.each([false, true])('a real client from a factory too, observe-only %s', async (only) => {
+      const from = makeGate({
+        observe_only: only,
+        client_factory: (url, key, as) => new MediaClient(url, key, as),
+      });
+      expect(await identify('the-saved-server', from)).toEqual(wrong_server);
+      expect(keyed()).toEqual([false]);
+      expect(await identify(server().server_id, from)).toMatchObject({ ok: true });
+      expect(keyed()).toEqual([false, false, true]);
+      // The server goes away between the two reads.
+      server().before = ({ path }) => (path === '/System/Info' ? 'lost' : undefined);
+      expect(await identify(server().server_id, from)).toMatchObject({
+        refusal: { code: 'media_offline' },
+      });
+    });
+
+    it('a pretend client of the demo asks nothing by itself, but its answer has to fit', async () => {
+      const id = server().server_id;
+      const from = makeGate({
+        client_factory: () =>
+          ({ systemInfo: async () => ({ Id: id }), close: async () => {} }) as unknown as MediaAPI,
+      });
+      expect(await identify(id, from)).toEqual({ ok: true, value: id });
+      expect(await identify('the-saved-server', from)).toEqual(wrong_server);
+      expect(paths()).toEqual([]);
     });
   });
 

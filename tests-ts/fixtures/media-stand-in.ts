@@ -3,7 +3,12 @@
 // out of the answer, an access schedule gets a new row number at every write, and booleans of the
 // home screen come back in title case. Every request is kept. Invented values only.
 import { randomUUID } from 'node:crypto';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import {
+  createServer,
+  type IncomingHttpHeaders,
+  type IncomingMessage,
+  type ServerResponse,
+} from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { JsonObject, MediaItem } from '../../server/media.js';
 
@@ -19,6 +24,9 @@ export interface StandInRequest {
   path: string;
   /** `userId` of the query, for the home screen and the marks. */
   user: string | null;
+  /** Address with query, and headers, as they came. */
+  url: string;
+  headers: IncomingHttpHeaders;
   body: unknown;
   /** The status that was answered, or null if the connection was cut. */
   status: number | null;
@@ -90,6 +98,8 @@ export async function startMediaServer(kind: 'emby' | 'jellyfin', server_id = ra
     contract: partialMarks as unknown,
     /** Runs before a request is handled: changes the world, and may name a fault. */
     before: (_request: StandInRequest): Fault | Promise<Fault> => undefined,
+    /** What the server says about itself to anybody. Undefined: the same ID as with a key. */
+    public_info: undefined as unknown,
     /** Jellyfin names its server on every account. False: this one does not. */
     names_server: true,
     /** What a stored policy looks like when it is read. */
@@ -154,6 +164,8 @@ export async function startMediaServer(kind: 'emby' | 'jellyfin', server_id = ra
     { method, path, user: userId, body }: StandInRequest,
   ): [number, unknown?] {
     const given = (body ?? {}) as JsonObject;
+    if (path === '/System/Info/Public' && world.public_info !== undefined)
+      return [200, world.public_info];
     if (path === '/System/Info' || path === '/System/Info/Public')
       return [200, { Id: world.server_id, ProductName: 'Jellyfin Server' }];
     if (path === '/Library/VirtualFolders')
@@ -242,6 +254,8 @@ export async function startMediaServer(kind: 'emby' | 'jellyfin', server_id = ra
       method: request.method!,
       path: decodeURIComponent(url.pathname),
       user: url.searchParams.get('userId'),
+      url: request.url!,
+      headers: request.headers,
       body: text ? JSON.parse(text) : null,
       status: null,
     };

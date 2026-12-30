@@ -5,3 +5,6 @@
  */
 export const validName = (name: string): boolean =>
   name !== '' && name === name.trim() && [...name].length <= 64 && !/[\p{Cc}\\/<>]/u.test(name);
+
+/** Jellyfin writes one ID with and without dashes. Used only where "the same" protects more. */
+export const plainId = (id: string): string => id.replaceAll('-', '').toLowerCase();

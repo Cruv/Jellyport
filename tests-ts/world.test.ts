@@ -9,11 +9,11 @@ import http from 'node:http';
 import https from 'node:https';
 import * as netNames from 'node:net';
 import net from 'node:net';
-import { createRequire } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client, Events, GatewayIntentBits } from 'discord.js';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readSnapshotHistory } from '../server/emby-snapshot-reader.js';
 import { importJellyfinBackupCatalog } from '../server/jellyfin-backup-reader.js';
 import {
@@ -33,6 +33,83 @@ import {
   type WorldOptions,
 } from './fixtures/world.js';
 
+/**
+ * Lies under the guard in every test of this file: what the guard calls when it lets something
+ * through. It passes on what is for 127.0.0.1 and writes down everything else without doing it. So
+ * when somebody weakens the guard, the tests fail and still nothing leaves this machine. It shares no
+ * code with the guard, or one mistake could open both.
+ */
+function layStub() {
+  const record: string[] = [];
+  const undo: (() => void)[] = [];
+  const put = (target: object, name: string, make: (real: Function) => Function) => {
+    const old = Object.getOwnPropertyDescriptor(target, name)!;
+    Object.defineProperty(target, name, { ...old, value: make(old.value as Function) });
+    undo.push(() => Object.defineProperty(target, name, old));
+  };
+  const stopped = (what: string) => {
+    record.push(what);
+    return new Error('Only the stub under the guard stopped this.');
+  };
+  put(
+    net.Socket.prototype,
+    'connect',
+    (real) =>
+      function (this: net.Socket, ...args: unknown[]) {
+        const [first, second] = (Array.isArray(args[0]) ? args[0] : args) as unknown[];
+        const { host, path } =
+          typeof first === 'object' && first !== null
+            ? (first as { host?: unknown; path?: unknown })
+            : { host: second, path: Number.isNaN(Number(first)) ? first : undefined };
+        // A pipe is on this machine: the tools that run the tests may use one.
+        if (path || host === '127.0.0.1') return real.apply(this, args);
+        const error = stopped(`connection ${String(host)}`);
+        setImmediate(() => this.destroy(error));
+        return this;
+      },
+  );
+  for (const name of ['send', 'connect'])
+    put(dgram.Socket.prototype, name, () => (...args: unknown[]) => {
+      throw stopped(`datagram ${String(args.find((arg, n) => n > 0 && typeof arg === 'string'))}`);
+    });
+  for (const target of [
+    dns,
+    dns.promises,
+    dns.Resolver.prototype,
+    dns.promises.Resolver.prototype,
+  ]) {
+    const promised = target === dns.promises || target === dns.promises.Resolver.prototype;
+    for (const name of Object.getOwnPropertyNames(target)) {
+      if (!/^(?:lookup|resolve|reverse)/.test(name)) continue;
+      put(
+        target,
+        name,
+        (real) =>
+          function (this: unknown, ...args: unknown[]) {
+            // Every server that listens hands its address over here. It is no name.
+            if (name === 'lookup' && args[0] === '127.0.0.1') return real.apply(this, args);
+            const error = stopped(`name ${String(args[0])}`);
+            if (promised) return Promise.reject(error);
+            process.nextTick(args.at(-1) as () => void, error);
+            return undefined;
+          },
+      );
+    }
+  }
+  syncBuiltinESMExports();
+  return {
+    record,
+    remove() {
+      for (const step of undo.reverse()) step();
+      syncBuiltinESMExports();
+    },
+  };
+}
+let stub: ReturnType<typeof layStub>;
+beforeEach(() => {
+  stub = layStub();
+});
+
 let world: World | undefined;
 const clients: MediaAPI[] = [];
 async function start(options: WorldOptions = {}) {
@@ -51,6 +128,8 @@ afterEach(async () => {
   left?.takeWrites();
   left?.takeOutside();
   await left?.close().catch(() => {}); // The test itself has seen this result.
+  stub.remove();
+  expect(stub.record, 'What the guard let through').toEqual([]);
 });
 /** Everything of these modules that a world could change, reached as a property and by name. */
 const network = () =>
@@ -1172,42 +1251,52 @@ describe('the nightly files', () => {
 describe('an address outside this machine', () => {
   it('is refused on every way out, and written down', async () => {
     const w = await start();
-    // Numbers from the ranges for documentation: nobody has them, should a guard ever fail.
     const failed = (emitter: NodeJS.EventEmitter) =>
-      new Promise<string>((resolve) =>
-        emitter.once('error', (error: Error) => resolve(error.message)),
-      );
-    const says = 'refuses every address outside this machine';
-    await expect(fetch('http://media.example.test/')).rejects.toThrow(says);
+      new Promise((_, reject) => emitter.once('error', reject));
+    const called = (ask: (done: (error: unknown) => void) => void) =>
+      new Promise((_, reject) => ask(reject));
     const undici = createRequire(import.meta.url)('undici') as typeof import('undici');
-    await expect(undici.request('http://192.0.2.1/')).rejects.toThrow(says);
-    expect(await failed(http.get('http://192.0.2.2/'))).toContain(says);
-    expect(await failed(https.get('https://media.example.test/'))).toContain(says);
-    expect(await failed(net.connect(80, '192.0.2.3'))).toContain(says);
-    expect(await failed(net.connect({ host: '2001:db8::1', port: 80 }))).toContain(says);
-    await expect(dns.promises.lookup('media.example.test')).rejects.toThrow(says);
-    await expect(
-      new Promise((_, reject) => dns.resolve4('media.example.test', reject)),
-    ).rejects.toThrow(says);
-    // Also for a module that took the function by its name before the world began.
-    await expect(
-      new Promise((_, reject) => lookUpByName('media.example.test', reject)),
-    ).rejects.toThrow(says);
-    await expect(new dns.promises.Resolver().resolve('media.example.test')).rejects.toThrow(says);
-    await expect(
-      new Promise((_, reject) => dns.lookupService('192.0.2.5', 80, reject)),
-    ).rejects.toThrow(says);
-    await expect(dns.promises.lookupService('192.0.2.6', 80)).rejects.toThrow(says);
-    // Numbers for Node, not the names of pipes.
-    for (const port of ['0x50', '8e1', ' 80'])
-      expect(await failed(new net.Socket().connect(port as never, '192.0.2.7'))).toContain(says);
-    const socket = dgram.createSocket('udp4');
-    expect(() => socket.send('x', 53, '192.0.2.4')).toThrow(says);
-    expect(() => socket.connect(53, '192.0.2.8')).toThrow(says);
-    socket.close();
+    const udp = dgram.createSocket('udp4');
     const client = w.clientFactory('http://jellyfin.example.test:8096', 'key', 'jellyfin');
     clients.push(client);
+    // Names and numbers that nobody has. All of them are tried, also when one gets through: then the
+    // stub has it.
+    const attempts: (() => unknown)[] = [
+      () => fetch('http://media.example.test/'),
+      () => undici.request('http://192.0.2.1/'),
+      () => failed(http.get('http://192.0.2.2/')),
+      () => failed(https.get('https://media.example.test/')),
+      () => failed(net.connect(80, '192.0.2.3')),
+      () => failed(net.connect({ host: '2001:db8::1', port: 80 })),
+      () => dns.promises.lookup('media.example.test'),
+      () => called((done) => dns.resolve4('media.example.test', done)),
+      // Also for a module that took the function by its name before the world began.
+      () => called((done) => lookUpByName('media.example.test', done)),
+      () => new dns.promises.Resolver().resolve('media.example.test'),
+      () => called((done) => dns.lookupService('192.0.2.5', 80, done)),
+      () => dns.promises.lookupService('192.0.2.6', 80),
+      // Numbers for Node, not the names of pipes.
+      ...['0x50', '8e1', ' 80'].map(
+        (port) => () => failed(new net.Socket().connect(port as never, '192.0.2.7')),
+      ),
+      () => udp.send('x', 53, '192.0.2.4'),
+      () => udp.connect(53, '192.0.2.8'),
+    ];
+    const answers: string[] = [];
+    for (const attempt of attempts)
+      answers.push(
+        await (async () => attempt())().then(
+          () => 'It went through.',
+          (error: Error) => error.message,
+        ),
+      );
+    udp.close();
     await expect(client.createUser('nobody', 'x')).rejects.toThrow('Unable to connect');
+    // Soft, so that a weakened guard shows all of it.
+    expect.soft(stub.record, 'What the guard let through').toEqual([]);
+    expect
+      .soft(answers)
+      .toEqual(attempts.map(() => 'The test world refuses every address outside this machine.'));
     expect(w.takeOutside().map(({ how, host }) => `${how} ${host}`)).toEqual([
       'fetch media.example.test',
       'fetch 192.0.2.1',
@@ -1282,6 +1371,7 @@ describe('an address outside this machine', () => {
   it('fails the test, also when the caller hid the error', async () => {
     const w = await start();
     await fetch('http://media.example.test/').catch(() => {});
+    expect(stub.record).toEqual([]);
     await expect(w.close()).rejects.toThrow('Refused outside this machine: fetch media.example');
   });
 });

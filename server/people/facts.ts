@@ -26,6 +26,7 @@ import type {
   PlanSettings,
   Slot,
   SlotsCovered,
+  Time,
 } from '../http/answers.js';
 import type { JellyfinReasonCode } from '../http/codes.js';
 import { plainId } from '../names.js';
@@ -203,6 +204,38 @@ export function pairCopied(emby: AccountOn<'emby'>, jellyfin: AccountOn<'jellyfi
     copied_at,
     last,
   };
+}
+
+/**
+ * Whether an Emby file made at this time holds the last day of an Emby account that is off (D; 7,
+ * "A2"): it was made after the account went off. When End Emby turned it off, that is `off_at`. When
+ * anything else did, it is the later of `off_at` and `passed_at`, as far as they are known.
+ *
+ * `passed_at` is when the work that is asked about found the account off already; null if it did
+ * not, or if no work is asked about. An account that is on has no last day.
+ */
+export function holdsLastDay(
+  { is_on, off_by, off_at }: Pick<AccountOn<'emby'>, 'is_on' | 'off_by' | 'off_at'>,
+  file_made_at: Time,
+  passed_at: Time | null,
+): boolean {
+  if (is_on) return false;
+  const moments = [off_at, off_by === 'emby_ended' ? null : passed_at].filter((at) => at !== null);
+  return moments.length > 0 && moments.every((at) => file_made_at > at);
+}
+
+/**
+ * Whether the last day of this pair is on Jellyfin (D): the last copy into this Jellyfin account
+ * came from this Emby account, was clean, and was made from a file that holds the last day. A pair
+ * can count as copied without this.
+ */
+export function lastDayIsIn(
+  emby: AccountOn<'emby'>,
+  jellyfin: AccountOn<'jellyfin'>,
+  passed_at: Time | null,
+): boolean {
+  const { last } = pairCopied(emby, jellyfin);
+  return last?.end === 'clean' && holdsLastDay(emby, last.history_at, passed_at);
 }
 
 /**

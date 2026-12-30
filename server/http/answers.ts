@@ -809,8 +809,14 @@ export interface NeedFacts {
     readonly accounts: readonly AccountFact[];
     /** For another name: the slots whose name was refused. */
     readonly to_make: readonly SlotToMake[];
-    /** For a new copy. */
+    /** The pairs the work names and has not finished: of a copy, a move and End Emby. */
     readonly pairs: readonly PairFact[];
+    /**
+     * The pairs of `pairs` that the answer `copy` copies now. `copy` is an answer exactly when this
+     * is not empty. For End Emby also a pair that counts as copied whose last day is missing, once
+     * the Emby file holds it (7, "A2"). The page and the route send these and no others.
+     */
+    readonly to_copy: readonly PairFact[];
   };
   backup_stuck: {
     readonly file: NightlyFile;

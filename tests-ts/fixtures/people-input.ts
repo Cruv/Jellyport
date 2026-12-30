@@ -29,9 +29,11 @@ import type {
 import type { WorkCode } from '../../server/http/codes.js';
 import { leftFor, questions } from '../../server/people/questions.js';
 import {
+  emby,
   embyId,
   jellyfin,
   jellyfinId,
+  onEmby,
   onJellyfin,
   person,
   personId,
@@ -90,6 +92,15 @@ export const stranger = (change: Partial<Person> = {}): Person =>
 
 /** An account that is off, and by whom. Null is somebody else. */
 export const off = (off_by: OffBy | null) => ({ is_on: false, off_by, off_at: T1 }) as const;
+/** The Emby account 11 of person 1, on, in slot 2. */
+export const secondEmby = (change: Partial<AccountOn<'emby'>> = {}) =>
+  emby({
+    id: embyId(11),
+    account_id: onEmby('e-river-2'),
+    name: 'river_2',
+    slot: 2,
+    ...change,
+  } as Partial<AccountOn<'emby'>>);
 /** The Jellyfin account 21 of person 1, on, in slot 2, never copied into. */
 export const secondJellyfin = (change: Partial<AccountOn<'jellyfin'>> = {}) =>
   jellyfin({
@@ -126,17 +137,20 @@ type Progress = Partial<Pick<Work, 'state' | 'waits_for' | 'by' | 'occasion' | '
   readonly refusal?: Refusal<WorkCode>;
   /** Passed over with this. */
   readonly passed?: WorkCode;
+  /** Of End Emby: from when on a file counts as the next one. */
+  readonly turned_off_at?: Time;
 };
 /** Work of person 1, by the owner and made an hour ago, that waits unless something else is said. */
 export const work = <K extends WorkKind>(kind: K, asked: WorkAsked[K], change: Progress = {}) => {
-  const { id = 30, refusal, passed, ...rest } = change;
+  const { id = 30, refusal, passed, turned_off_at, ...rest } = change;
+  const next_file = turned_off_at === undefined ? null : { turned_off_at, known: [] };
   const state = rest.state ?? (refusal ? 'stopped' : passed ? 'done' : 'waiting');
   return {
     id: id as WorkId,
     request_id: `request-${id}`,
     person_id: personId(1),
     kind,
-    facts: { asked, files: null, next_file: null, waiting_since: null, stopped: refusal ?? null },
+    facts: { asked, files: null, next_file, waiting_since: null, stopped: refusal ?? null },
     created_at: ago(60),
     by: 'owner',
     occasion: null,
@@ -177,7 +191,12 @@ export const guess = (account: AccountFact, change: Partial<Guess> = {}): Guess 
 type Unanswered = Pick<MatchesAnswer, 'same_name' | 'guesses' | 'fits_several' | 'rest'>;
 export const NO_MATCHES: Unanswered = { same_name: [], guesses: [], fits_several: [], rest: [] };
 
-export const CURRENT: PeopleInput[2] = { history: READY, known_history: [], items: READY };
+/** The Emby file of last night, made after every account of `off` went off. */
+export const CURRENT: PeopleInput[2] = {
+  history: { ...READY, made_at: ago(9 * 60) } as FileReady,
+  known_history: [],
+  items: READY,
+};
 export const OLD_FILE: FileReady = {
   ready: false,
   reason: 'file_too_old',

@@ -8,7 +8,7 @@
  */
 import type { AccountOn, PeopleInput, Person } from '../contracts.js';
 import type { ByHand, Need, Next, NextFacts, Notice, PersonAnswer, Slot } from '../http/answers.js';
-import { accountFact, endEmbyReady, pairCopied } from './facts.js';
+import { accountFact, endEmbyReady, holdsLastDay, pairCopied } from './facts.js';
 import {
   couldTurnOn,
   embyOf,
@@ -91,8 +91,8 @@ function nextOf(it: Situation): readonly Next[] {
   const add = (code: 'copy' | 'copy_again' | 'end_emby', which: readonly Two[]) => {
     if (which.length) next.push({ code, facts: { pairs: which.map(fact), history_at } });
   };
-  // No further copy is offered while the last one waits: that one has the last days (7, R7).
-  if (!it.last_copy) {
+  // No further copy is offered while a last one waits: that one has the last days (7, R7).
+  if (!it.last_copies.length) {
     add(
       'copy',
       pairs.filter(([emby, jellyfin]) => !counting.some(([e, j]) => e === emby || j === jellyfin)),
@@ -173,9 +173,13 @@ function byHandOf(it: Situation, needs: readonly Need[]): readonly ByHand[] {
   }
 
   // DECISION: only for somebody with a plan or free access, because any other copy is refused (E).
-  if (it.entitled && !it.last_copy && history.ready && filesCurrent(world)) {
+  if (it.entitled && !it.last_copies.length && history.ready && filesCurrent(world)) {
+    // From an older file it could not bring the last day (7, "A2").
     const pairs = copyPairs(it).filter(
-      ([emby, to]) => !emby.is_on && emby.off_by === 'emby_ended' && pairCopied(emby, to).counts,
+      ([emby, to]) =>
+        emby.off_by === 'emby_ended' &&
+        holdsLastDay(emby, history.made_at, null) &&
+        pairCopied(emby, to).counts,
     );
     if (pairs.length)
       by_hand.push({

@@ -50,9 +50,9 @@ import {
   role,
   T0,
   T1,
+  T2,
 } from './fixtures/people-records.js';
 
-const T2 = '2030-01-03T00:00:00.000Z';
 const workId = (id: number) => id as WorkId;
 
 /** For each field of a record: another value, and whether an action relies on it. */
@@ -227,7 +227,8 @@ describe('`seen` of a person', () => {
     set_up_at: [null, true],
     is_on: [false, true],
     off_by: ['plan', true],
-    off_at: [T2, false],
+    // Which files hold the last day goes by it.
+    off_at: [T2, true],
     protected: [true, true],
     last_seen_at: [T2, false],
     missing_since: [T2, true],
@@ -286,6 +287,38 @@ describe('`seen` of a person', () => {
     }),
   )('%s with their work: %s', (_verb, name, value, relied) => {
     check({ ...base, work: [{ ...work, [name]: value } as unknown as Work] }, relied);
+  });
+
+  it('changes with each fact that says whether the last day after End Emby is in', () => {
+    const now = (off_at: string, history_at: string, ...waiting: number[]) =>
+      seen({
+        ...base,
+        accounts: [
+          emby({ is_on: false, off_by: 'emby_ended', off_at }),
+          jellyfin({ copy_facts: copy({ history_at }) }),
+        ],
+        work: waiting.map(
+          (id) =>
+            ({
+              ...work,
+              id: workId(id),
+              kind: 'end_emby',
+              state: 'waiting',
+              waits_for: 'next_emby_file',
+              code: null,
+            }) as unknown as Work,
+        ),
+      });
+    const all = [
+      now(T1, T0),
+      // Turned on and ended again.
+      now(T2, T0),
+      now(T1, T2),
+      now(T1, T0, 31),
+      // A second last copy beside the first.
+      now(T1, T0, 31, 32),
+    ];
+    expect(new Set(all).size).toBe(all.length);
   });
 
   it('follows the facts of a stop, and not what work only keeps for itself', () => {

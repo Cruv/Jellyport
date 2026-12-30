@@ -95,6 +95,8 @@ const accountRelied = (account: Account) => ({
   set_up: account.set_up_at !== null,
   is_on: account.is_on,
   off_by: account.off_by,
+  // Which Emby files hold the last day goes by it (D).
+  off_at: account.off_at,
   protected: account.protected,
   missing: account.missing_since !== null,
   copied_from: account.copied_from,

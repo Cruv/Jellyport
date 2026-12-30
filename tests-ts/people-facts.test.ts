@@ -10,7 +10,9 @@ import {
 import {
   accountFact,
   endEmbyReady,
+  holdsLastDay,
   isProtected,
+  lastDayIsIn,
   mayBeMessaged,
   notCoveredBy,
   pairCopied,
@@ -38,6 +40,7 @@ import {
   role,
   T0,
   T1,
+  T2,
 } from './fixtures/people-records.js';
 
 describe('who qualifies', () => {
@@ -447,6 +450,88 @@ describe('whether a pair counts as copied', () => {
 
   it('does not count when the record of the clean copy does not name it', () => {
     expect(pairCopied(emby(), jellyfin(NO_COPY as never)).counts).toBe(false);
+  });
+});
+
+describe('whether the last day of a pair is in', () => {
+  /** Emby ended at `T1`. */
+  const ended = { is_on: false, off_by: 'emby_ended', off_at: T1 } as const;
+  const later = copy({ at: T2, history_at: T2 });
+  const isIn = (
+    last: Partial<typeof later> | null,
+    change: object = {},
+    passed_at: string | null = null,
+  ) =>
+    lastDayIsIn(
+      emby({ ...ended, ...change } as Partial<AccountOn<'emby'>>),
+      jellyfin({ copied_at: T2, copy_facts: last && { ...later, ...last } } as Partial<
+        AccountOn<'jellyfin'>
+      >),
+      passed_at,
+    );
+
+  it('is in after a clean copy from a file made after the account went off', () => {
+    expect(isIn({})).toBe(true);
+    expect(isIn({ history_at: '2030-01-02T00:00:00.001Z' })).toBe(true);
+  });
+
+  it.each<[string, Partial<typeof later> | null]>([
+    ['there was no copy', null],
+    ['the file was made before it went off', { history_at: T0 }],
+    ['the file is as old as the turn-off', { history_at: T1 }],
+    ['the copy came from another account', { from: { ...FROM_RIVER, account_id: onEmby('e-x') } }],
+    [
+      'the copy came from an account with this ID on another server',
+      { from: { ...FROM_RIVER, server_id: 'emby-old' as ServerId<'emby'> } },
+    ],
+  ])('is not in when %s', (_case, last) => {
+    expect(isIn(last)).toBe(false);
+  });
+
+  it.each(NOT_CLEAN)('is not in when the last copy ended as %s', (end) => {
+    expect(isIn({ end })).toBe(false);
+  });
+
+  describe.each([null, 'owner', 'plan'])(
+    'of an account that is off by something else: %s',
+    (off_by) => {
+      const T3 = '2030-01-04T00:00:00.000Z';
+      const at = (history_at: string, off_at: string | null, passed_at: string | null) =>
+        isIn({ history_at }, { off_by, off_at }, passed_at);
+
+      it('goes by when it went off, if that is known', () => {
+        expect([T0, T1, T2].map((file) => at(file, T1, null))).toEqual([false, false, true]);
+      });
+      it('goes by when the work found it off, if only that is known', () => {
+        expect([T0, T1, T2].map((file) => at(file, null, T1))).toEqual([false, false, true]);
+      });
+      it('goes by the later of the two', () => {
+        expect([T1, T2, T3].map((file) => at(file, T1, T2))).toEqual([false, false, true]);
+        expect([T1, T2, T3].map((file) => at(file, T2, T1))).toEqual([false, false, true]);
+      });
+      it('is never in when neither is known', () => {
+        expect(at(T3, null, null)).toBe(false);
+      });
+      it('is not in after a copy that was not clean or came from another account', () => {
+        const already = { off_by, off_at: null };
+        expect(isIn({ end: 'copy_incomplete' }, already, T1)).toBe(false);
+        expect(isIn({ from: { ...FROM_RIVER, account_id: onEmby('e-x') } }, already, T1)).toBe(
+          false,
+        );
+      });
+    },
+  );
+
+  it('goes by `off_at` alone for an account that End Emby turned off', () => {
+    expect(isIn({ history_at: T1 }, {}, T0)).toBe(false);
+    expect(isIn({}, {}, '2030-01-04T00:00:00.000Z')).toBe(true);
+    expect(isIn({}, { off_at: null }, T1)).toBe(false);
+  });
+
+  it('has none for an account that is on', () => {
+    const on = { is_on: true, off_by: null, off_at: null } as const;
+    expect(isIn({}, on, T1)).toBe(false);
+    expect(holdsLastDay(on, T2, null)).toBe(false);
   });
 });
 

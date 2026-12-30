@@ -1578,7 +1578,7 @@ export type MayBeMessaged =
  */
 export type PeopleInput = readonly [
   records: RecordsView,
-  matches: Pick<MatchesAnswer, 'same_name' | 'guesses' | 'rest'>,
+  matches: Pick<MatchesAnswer, 'same_name' | 'guesses' | 'fits_several' | 'rest'>,
   files: FilesReady,
   backups: BackupStatus,
   now: Time,

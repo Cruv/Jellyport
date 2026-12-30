@@ -100,7 +100,7 @@ export type Result<T, C extends RefusalCode = RefusalCode> =
 
 /**
  * The error that stops the start (C). `server/startup.ts` reads `code` and never the text. From
- * 1.1, 1.6 and 3.2. For 1.1.
+ * 1.1, 1.6, 1.7 (`demo_folder_refused`) and 3.2. For 1.1.
  */
 export interface StartFailure extends Error {
   readonly code: StartFailureCode;
@@ -200,6 +200,12 @@ export interface Person {
   readonly plan: PlanId | null;
   /** The last plan before the present one, skipping "no plan". */
   readonly plan_was: PlanId | null;
+  /**
+   * A decrease was seen: when the plan last changed, the new plan allowed fewer accounts than
+   * `plan_was` did at that moment. Set by 2.1 together with `plan`, `plan_was` and
+   * `plan_changed_at`, and not touched when a plan's number is changed in Setup (F).
+   */
+  readonly plan_smaller: boolean;
   /** Both change times are null at a baseline (F). */
   readonly plan_changed_at: Occasion | null;
   readonly qualifies: boolean;

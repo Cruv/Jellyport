@@ -683,10 +683,11 @@ class WorkEngine implements Engine {
   /**
    * Whether this work would still come to a step that turns an account on or off. Not only the very
    * next step: with End Emby the message about one account comes before the turn-off of another.
+   * By the latest attempt: after "Try again" the one before has ended, and the new one waits.
    */
   private stillSwitches(records: RecordsRead, work: Work): boolean {
     const ended = new Set(
-      records.steps(work.id).flatMap(({ n, state }) => (state === 'waiting' ? [] : [n])),
+      latestOf(records.steps(work.id)).flatMap(({ n, state }) => (state === 'waiting' ? [] : [n])),
     );
     return this.plan(work)!
       .steps(work, records)
@@ -758,7 +759,7 @@ class WorkEngine implements Engine {
         if (change.steps(id).some((step) => step.n === n && step.state === 'waiting'))
           throw new Error('A step without a request was not ended.');
         this.noLongerWaits(change, id, halts);
-        if (nothing.stops) endWithCode(change, work, { state: 'stopped', refusal: nothing.stops });
+        if (nothing.stops) this.endWithStop(change, work, nothing.stops);
         return !nothing.stops;
       });
       if (nothing) this.failing.delete(id);
@@ -835,7 +836,7 @@ class WorkEngine implements Engine {
       const goes_on = records.change((change) => {
         this.settle(change, key, ended);
         this.noLongerWaits(change, id, halts);
-        if (ended.stops) endWithCode(change, work, { state: 'stopped', refusal: ended.stops });
+        if (ended.stops) this.endWithStop(change, work, ended.stops);
         return !ended.stops;
       });
       this.failing.delete(id); // This step can have taken hours. A failure before it is over.
@@ -906,10 +907,21 @@ class WorkEngine implements Engine {
 
   /** Written down at once, because the result of another step can take days, and the app can stop. */
   private noteStop(id: WorkId, halted: Halt): void {
-    if (halted.how !== 'stop') return;
-    this.records.change((change) => {
-      if (!change.work(id)!.facts.halted) change.saveWorkFacts(id, { halted: halted.refusal });
-    });
+    if (halted.how === 'stop')
+      this.records.change((change) => this.keepStop(change, id, halted.refusal));
+  }
+
+  /** Keeps why a step stopped until "Try again". The first stop counts, and is the answer. */
+  private keepStop(change: RecordsChange, id: WorkId, stop: Refusal<WorkCode>): Refusal<WorkCode> {
+    const { halted } = change.work(id)!.facts;
+    if (!halted) change.saveWorkFacts(id, { halted: stop });
+    return halted ?? stop;
+  }
+
+  /** Another step may still have no result. "Check" reads it later, and must not go on then. */
+  private endWithStop(change: RecordsChange, work: Work, stop: Refusal<WorkCode>): void {
+    const refusal = this.keepStop(change, work.id, stop);
+    endWithCode(change, work, { state: 'stopped', refusal });
   }
 
   /** Nothing more can be done in this pass: what the work is now. */
@@ -988,7 +1000,7 @@ class WorkEngine implements Engine {
         this.settle(change, keyOf(step), ended);
         settled ||= ended.outcome.state !== 'unknown';
         this.noLongerWaits(change, id);
-        if (ended.stops) endWithCode(change, work, { state: 'stopped', refusal: ended.stops });
+        if (ended.stops) this.endWithStop(change, work, ended.stops);
         return !ended.stops;
       });
       if (!goes_on) return;
@@ -1050,6 +1062,8 @@ class WorkEngine implements Engine {
       if (work.state !== 'stopped') return;
       for (const [step, ended] of read) this.settle(change, keyOf(step), ended);
       const stops = read.find(([, ended]) => ended.stops)?.[1].stops;
+      // Kept before anything else is asked: another result can come with a later "Check" only.
+      const stopped = stops ? this.keepStop(change, id, stops) : work.facts.halted;
       if (
         this.notKnown(change, work).length ||
         this.otherOpenWork(change.view().work, work) ||
@@ -1058,10 +1072,10 @@ class WorkEngine implements Engine {
         return;
       // The owner had left it, and may have decided otherwise since, which need not leave a step to
       // find: an account that is on is not named by what turns on. "Try again" is his to tap.
-      if (!stops && this.stillSwitches(change, work)) return;
+      if (!stopped && this.stillSwitches(change, work)) return;
       this.noLongerWaits(change, id);
       change.moveWork(id, ITS_TURN);
-      if (stops) endWithCode(change, work, { state: 'stopped', refusal: stops });
+      if (stopped) endWithCode(change, work, { state: 'stopped', refusal: stopped });
     });
   }
 

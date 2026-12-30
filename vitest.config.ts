@@ -11,6 +11,8 @@ export default defineConfig({
       'tests-ts/ci-runtime.test.ts', // until task 4.5
       'frontend/src/AuthScreen.test.tsx', // until task 4.1
     ],
+    // Nothing a test does leaves this machine, and a test that tries fails.
+    setupFiles: ['tests-ts/fixtures/no-outside-setup.ts'],
     testTimeout: 15000,
     hookTimeout: 15000,
   },

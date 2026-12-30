@@ -491,10 +491,16 @@ export const LOGIN_STATES = ['held', 'sending', 'refused', 'unknown'] as const;
 export type LoginState = (typeof LOGIN_STATES)[number];
 
 /**
- * What changed a switch (C, E, F). `owner`: at the switch itself. The other two turn both off: a
- * changed Discord server or role, and disconnecting Emby. From 2.4. For the screens.
+ * What changed a switch (C, E, F). `owner`: at the switch itself. The others turn both off: a
+ * changed Discord server or role, disconnecting Emby, and disconnecting Jellyfin with the reset
+ * command. From 2.4 and 2.8. For the screens.
  */
-export const SWITCH_CHANGED_BECAUSE = ['owner', 'discord_changed', 'emby_disconnected'] as const;
+export const SWITCH_CHANGED_BECAUSE = [
+  'owner',
+  'discord_changed',
+  'emby_disconnected',
+  'jellyfin_disconnected',
+] as const;
 
 /** One of them (C). From 2.4. For the screens. */
 export type SwitchChangedBecause = (typeof SWITCH_CHANGED_BECAUSE)[number];

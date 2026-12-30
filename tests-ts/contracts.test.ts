@@ -374,7 +374,12 @@ describe('shapes', () => {
     expectTypeOf<(typeof TURN_OFF_BECAUSE)[number]>().toEqualTypeOf<
       WorkAsked['turn_off']['because']
     >();
-    expect(SWITCH_CHANGED_BECAUSE).toEqual(['owner', 'discord_changed', 'emby_disconnected']);
+    expect(SWITCH_CHANGED_BECAUSE).toEqual([
+      'owner',
+      'discord_changed',
+      'emby_disconnected',
+      'jellyfin_disconnected',
+    ]);
     expectTypeOf<(typeof SWITCH_CHANGED_BECAUSE)[number]>().toEqualTypeOf<
       HistoryFacts['switch_changed']['because']
     >();

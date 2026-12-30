@@ -727,7 +727,11 @@ export class RecordsChanger extends RecordsReader implements RecordsChange {
       throw new RecordsError('The account is on another server than the step.');
     if (made.name !== step.target.name)
       throw new RecordsError('The account has another name than the one that was to be made.');
-    const { person_id } = this.oneWork(key.work_id);
+    const { person_id, finished_at } = this.oneWork(key.work_id);
+    // A make that was left, or whose server was forgotten, is never settled again (D): an answer
+    // that comes very late must not bring the account back.
+    if (finished_at !== null)
+      throw new RecordsError('This work has ended: its make is not taken over any more.');
     const known = this.accountId<'jellyfin'>(made);
     const linked = known && this.account(known)!.person_id;
     if (linked !== null && linked !== person_id)

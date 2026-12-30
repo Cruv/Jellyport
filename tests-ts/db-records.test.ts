@@ -1668,6 +1668,21 @@ describe('a new account', () => {
     expect(records.stepLogin(key)).not.toBeNull();
   });
 
+  it('is not taken over any more once its work has ended', () => {
+    const { key, work } = made();
+    records.change((change) => change.settleStep(key, UNKNOWN));
+    stopIt(work.id);
+    // An answer that comes very late, after "leave it" or after the server was forgotten.
+    expect(() =>
+      records.change((change) => {
+        change.settleStep<'make_account'>(key, DONE);
+        change.adoptMadeAccount(key, TARGET);
+      }),
+    ).toThrow(/has ended/);
+    expect(records.view().accounts).toEqual([]);
+    expect(stepOf(key).state).toBe('unknown');
+  });
+
   it('is known in the same change in which its step is done', () => {
     const { key } = made();
     expect(() => records.change((change) => change.settleStep<'make_account'>(key, DONE))).toThrow(

@@ -763,6 +763,11 @@ export interface RecordsChange extends RecordsRead {
    * Sets `linked_by` to `owner`, and `set_up_at` because the account already works (C). The one
    * exception: an account that still has a kept login and was never set up keeps `set_up_at`
    * empty, because it was made here and has no template yet.
+   *
+   * Refused, as the last line behind the routes (2.3 looks first and answers `busy`): a slot that
+   * an open make of that person names, and any account whose server and name, letter case
+   * folded, are those of the target of an open make, whoever the person. A make is open from its
+   * request until its step is `done` or its work ends.
    */
   linkAccount(id: AccountId, person: PersonId, slot: Slot): void;
   unlinkAccount(id: AccountId): void;
@@ -774,7 +779,11 @@ export interface RecordsChange extends RecordsRead {
   createWork(work: NewWork): CreatedWork;
   endWork(id: WorkId, end: WorkEnd): void;
 
-  /** 2.5 to 2.7. `waiting` also opens stopped work again; its code and end time are cleared. */
+  /**
+   * 2.5 to 2.7. `waiting` also opens stopped work again; its code and end time are cleared.
+   * Refused: automatic work that the owner stopped or overrode, and work that has a step
+   * `unknown` (a message excepted), which is settled first, in the same change.
+   */
   moveWork(id: WorkId, to: Extract<WorkProgress, { finished_at: null }>): void;
   /** "Try again": from here the work is the owner's (D). */
   takeOverWork(id: WorkId): void;
@@ -798,6 +807,10 @@ export interface RecordsChange extends RecordsRead {
    * request was sent (D). The step is `done` without `sent_at`, and `off_by` stays untouched: this
    * work did not turn it off. Only turning on and off can end so, and only when `A` is named,
    * because the key does not tell the action.
+   *
+   * Only the process that sent a step can settle it as `refused`, or as `already` after `sent`.
+   * A make that becomes `done` is taken over with `adoptMadeAccount` in the same change, or the
+   * commit is refused. Work is never ended while a step of it is `sent`.
    */
   settleStep<A extends StepAction>(
     key: StepKey,
@@ -861,9 +874,15 @@ export interface Records extends RecordsRead {
   /**
    * One transaction, saved whole or not at all. `write` does not wait for anything, because SQLite
    * commits when it returns. The type stops only a function that plainly returns a promise. One
-   * that gets here through `void` or a helper is rolled back and refused at run time, and the
-   * object it was given refuses every call once the transaction is over (C); 1.1 has a test for
-   * both.
+   * that returns a promise through a helper, or a list that holds one, is rolled back and refused
+   * at run time, and the object it was given refuses every call once the transaction is over (C);
+   * 1.1 has a test for both. An async function started with `void` cannot be seen: what it did
+   * before its first `await` is saved, the rest is refused.
+   *
+   * The first error thrown by any function of the change ends the change, also when the caller
+   * catches it: nothing of it is saved and `change` throws that error. So look first and answer
+   * with a code; never try a write to see whether it is refused, and never put a list of answers
+   * into one change (one change for each row).
    */
   change<T>(write: (records: RecordsChange) => T extends PromiseLike<unknown> ? never : T): T;
   savedState<T>(name: SavedStateName): SavedState<T>;

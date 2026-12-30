@@ -1,0 +1,506 @@
+import { describe, expect, it } from 'vitest';
+import type { AccountOn, FileReady, KeptLogin, Person } from '../server/contracts.js';
+import {
+  LOGIN_STATES,
+  type CopyEnd,
+  type DiscordId,
+  type PlanSettings,
+  type ServerId,
+} from '../server/http/answers.js';
+import {
+  accountFact,
+  endEmbyReady,
+  mayBeMessaged,
+  pairCopied,
+  slotsCovered,
+  smallerPlan,
+  whoQualifies,
+} from '../server/people/facts.js';
+import {
+  copy,
+  emby,
+  embyId,
+  FROM_RIVER,
+  jellyfin,
+  jellyfinId,
+  onEmby,
+  PAID,
+  person,
+  personId,
+  plan,
+  PLANS,
+  READY,
+  role,
+  T0,
+  T1,
+} from './fixtures/people-records.js';
+
+describe('who qualifies', () => {
+  const [verified, tos] = [role('verified'), role('tos')];
+  const no = (name: string | null, missing: DiscordId[], in_server = true) => ({
+    state: 'no',
+    plan: name === null ? null : plan(name),
+    in_server,
+    missing_role_ids: missing,
+  });
+  const yes = (name: string) => ({ state: 'yes', plan: plan(name) });
+  const both = (...names: string[]) => ({ state: 'not_known', plans: names.map(plan) });
+
+  it.each<[string, DiscordId[], object]>([
+    ['every required role and Sloop', [verified, tos, role('sloop')], yes('sloop')],
+    ['every required role and Brigantine', [verified, tos, role('brigantine')], yes('brigantine')],
+    ['every required role and Galleon', [role('galleon'), tos, verified], yes('galleon')],
+    ['a role that means nothing here', [verified, tos, role('sloop'), role('x')], yes('sloop')],
+    ['the plan role named twice', [verified, tos, role('sloop'), role('sloop')], yes('sloop')],
+    ['the first required role missing', [tos, role('sloop')], no('sloop', [verified])],
+    ['the second required role missing', [verified, role('sloop')], no('sloop', [tos])],
+    ['both required roles missing', [role('sloop')], no('sloop', [verified, tos])],
+    ['no plan role', [verified, tos], no(null, [])],
+    ['no role at all', [], no(null, [verified, tos])],
+    ['two plan roles', [verified, tos, role('sloop'), role('galleon')], both('sloop', 'galleon')],
+    [
+      'three plan roles',
+      [verified, tos, role('galleon'), role('sloop'), role('brigantine')],
+      both('sloop', 'brigantine', 'galleon'),
+    ],
+    [
+      'two plan roles, a required one missing',
+      [role('sloop'), role('galleon')],
+      both('sloop', 'galleon'),
+    ],
+  ])('%s', (_case, roles, expected) => {
+    expect(whoQualifies({ in_server: true, roles }, PLANS)).toEqual(expected);
+  });
+
+  it.each<[string, DiscordId[]]>([
+    ['the roles of a payer', PAID],
+    ['two plan roles', [...PAID, role('sloop')]],
+    ['no roles', []],
+  ])('is "no" for somebody who left, whose record holds %s', (_case, roles) => {
+    expect(whoQualifies({ in_server: false, roles }, PLANS)).toEqual(
+      no(null, [verified, tos], false),
+    );
+  });
+
+  it('asks for the plan role alone when no role is required', () => {
+    const settings: PlanSettings = { ...PLANS, required_role_ids: [] };
+    expect(whoQualifies({ in_server: true, roles: [role('sloop')] }, settings)).toEqual(
+      yes('sloop'),
+    );
+    expect(whoQualifies({ in_server: true, roles: [] }, settings)).toEqual(no(null, []));
+  });
+
+  it('does not choose between two plans that were given one role', () => {
+    const [sloop, brigantine] = PLANS.plans;
+    const settings = { ...PLANS, plans: [sloop!, { ...brigantine!, role_id: sloop!.role_id }] };
+    const roles = [verified, tos, role('sloop')];
+    expect(whoQualifies({ in_server: true, roles }, settings)).toEqual(both('sloop', 'brigantine'));
+  });
+});
+
+describe('the slots a plan covers', () => {
+  type Used = readonly (readonly ['emby' | 'jellyfin', 1 | 2 | 3, ('off' | 'missing')?])[];
+  const linked = (used: Used) =>
+    used.map(([server, slot, state], index) => {
+      const change = {
+        slot,
+        ...(state === 'off' ? { is_on: false as const, off_by: null, off_at: null } : {}),
+        missing_since: state === 'missing' ? T1 : null,
+      };
+      return server === 'emby'
+        ? emby({ id: embyId(100 + index), ...change } as Partial<AccountOn<'emby'>>)
+        : jellyfin({ id: jellyfinId(100 + index), ...change } as Partial<AccountOn<'jellyfin'>>);
+    });
+  const on = (name: string): Partial<Person> => ({ plan: plan(name), qualifies: true });
+  const NONE: Partial<Person> = { plan: null, qualifies: false };
+  const FREE: Partial<Person> = { ...NONE, keep: 'free' };
+
+  const E = (slot: 1 | 2 | 3) => ['emby', slot] as const;
+  const J = (slot: 1 | 2 | 3) => ['jellyfin', slot] as const;
+  type Row = [
+    who: string,
+    person: Partial<Person>,
+    accounts: Used,
+    slots: [
+      allowed: number,
+      in_use: number[],
+      covered: number[],
+      not_covered: number[],
+      empty: number[],
+      room: number[],
+    ],
+  ];
+  it.each<Row>([
+    ['Sloop, nothing yet', on('sloop'), [], [1, [], [], [], [1, 2, 3], [1]]],
+    ['Sloop, slot 1', on('sloop'), [E(1)], [1, [1], [1], [], [2, 3], []]],
+    ['one slot on both servers', on('sloop'), [E(1), J(1)], [1, [1], [1], [], [2, 3], []]],
+    ['two slots, one a server', on('sloop'), [J(2), E(1)], [1, [1, 2], [1], [2], [3], []]],
+    ['shrank, only slot 2 in use', on('sloop'), [E(2)], [1, [2], [2], [], [1, 3], []]],
+    ['shrank, 2 and 3 in use', on('sloop'), [E(3), E(2)], [1, [2, 3], [2], [3], [1], []]],
+    ['shrank, all in use', on('sloop'), [E(1), E(2), E(3)], [1, [1, 2, 3], [1], [2, 3], [], []]],
+    ['Brigantine, nothing yet', on('brigantine'), [], [2, [], [], [], [1, 2, 3], [1, 2]]],
+    ['Brigantine, only slot 2', on('brigantine'), [E(2)], [2, [2], [2], [], [1, 3], [1]]],
+    [
+      'accounts that are off or missing count',
+      on('brigantine'),
+      [['emby', 1, 'off'], ['emby', 2, 'missing'], E(3)],
+      [2, [1, 2, 3], [1, 2], [3], [], []],
+    ],
+    ['Galleon, one of three', on('galleon'), [J(1)], [3, [1], [1], [], [2, 3], [2, 3]]],
+    ['no plan, nothing', NONE, [], [0, [], [], [], [1, 2, 3], []]],
+    ['no plan, one account', NONE, [E(1)], [0, [1], [], [1], [2, 3], []]],
+    ['no plan, two accounts', NONE, [E(1), J(2)], [0, [1, 2], [], [1, 2], [3], []]],
+    [
+      'a plan role without every required role',
+      { plan: plan('galleon'), qualifies: false },
+      [E(1)],
+      [0, [1], [], [1], [2, 3], []],
+    ],
+    ['a plan that Setup no longer has', on('schooner'), [E(1)], [0, [1], [], [1], [2, 3], []]],
+    ['free, nothing yet', FREE, [], [3, [], [], [], [1, 2, 3], [1, 2, 3]]],
+    ['free, no plan', FREE, [E(1), E(2), E(3)], [3, [1, 2, 3], [1, 2, 3], [], [], []]],
+    [
+      'free, and a smaller plan',
+      { ...on('sloop'), keep: 'free' },
+      [E(1), E(3)],
+      [3, [1, 3], [1, 3], [], [2], [2]],
+    ],
+  ])('%s', (_case, who, used, [allowed, in_use, covered, not_covered, empty, room]) => {
+    expect(slotsCovered(person(who), linked(used), PLANS)).toEqual({
+      allowed,
+      in_use,
+      covered,
+      not_covered,
+      empty,
+      room,
+    });
+  });
+
+  // Every row has accounts in slots 1, 2 and 3.
+  const changed = (was: string, now: string, plan_smaller: boolean): Partial<Person> => ({
+    ...on(now),
+    plan_was: plan(was),
+    plan_smaller,
+  });
+  const numbers = (sloop: 1 | 2 | 3, galleon: 1 | 2 | 3): PlanSettings => ({
+    ...PLANS,
+    plans: PLANS.plans.map((p) => {
+      if (p.id === 'sloop') return { ...p, slots: sloop };
+      return p.id === 'galleon' ? { ...p, slots: galleon } : p;
+    }),
+  });
+  const DOWN = changed('galleon', 'sloop', true);
+  const UP = changed('sloop', 'galleon', false);
+  it.each<[string, Partial<Person>, PlanSettings, false | number[]]>([
+    ['a decrease', DOWN, PLANS, [2, 3]],
+    ['a decrease to two', changed('galleon', 'brigantine', true), PLANS, [3]],
+    ['an upgrade', UP, PLANS, false],
+    ['an old upgrade, the numbers swapped in Setup afterwards', UP, numbers(3, 1), false],
+    ['an old upgrade, the new plan made smaller afterwards', UP, numbers(2, 1), false],
+    ['a decrease, both numbers made equal afterwards', DOWN, numbers(1, 1), [2, 3]],
+    ['a decrease, the present plan raised to two afterwards', DOWN, numbers(2, 3), [3]],
+    ['a decrease, the numbers swapped afterwards', DOWN, numbers(3, 1), []],
+    [
+      'a decrease, and Setup no longer has the plan before',
+      changed('schooner', 'sloop', true),
+      PLANS,
+      [2, 3],
+    ],
+    ['a decrease, and free access', { ...DOWN, keep: 'free' }, PLANS, false],
+    ['a decrease, and a required role is gone', { ...DOWN, qualifies: false }, PLANS, false],
+    ['a decrease, and then no plan', { ...DOWN, ...NONE }, PLANS, false],
+  ])('is a smaller plan or not: %s', (_case, who, settings, expected) => {
+    const accounts = linked([E(1), J(1), E(2), J(3)]);
+    expect(smallerPlan(person(who), accounts, settings)).toEqual(
+      expected === false
+        ? { smaller: false, not_covered: [] }
+        : { smaller: true, not_covered: expected },
+    );
+  });
+
+  it.each<[string, Used, number[]]>([
+    ['only slot 2 in use', [E(2)], []],
+    ['slots 2 and 3 in use', [E(2), J(3)], [3]],
+    ['no account', [], []],
+  ])('is smaller, and counts the slots in use: %s', (_case, used, not_covered) => {
+    expect(smallerPlan(person(DOWN), linked(used), PLANS)).toEqual({ smaller: true, not_covered });
+  });
+
+  it('counts no account of somebody else or of nobody', () => {
+    const others = [
+      emby({ person_id: personId(2), slot: 1 }),
+      emby({ person_id: null, slot: null, linked_by: null }),
+    ];
+    expect(slotsCovered(person(), others, PLANS)).toMatchObject({ in_use: [], empty: [1, 2, 3] });
+  });
+});
+
+describe('who may be messaged', () => {
+  const ON = { on: true, server_id: 'guild' as DiscordId };
+  const TWO = [...PAID, role('sloop')];
+
+  it.each<[string, Partial<Person>, { on: boolean; server_id: DiscordId | null }, string | true]>([
+    ['pays', {}, ON, true],
+    ['free, no role', { keep: 'free', roles: [] }, ON, true],
+    ['free, two plan roles', { keep: 'free', roles: TWO }, ON, true],
+    ['two plan roles', { roles: TWO }, ON, 'no_access'],
+    ['a required role is missing', { roles: [role('tos'), role('sloop')] }, ON, 'no_access'],
+    ['no plan role', { roles: [role('verified'), role('tos')] }, ON, 'no_access'],
+    ['left', { in_server: false }, ON, 'left_discord'],
+    ['free, and left', { in_server: false, keep: 'free' }, ON, 'left_discord'],
+    ['not in Discord', { discord_id: null, in_server: false, keep: 'free' }, ON, 'not_in_discord'],
+    ['Discord is off', {}, { ...ON, on: false }, 'discord_off'],
+    [
+      'Discord is off, and they had left',
+      { in_server: false },
+      { ...ON, on: false },
+      'discord_off',
+    ],
+    ['no Discord server is chosen', {}, { on: true, server_id: null }, 'discord_off'],
+  ])('%s', (_case, who, discord, expected) => {
+    expect(mayBeMessaged(person(who), PLANS, discord)).toEqual(
+      expected === true ? { may: true, discord_id: 'member-1' } : { may: false, why: expected },
+    );
+  });
+});
+
+/** Every way a copy can end that is not clean. A new one does not compile until it is here. */
+const NOT_CLEAN = Object.keys({
+  copy_incomplete: 0,
+  nothing_copied: 0,
+  marks_not_safe: 0,
+  library_changed: 0,
+  stopped_by_owner: 0,
+  result_unknown: 0,
+  changed: 0,
+} satisfies Record<Exclude<CopyEnd, 'clean'>, 0>) as Exclude<CopyEnd, 'clean'>[];
+
+const NO_COPY = { copied_from: null, copied_at: null } as const;
+
+describe('whether a pair counts as copied', () => {
+  const pair = { emby: 10, jellyfin: 20 };
+  const otherAccount = { ...FROM_RIVER, account_id: onEmby('e-other') };
+  const otherServer = { ...FROM_RIVER, server_id: 'emby-old' as ServerId<'emby'> };
+
+  it('counts after a clean copy, also into an account in another slot', () => {
+    const last = copy();
+    expect(pairCopied(emby(), jellyfin({ slot: 3 }))).toEqual({
+      pair,
+      counts: true,
+      copied_at: T1,
+      last,
+    });
+  });
+
+  it('counts after a clean copy of an empty history', () => {
+    const counts = { copied: 0, already_there: 0, unclear: 0, not_found: 0, not_written: 0 };
+    expect(pairCopied(emby(), jellyfin({ copy_facts: copy({ counts }) })).counts).toBe(true);
+  });
+
+  it.each(NOT_CLEAN)('does not count when its only copy ended as %s', (end) => {
+    const last = copy({ end });
+    expect(pairCopied(emby(), jellyfin({ ...NO_COPY, copy_facts: last }))).toEqual({
+      pair,
+      counts: false,
+      copied_at: null,
+      last,
+    });
+  });
+
+  it.each(NOT_CLEAN)('no longer counts when a later copy ended as %s', (end) => {
+    const last = copy({ end, at: '2030-01-03T00:00:00.000Z' });
+    expect(pairCopied(emby(), jellyfin({ copy_facts: last }))).toEqual({
+      pair,
+      counts: false,
+      copied_at: T1,
+      last,
+    });
+  });
+
+  it.each<[string, Partial<AccountOn<'jellyfin'>>, string | null]>([
+    ['there was no copy', { ...NO_COPY, copy_facts: null }, null],
+    [
+      'the clean copy came from another account',
+      { copied_from: otherAccount, copied_at: T1, copy_facts: copy({ from: otherAccount }) },
+      null,
+    ],
+    [
+      'the clean copy came from an account with this ID on another server',
+      { copied_from: otherServer, copied_at: T1, copy_facts: copy({ from: otherServer }) },
+      null,
+    ],
+    [
+      'a copy from another account was tried later',
+      { copy_facts: copy({ from: otherAccount, end: 'copy_incomplete' }) },
+      T1,
+    ],
+  ])('does not count when %s', (_case, change, copied_at) => {
+    expect(pairCopied(emby(), jellyfin(change))).toEqual({
+      pair,
+      counts: false,
+      copied_at,
+      last: null,
+    });
+  });
+
+  it('does not count when the record of the clean copy does not name it', () => {
+    expect(pairCopied(emby(), jellyfin(NO_COPY as never)).counts).toBe(false);
+  });
+});
+
+describe('whether Emby can end for a pair', () => {
+  const FILES = { history: READY, items: READY };
+  const pair = { emby: 10, jellyfin: 20 };
+  const check = (
+    onEmbySide: Partial<AccountOn<'emby'>> = {},
+    onJellyfinSide: Partial<AccountOn<'jellyfin'>> = {},
+    logins: readonly KeptLogin[] = [],
+    files: { history: FileReady; items: FileReady } = FILES,
+  ) => endEmbyReady(emby(onEmbySide), jellyfin(onJellyfinSide), logins, files);
+  const login = (id: number, state: KeptLogin['state']): KeptLogin => ({
+    account_id: jellyfinId(id),
+    state,
+    changed_at: T0,
+  });
+  const OFF = { is_on: false, off_by: null, off_at: null } as const;
+
+  it('is ready when everything holds', () => {
+    expect(check()).toEqual({ ready: true });
+  });
+
+  it('is ready while a login of another account is kept', () => {
+    expect(check({}, {}, [login(21, 'held')])).toEqual({ ready: true });
+  });
+
+  it.each<[string, Partial<AccountOn<'jellyfin'>>]>([
+    ['jellyfin_off', OFF],
+    ['not_set_up', { set_up_at: null }],
+    ['not_copied', { ...NO_COPY, copy_facts: null }],
+    ['not_copied', { copy_facts: copy({ from: { ...FROM_RIVER, account_id: onEmby('e-x') } }) }],
+    ...NOT_CLEAN.map((end): [string, Partial<AccountOn<'jellyfin'>>] => [
+      end === 'nothing_copied' ? 'nothing_copied' : 'not_copied',
+      { copy_facts: copy({ end }) },
+    ]),
+    // Several at once: the first of the order above.
+    ['jellyfin_off', { ...OFF, set_up_at: null }],
+    ['not_set_up', { set_up_at: null, copy_facts: copy({ end: 'nothing_copied' }) }],
+  ])('is refused with %s (%j)', (reason, change) => {
+    expect(check({}, change)).toEqual({
+      ready: false,
+      refusal: { code: 'jellyfin_not_ready', facts: { pair, reason } },
+    });
+  });
+
+  it.each(LOGIN_STATES)('is refused while a login is kept as %s', (state) => {
+    expect(check({}, {}, [login(20, state)])).toEqual({
+      ready: false,
+      refusal: { code: 'jellyfin_not_ready', facts: { pair, reason: 'login_undelivered' } },
+    });
+  });
+
+  const nobody = { person_id: null, slot: null, linked_by: null } as const;
+  it.each([
+    ['the Emby account is linked to nobody', nobody, {}, 10],
+    ['the Jellyfin account is linked to nobody', {}, nobody, 20],
+    ['both are linked to nobody', nobody, nobody, 10],
+    ['they are linked to two people', {}, { person_id: personId(2) }, null],
+    ['one is also protected and missing', { protected: true, missing_since: T1 }, nobody, 20],
+  ] as const)('is refused with `not_linked` when %s', (_case, first, second, id) => {
+    expect(check(first, second)).toEqual({
+      ready: false,
+      refusal: {
+        code: 'not_linked',
+        facts: { account: id === null ? null : expect.objectContaining({ id }) },
+      },
+    });
+  });
+
+  it.each([
+    ['Emby', { missing_since: T1 }, {}, 10],
+    ['Jellyfin', {}, { missing_since: T1 }, 20],
+    ['Jellyfin (also off and not set up)', {}, { ...OFF, missing_since: T1, set_up_at: null }, 20],
+  ] as const)(
+    'is refused with `account_missing` for the %s account',
+    (_case, first, second, id) => {
+      expect(check(first, second)).toEqual({
+        ready: false,
+        refusal: {
+          code: 'account_missing',
+          facts: { account: expect.objectContaining({ id, missing_since: T1 }) },
+        },
+      });
+    },
+  );
+
+  it('leaves to the caller whether the Emby account is on', () => {
+    expect(check(OFF)).toEqual({ ready: true });
+  });
+
+  it.each([
+    ['emby', { protected: true }, {}, 10],
+    ['jellyfin', {}, { protected: true }, 20],
+    ['jellyfin', {}, { protected: true, missing_since: T1 }, 20],
+  ] as const)('is refused for a protected %s account', (server, first, second, id) => {
+    expect(check(first, second)).toEqual({
+      ready: false,
+      refusal: {
+        code: 'protected_account',
+        facts: { account: expect.objectContaining({ id, server, protected: true }) },
+      },
+    });
+  });
+
+  it.each([
+    'helper_missing',
+    'folder_missing',
+    'no_file',
+    'file_too_old',
+    'file_unreadable',
+    'wrong_server',
+  ] as const)('is refused with the reason %s of either file', (reason) => {
+    const bad: FileReady = { ready: false, reason, last_good_at: T0 };
+    const facts = { reason, made_at: T0 };
+    expect(check({}, {}, [], { history: bad, items: READY })).toEqual({
+      ready: false,
+      refusal: { code: 'history_not_ready', facts },
+    });
+    expect(check({}, {}, [], { history: READY, items: bad })).toEqual({
+      ready: false,
+      refusal: { code: 'items_not_ready', facts },
+    });
+  });
+
+  it('compares the server of the Emby account too', () => {
+    expect(check({ server_id: 'emby-new' as ServerId<'emby'> })).toMatchObject({
+      refusal: { facts: { reason: 'not_copied' } },
+    });
+  });
+});
+
+describe('an account as an answer names it', () => {
+  it.each([
+    [{ is_on: true, off_by: null, off_at: null }, null],
+    [{ is_on: false, off_by: 'owner', off_at: T0 }, 'owner'],
+    [{ is_on: false, off_by: 'plan', off_at: T0 }, 'plan'],
+    [{ is_on: false, off_by: 'emby_ended', off_at: T0 }, 'emby_ended'],
+    [{ is_on: false, off_by: null, off_at: null }, 'somebody_else'],
+  ] as const)('%j is off because of %s', (state, off) => {
+    expect(accountFact(emby(state))).toEqual({
+      id: 10,
+      server: 'emby',
+      name: 'river',
+      slot: 1,
+      is_on: state.is_on,
+      off,
+      protected: false,
+      missing_since: null,
+      set_up: true,
+    });
+  });
+
+  it('says that a made account is not set up yet, and leaves the server IDs out', () => {
+    const fact = accountFact(jellyfin({ set_up_at: null }));
+    expect(fact.set_up).toBe(false);
+    expect(JSON.stringify(fact)).not.toMatch(/j-river|jellyfin-server/);
+  });
+});

@@ -649,6 +649,8 @@ class WorkEngine implements Engine {
     const halts = new Map<number, Halt>();
     const start = this.records.work(id)!;
     const plan = this.plan(start)!;
+    // A step stopped before the app did, or before the owner left the work and checked it.
+    if (start.facts.halted) return this.conclude(id, halts);
     const first = this.standing(this.records, start).next;
     // Asked before anything is read. `step` asks it again.
     const gone = first && this.reasonGone(this.records, start, first);
@@ -660,8 +662,9 @@ class WorkEngine implements Engine {
         if (!first) return this.conclude(id, halts);
         // It counts for the first step, and so for all that wait for it.
         for (const { n } of plan.steps(start, this.records)) halts.set(n, halted);
-        if (!this.passOver(id, halted)) this.conclude(id, halts);
-        return;
+        if (this.passOver(id, halted)) return;
+        this.noteStop(id, halted);
+        return this.conclude(id, halts);
       }
     }
     for (;;) {
@@ -714,6 +717,7 @@ class WorkEngine implements Engine {
       if (!goes_on || nothing) return goes_on;
       const halted = says as Halt;
       if (this.passOver(id, halted)) return false;
+      this.noteStop(id, halted);
       halts.set(n, halted);
       return true;
     };
@@ -851,6 +855,14 @@ class WorkEngine implements Engine {
     });
   }
 
+  /** Written down at once, because the result of another step can take days, and the app can stop. */
+  private noteStop(id: WorkId, halted: Halt): void {
+    if (halted.how !== 'stop') return;
+    this.records.change((change) => {
+      if (!change.work(id)!.facts.halted) change.saveWorkFacts(id, { halted: halted.refusal });
+    });
+  }
+
   /** Nothing more can be done in this pass: what the work is now. */
   private conclude(id: WorkId, halts: ReadonlyMap<number, Halt>): void {
     this.records.change((change) => {
@@ -861,14 +873,15 @@ class WorkEngine implements Engine {
       const read = halted.find((each) => each.how === 'wait');
       if (read && work.facts.waiting_since === null)
         change.saveWorkFacts(id, { waiting_since: new Date(this.now()).toISOString() });
-      if (next) return change.moveWork(id, ITS_TURN); // In the other lane, or the app is closing.
+      const stopped = work.facts.halted;
+      // In the other lane, or the app is closing.
+      if (next && !stopped) return change.moveWork(id, ITS_TURN);
       if (this.notKnown(change, work).length) return change.moveWork(id, CHECKING);
-      const stopped = halted.find((each) => each.how === 'stop');
       // A step that stopped ends the work, also while another one waits for its server or for a
       // file: with the work still open, the next pass would check the stopped step again and send
       // it, and the app never tries again by itself (D).
       if (stopped) {
-        const refusal = failed ? whyItFailed(change, failed) : stopped.refusal;
+        const refusal = failed ? whyItFailed(change, failed) : stopped;
         return endWithCode(change, work, { state: 'stopped', refusal });
       }
       if (read && !this.hourIsOver(work)) {
@@ -1066,7 +1079,12 @@ class WorkEngine implements Engine {
       if (work.by === 'automatic') change.takeOverWork(id);
       // The files go too: nothing of this work is sent or unknown here, so no step needs them, and
       // a later try with files of days ago would only ever be told that they are too old.
-      const fresh = { waiting_since: null, files: null, ...(asked ? { asked } : {}) };
+      const fresh = {
+        waiting_since: null,
+        files: null,
+        halted: null,
+        ...(asked ? { asked } : {}),
+      };
       change.saveWorkFacts(id, fresh);
       change.moveWork(id, ITS_TURN);
     });

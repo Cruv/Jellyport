@@ -53,7 +53,7 @@ function script() {
     file_is_usable: true,
     /** The number of the work whose plan fails. */
     broken: null as WorkId | null,
-    plan_check: 'passes' as 'passes' | 'throws',
+    plan_check: 'passes' as 'passes' | 'throws' | Halt,
     copy_check: 'passes' as 'passes' | 'throws',
     copy: null as
       ((step: StepRef<'copy'>, stop: AbortSignal) => Promise<Ended<'copy'> | null>) | null,
@@ -158,7 +158,7 @@ function script() {
       },
       check: async () => {
         if (says.plan_check === 'throws') throw new Error('about somebody');
-        return null;
+        return says.plan_check === 'passes' ? null : says.plan_check;
       },
       reason_gone: () => says.reason_gone,
       may_try_again: () => says.may_try_again,
@@ -406,6 +406,140 @@ describe('steps that are independent', () => {
     expect(sent).toEqual(['shut_door']);
     expect(work.work(id).state).toBe('stopped');
   });
+
+  describe('of which one has no result while another one stopped at its check', () => {
+    const PAIR = { pair: null, reason: 'jellyfin_off' } as const;
+    const EMBY_WAITS = refuse('media_offline', { server: 'emby' });
+    /** The first is sent and its answer is lost. The second stops, and its check would pass later. */
+    async function lostAndStopped() {
+      const { says, sent, checked, more } = script();
+      await start({ more });
+      const { a, b, c } = names();
+      says.send.set('Aunt Rosalind', { throws: true });
+      says.check.set('blank_page', { how: 'stop', refusal: refuse('jellyfin_not_ready', PAIR) });
+      const id = turnOff('shut_door', a, b, c);
+      await work.settle();
+      expect(work.steps(id)).toEqual(['turn_off unknown result_unknown', 'turn_off done']);
+      expect(work.work(id).state).toBe('checking');
+      says.check.clear();
+      const facts = { item: 0, planned: { before: 'before' as never, after: 'after' as never } };
+      const read = (how: 'done' | 'not_done') =>
+        void says.settle.set(
+          'Aunt Rosalind',
+          how === 'done'
+            ? { state: 'done', value: { ...facts, is_on: null } }
+            : { state: 'not_done', refusal: refuse('no_effect') },
+        );
+      return { says, sent, checked, id, read };
+    }
+    const FIRST = ['Aunt Rosalind', 'shut_door'];
+    const STOPPED = {
+      state: 'stopped',
+      code: 'jellyfin_not_ready',
+      facts: { stopped: { facts: PAIR } },
+    };
+
+    it.each(['', 'and the app is started again, '])(
+      '%sthe work stops when the result is read, and nothing more is sent by itself',
+      async (restarted) => {
+        const { sent, checked, id, read } = await lostAndStopped();
+        await work.later(10 * MINUTE); // Read once more, and still not known.
+        if (restarted) await work.restart();
+        await work.settle();
+        expect(work.work(id).state).toBe('checking');
+        read('done');
+        await work.later(10 * MINUTE);
+        expect(work.work(id)).toMatchObject(STOPPED);
+        for (let hours = 0; hours < 3; hours++) await work.later(60 * MINUTE);
+        expect(work.work(id)).toMatchObject(STOPPED);
+        expect(sent).toEqual(FIRST);
+        expect(checked.filter((name) => name === 'blank_page')).toHaveLength(1);
+        expect(work.history('shut_door')).toEqual(['work_ended']);
+      },
+    );
+
+    it('"Try again" after that asks its check anew, and sends when it may', async () => {
+      const { says, sent, id, read } = await lostAndStopped();
+      read('done');
+      await work.later(10 * MINUTE);
+      says.check.set('blank_page', { how: 'stop', refusal: refuse('no_effect') });
+      expect(work.engine.again(id, null)).toMatchObject({ ok: true });
+      await work.engine.idle();
+      // The new reason, and not the old one.
+      expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'no_effect' });
+      expect(sent).toEqual(FIRST);
+      says.check.clear();
+      expect(work.engine.again(id, null)).toMatchObject({ ok: true });
+      await work.engine.idle();
+      expect(work.work(id)).toMatchObject({ state: 'done', code: null });
+      expect(sent).toEqual([...FIRST, 'blank_page']);
+    });
+
+    it('the work stops with the code of the first when that did nothing', async () => {
+      const { sent, id, read } = await lostAndStopped();
+      read('not_done');
+      await work.later(10 * MINUTE);
+      await work.later(60 * MINUTE);
+      expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'no_effect' });
+      expect(sent).toEqual(FIRST);
+    });
+
+    it('"Check" on the work that the owner left settles it, and sends nothing', async () => {
+      const { sent, id, read } = await lostAndStopped();
+      work.records.change((change) =>
+        change.endWork(id, { state: 'stopped', refusal: refuse('result_unknown') }),
+      );
+      read('done');
+      expect(await work.engine.check(id)).toMatchObject({ ok: true });
+      await work.later(MINUTE);
+      expect(work.work(id)).toMatchObject(STOPPED);
+      expect(sent).toEqual(FIRST);
+    });
+
+    it('a check of the whole work that stops counts the same', async () => {
+      const { says, sent, more } = script();
+      await start({ more });
+      const { a, b } = names();
+      says.send.set('Aunt Rosalind', { throws: true });
+      says.check.set('blank_page', { how: 'wait', for: 'emby', refusal: EMBY_WAITS });
+      const id = turnOff('shut_door', a, b);
+      await work.settle();
+      expect(work.work(id).state).toBe('checking');
+      // The second is tried again meanwhile, and now the whole work may not go on.
+      says.check.clear();
+      says.plan_check = { how: 'stop', refusal: refuse('jellyfin_not_ready', PAIR) };
+      await work.later(MINUTE);
+      await work.later(MINUTE);
+      expect(work.work(id).state).toBe('checking');
+      says.plan_check = 'passes';
+      await work.later(60 * MINUTE);
+      expect(sent).toEqual(['Aunt Rosalind']);
+      expect(work.work(id).state).toBe('checking');
+    });
+  });
+
+  it.each(['killed', 'closed'])(
+    'stop the work when the app is %s after one stopped',
+    async (how) => {
+      const { says, sent, more } = script();
+      await start({ more });
+      const { a, b } = names();
+      says.check.set('Aunt Rosalind', { how: 'stop', refusal: refuse('no_effect') });
+      let ends: Promise<void> | null = null;
+      says.check.set('blank_page', () => {
+        ends ??= how === 'killed' ? work.kill() : work.stop();
+      });
+      const id = turnOff('shut_door', a, b);
+      work.engine.run();
+      await expect.poll(() => ends).not.toBeNull();
+      await ends;
+      says.check.clear();
+      await work.start();
+      await work.settle();
+      expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'no_effect' });
+      expect(sent).toEqual([]);
+    },
+  );
 
   it('"Try again" gives up the files the work had chosen, so the next try chooses anew', async () => {
     const { says, more } = script();

@@ -217,6 +217,45 @@ describe('End Emby', () => {
       again = ['send_message']; // One by each End Emby.
     });
 
+    it('tells somebody else who has the accounts now, although the one before was told', async () => {
+      await waiting();
+      expect(m.work.delivered(NAME)).toHaveLength(1);
+      m.work.keep('fenwick', 'free');
+      m.work.records.change((change) => {
+        for (const server of ['emby', 'jellyfin'] as const) {
+          change.unlinkAccount(m.id(server, NAME));
+          change.linkAccount(m.id(server, NAME), m.work.person('fenwick').id, 1);
+        }
+      });
+      const second = m.endEmby('fenwick', [NAME, NAME]);
+      await m.work.settle();
+      expect(m.writes('set_policy')).toHaveLength(1);
+      expect(m.work.steps(second)).toEqual(ENDED.slice(0, 2));
+      expect(m.work.delivered('fenwick')).toHaveLength(1);
+      expect(m.work.delivered(NAME)).toHaveLength(1);
+    });
+
+    it('tells the person again when the message is about another Jellyfin account', async () => {
+      const other = 'kestrel_too';
+      m.work.keep(NAME, 'free'); // So that a second slot is covered.
+      m.work.world.jellyfin.state.add({ name: other });
+      m.work.read('jellyfin');
+      m.work.records.change((change) => {
+        change.linkAccount(m.id('jellyfin', other), m.work.person(NAME).id, 2);
+        change.setAccountSetUp(m.id('jellyfin', other), new Date().toISOString());
+      });
+      const copy = m.copy(NAME, [NAME, other]);
+      await m.work.settle();
+      expect(m.work.work(copy).state).toBe('done');
+      await waiting();
+      expect(m.work.delivered(NAME)).toHaveLength(1);
+      const second = m.endEmby(NAME, [NAME, other]);
+      await m.work.settle();
+      expect(m.writes('set_policy')).toHaveLength(1);
+      expect(m.work.steps(second)).toEqual(ENDED.slice(0, 2));
+      expect(m.work.delivered(NAME)).toHaveLength(2);
+    });
+
     it('does not tell the person again, however often it is asked for', async () => {
       await waiting();
       for (let n = 0; n < 2; n++) {

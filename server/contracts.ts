@@ -1164,12 +1164,20 @@ export type GateCode = Extract<
  * From 1.2. For 2.1, 2.4 and 2.5 to 2.7.
  */
 export interface MediaGate {
-  /** Reads the server ID behind an address and key that are not saved yet (E). */
+  /**
+   * Reads the server ID behind an address and key that are not saved yet (E). With `expected`, the
+   * ID of the server that is saved, the server's public information is read first, without the
+   * key, and the key is sent only when the ID there is that one: a saved key never reaches another
+   * server (`wrong_server`). Without it the key goes to the address the owner just typed.
+   */
   identify<S extends MediaServer>(
     server: S,
     url: PlainText,
     key: Secret,
-  ): Promise<Result<ServerId<S>, 'media_offline' | 'media_refused' | 'unexpected'>>;
+    expected?: ServerId<S> | null,
+  ): Promise<
+    Result<ServerId<S>, 'media_offline' | 'media_refused' | 'unexpected' | 'wrong_server'>
+  >;
   accounts<S extends MediaServer>(server: S): Promise<AccountList<S>>;
   /**
    * The accounts of a server that is not saved yet, read with the address and key just typed (E):

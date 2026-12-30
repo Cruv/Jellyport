@@ -1131,6 +1131,11 @@ export interface MediaGate {
     key: Secret,
   ): Promise<Result<ServerId<S>, 'media_offline' | 'media_refused' | 'unexpected'>>;
   accounts<S extends MediaServer>(server: S): Promise<AccountList<S>>;
+  /**
+   * The accounts of a server that is not saved yet, read with the address and key just typed (E):
+   * first setup lists the possible templates from it. It reads and never writes. For 1.6.
+   */
+  accountsAt<S extends MediaServer>(server: S, url: PlainText, key: Secret): Promise<AccountList<S>>;
   account<S extends MediaServer>(target: Target<S>): Promise<Result<ReadAccount<S>, GateCode>>;
   /** The one small read of both folder lists, for `proposePaths` (B). */
   folders(): Promise<Result<{ readonly emby: unknown; readonly jellyfin: unknown }, GateCode>>;
@@ -1182,6 +1187,8 @@ export interface MediaGate {
     may_be_off: boolean,
   ): Promise<Result<TransferClient, GateCode | 'jellyfin_not_ready'>>;
   openTransferReader(target: Target<'jellyfin'>): Promise<Result<TransferReader, GateCode>>;
+  /** Stops the gate when the app closes: requests that are still out are ended. For 3.2. */
+  close(): void;
 }
 
 /**
@@ -1533,7 +1540,7 @@ export type RunWork = () => void;
  * From 1.6. For 1.7, 2.4, 2.5 and 3.2.
  */
 export type SessionStillGood = () => Promise<
-  Result<void, 'signed_out' | 'not_admin' | 'media_offline'>
+  Result<void, 'signed_out' | 'not_admin' | 'media_offline' | 'wrong_server'>
 >;
 
 /**

@@ -786,6 +786,11 @@ export interface NeedFacts {
     readonly kind: WorkKind;
     /** `result_unknown` while it has been checking for 30 minutes. */
     readonly refusal: Refusal<WorkCode>;
+    /**
+     * The accounts the work names and has not finished: which one is still on after a turn-off
+     * that stopped, for example. Empty for a copy and for End Emby, which have `pairs`.
+     */
+    readonly accounts: readonly AccountFact[];
     /** For another name: the slots whose name was refused. */
     readonly to_make: readonly SlotToMake[];
     /** For a new copy. */

@@ -680,6 +680,10 @@ export interface BackupStatus {
 /**
  * Which slots a person may use (F). A slot is in use while an account is linked to it, on, off or
  * missing. `covered` are the lowest slots in use, up to `allowed`. Free access allows three.
+ * `empty` are the slots with no account; by itself it allows nothing. `room` are the empty slots
+ * the plan still has room for: the lowest of `empty`, as many as `allowed` less the slots in use,
+ * and none when that is zero or less. Like every fact it describes and permits nothing: the task
+ * that makes an account asks again with a fresh reading.
  * From 1.8. For 2.2, 2.3, 2.5, 2.6 and 3.1.
  */
 export interface SlotsCovered {
@@ -688,6 +692,7 @@ export interface SlotsCovered {
   readonly covered: readonly Slot[];
   readonly not_covered: readonly Slot[];
   readonly empty: readonly Slot[];
+  readonly room: readonly Slot[];
 }
 
 // =============================================================================================

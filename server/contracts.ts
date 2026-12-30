@@ -1454,13 +1454,23 @@ export interface PairCopied {
   readonly last: StoredCopy | null;
 }
 
-/** Whether End Emby passes its check (D). From 1.8. For 2.2 and 2.7. */
+/**
+ * Whether End Emby passes its check (D). `not_linked`: the two accounts are not linked to one and
+ * the same person. `account_missing`: one of them is gone from its server. Whether the Emby account
+ * is on is not part of it; the `end_emby` row of H names that beside this check.
+ * From 1.8. For 2.2 and 2.7.
+ */
 export type EndEmbyReady =
   | { readonly ready: true }
   | {
       readonly ready: false;
       readonly refusal: Refusal<
-        'jellyfin_not_ready' | 'history_not_ready' | 'items_not_ready' | 'protected_account'
+        | 'not_linked'
+        | 'account_missing'
+        | 'jellyfin_not_ready'
+        | 'history_not_ready'
+        | 'items_not_ready'
+        | 'protected_account'
       >;
     };
 

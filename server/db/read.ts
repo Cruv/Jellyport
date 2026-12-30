@@ -107,6 +107,7 @@ export class RecordsReader implements RecordsRead {
             template && (!template.is_on || template.missing_since !== null)
               ? null
               : jellyfin.template_id,
+          template_chosen: jellyfin.template_id !== null,
         },
         emby: { connected: this.setting('emby').state === 'connected' },
         discord: { on: discord.on, server_id: discord.server_id },

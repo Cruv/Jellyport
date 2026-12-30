@@ -196,7 +196,11 @@ describe('`seen` of a person', () => {
   it('changes by one fact alone: another template that can be used as well', () => {
     const second = { ...template, id: jellyfinId(28), account_id: onJellyfin('j-template-2') };
     const view = { ...base, accounts: [...base.accounts, second] };
-    const jellyfinSettings = { connected: true, template_id: second.account_id };
+    const jellyfinSettings = {
+      connected: true,
+      template_id: second.account_id,
+      template_chosen: true,
+    };
     check(view, false);
     check({ ...view, settings: { ...base.settings, jellyfin: jellyfinSettings } }, true);
   });
@@ -366,8 +370,16 @@ describe('`seen` of a person', () => {
     ],
     ['one required role less', { plans: { ...PLANS, required_role_ids: [role('tos')] } }, false],
     ['Jellyfin disconnected', { jellyfin: { ...settings.jellyfin, connected: false } }, true],
-    ['no template', { jellyfin: { ...settings.jellyfin, template_id: null } }, true],
-    ['another template', { jellyfin: { connected: true, template_id: onJellyfin('j-2') } }, true],
+    [
+      'no template',
+      { jellyfin: { ...settings.jellyfin, template_id: null, template_chosen: false } },
+      true,
+    ],
+    [
+      'another template',
+      { jellyfin: { connected: true, template_id: onJellyfin('j-2'), template_chosen: true } },
+      true,
+    ],
     ['Emby disconnected', { emby: { connected: false } }, true],
     ['Discord off', { discord: { ...settings.discord, on: false } }, true],
     ['another Discord server', { discord: { on: true, server_id: 'guild-2' as DiscordId } }, true],

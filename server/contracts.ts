@@ -627,6 +627,8 @@ export interface RecordsView {
       readonly connected: boolean;
       /** Usable here means chosen, on and not missing. The gate finds anything else (H). */
       readonly template_id: ServerAccountId<'jellyfin'> | null;
+      /** A template is chosen, usable or not: tells `template_unusable` from `no_template` (H). */
+      readonly template_chosen: boolean;
     };
     readonly emby: { readonly connected: boolean };
     readonly discord: { readonly on: boolean; readonly server_id: DiscordId | null };
@@ -1571,6 +1573,22 @@ export type Matches = (records: RecordsView, now: Time) => MatchesAnswer;
 
 /** `questions` (F), a pure function. From 2.2. For 3.1 and 3.2. */
 export type Questions = (...input: PeopleInput) => readonly Need[];
+
+/**
+ * What "leave it" holds for a question that is open about this person now, as text: the occasion,
+ * the plan, the baseline, the number allowed or the work ID (F, table of questions, last column).
+ * Null while the question is not asked, and then "leave it" is refused. It must be exactly the text
+ * that `questions` compares the saved answers with. From 2.2, handed in by 3.2. For 2.3.
+ */
+export type LeftHolds = (
+  records: RecordsView,
+  about: {
+    readonly person_id: PersonId;
+    readonly question: LeavableQuestion;
+    /** Only for `work_stopped`. */
+    readonly work_id: WorkId | null;
+  },
+) => PlainText | null;
 
 // =============================================================================================
 // What the finished parts call in each other (section 5, "Answers")

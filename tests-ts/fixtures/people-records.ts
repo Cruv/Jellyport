@@ -145,7 +145,7 @@ export const records = (change: Partial<RecordsView> = {}): RecordsView => ({
       make: { on_since: null, ever_on: false },
       turn_off: { on_since: null, ever_on: false },
     },
-    jellyfin: { connected: true, template_id: onJellyfin('j-template') },
+    jellyfin: { connected: true, template_id: onJellyfin('j-template'), template_chosen: true },
     emby: { connected: true },
     discord: { on: true, server_id: 'guild' as DiscordId },
   },

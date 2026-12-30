@@ -587,13 +587,13 @@ describe('settings', () => {
       }),
     );
     const shown = () => records.view().settings.jellyfin;
-    expect(shown()).toEqual({ connected: true, template_id });
+    expect(shown()).toEqual({ connected: true, template_id, template_chosen: true });
     addAccount('jellyfin', 'template');
     expect(shown().template_id).toBe(template_id);
     addAccount('jellyfin', 'template', { is_on: false });
-    expect(shown().template_id).toBeNull();
+    expect(shown()).toEqual({ connected: true, template_id: null, template_chosen: true });
     addAccount('jellyfin', 'template', { missing_since: LATER });
-    expect(shown().template_id).toBeNull();
+    expect(shown()).toEqual({ connected: true, template_id: null, template_chosen: true });
   });
 });
 

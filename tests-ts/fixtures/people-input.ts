@@ -14,6 +14,7 @@ import type {
 import type {
   AccountFact,
   BackupStatus,
+  DiscordId,
   Guess,
   LeavableQuestion,
   MatchesAnswer,
@@ -287,6 +288,9 @@ export const JELLYFIN_GONE = {
 } as const;
 /** Emby was disconnected. Its accounts keep what the last reading said. */
 export const EMBY_GONE = { emby: { connected: false } } as const;
+/** Discord was switched off, and its server is still known. */
+export const DISCORD_OFF = { discord: { on: false, server_id: 'guild' as DiscordId } } as const;
+export const NO_DISCORD_SERVER = { discord: { on: true, server_id: null } } as const;
 
 /**
  * The questions with a "leave it" for which `leftFor` gives nothing: an answer that is offered and

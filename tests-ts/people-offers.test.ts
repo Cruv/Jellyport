@@ -8,6 +8,8 @@ import { refuse } from '../server/refuse.js';
 import {
   ago,
   cannotBeLeft,
+  DISCORD_OFF,
+  discordRead,
   EMBY_GONE,
   everyGiven,
   given,
@@ -839,10 +841,24 @@ describe('by hand', () => {
     ],
     ['missing', { accounts: [emby({ missing_since: T1 }), jellyfin()] }, [20]],
     ['Emby is not connected', { accounts: [emby(), jellyfin()], settings: EMBY_GONE }, [10, 20]],
-    ['`lost_plan` asks', { people: [lapsed(60)], accounts: [jellyfin()] }, null],
+    ['`lost_plan` offers it', { people: [lapsed(60)], accounts: [jellyfin()] }, null],
     ['the loss is not confirmed yet', { people: [lapsed(5)], accounts: [jellyfin()] }, [20]],
   ])('turn_off: %s', (_name, change, expected) => {
     expect(ids(byHand('turn_off', change)?.accounts)).toEqual(expected);
+  });
+
+  it.each<[string, Given]>([
+    ['a chosen role is missing', { readings: discordRead({ code: 'role_missing' }) }],
+    ['the baseline is erased', { readings: discordRead({ baseline_at: null }) }],
+    ['Discord is switched off', { settings: DISCORD_OFF }],
+  ])('turn_off: `lost_plan` asks and cannot offer it, because %s', (_name, unclear) => {
+    const lost = { people: [lapsed(60)], accounts: [emby(), jellyfin()] };
+    expect(codes(lost).needs).toEqual(['lost_plan']);
+    expect(codes(lost).by_hand).not.toContain('turn_off');
+    expect(codes({ ...lost, ...unclear }).needs).toEqual(['lost_plan']);
+    expect(ids(byHand('turn_off', { ...lost, ...unclear })?.accounts)).toEqual([10, 20]);
+    // Free access is an answer of the question all the time.
+    expect(codes({ ...lost, ...unclear }).by_hand).not.toContain('give_free');
   });
 
   const three = [

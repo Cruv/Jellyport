@@ -51,6 +51,7 @@ import {
   CURRENT,
   DAY,
   cannotBeLeft,
+  DISCORD_OFF,
   EMBY_GONE,
   everyGiven,
   discordRead,
@@ -58,6 +59,7 @@ import {
   guess,
   JELLYFIN_GONE,
   lapsed,
+  NO_DISCORD_SERVER,
   NO_TEMPLATE,
   off,
   OLD_FILE,
@@ -741,12 +743,14 @@ describe('lost_plan', () => {
     const roleMissing = discordRead({ code: 'role_missing' });
     const erased = discordRead({ baseline_at: null });
     const answers = (change: Given) => own('lost_plan', { accounts, ...change })?.answers;
-    it.each([
-      ['a chosen role is missing', roleMissing],
-      ['the baseline is erased', erased],
-    ])('while %s', (_name, readings) => {
+    it.each<[string, Given]>([
+      ['a chosen role is missing', { readings: roleMissing }],
+      ['the baseline is erased', { readings: erased }],
+      ['Discord is switched off', { settings: DISCORD_OFF }],
+      ['no Discord server is chosen', { settings: NO_DISCORD_SERVER }],
+    ])('while %s', (_name, unclear) => {
       expect(answers({ people: [gone] })).toEqual(['give_free', 'turn_off', 'leave']);
-      expect(answers({ people: [gone], readings })).toEqual(['give_free', 'leave']);
+      expect(answers({ people: [gone], ...unclear })).toEqual(['give_free', 'leave']);
     });
     it('but does while the last reading failed in another way', () => {
       const readings = discordRead({ code: 'discord_offline' });
@@ -1726,7 +1730,7 @@ describe('work_stopped', () => {
 
   describe('turning on or off is not tried again where that can only answer `changed`', () => {
     const LEAVE = ['leave'];
-    const J = { server_id: JELLYFIN_SERVER, account_id: onJellyfin('j-river') };
+    const J = { server: 'jellyfin', server_id: JELLYFIN_SERVER, account_id: onJellyfin('j-river') };
     const J2 = { ...J, account_id: onJellyfin('j-river-2') };
     const roleMissing = discordRead({ code: 'role_missing' });
     const erased = discordRead({ baseline_at: null });
@@ -1755,6 +1759,8 @@ describe('work_stopped', () => {
         ],
         ['the baseline is erased (D16)', { people: [loses] }, { readings: erased }],
         ['a chosen role is missing (D5)', { people: [loses] }, { readings: roleMissing }],
+        ['Discord is switched off (T11)', { people: [loses] }, { settings: DISCORD_OFF }],
+        ['no Discord server is chosen', { people: [loses] }, { settings: NO_DISCORD_SERVER }],
         [
           'the decrease no longer claims the account (D6)',
           { people: [loses] },
@@ -1784,6 +1790,7 @@ describe('work_stopped', () => {
 
       it.each<[string, Given]>([
         ['a chosen role is missing (D7)', { readings: roleMissing }],
+        ['Discord is switched off', { settings: DISCORD_OFF }],
         ['the baseline is erased', { readings: erased }],
         ['two plan roles', { people: [twoPlans()] }],
       ])('after free access ended: %s', (_name, after) => {
@@ -1813,6 +1820,7 @@ describe('work_stopped', () => {
         const ended = { people: [added], accounts: second, work: [offBecause('free_ended')] };
         expect(answers({ ...ended, readings: roleMissing })).toEqual([again]);
         expect(answers({ ...ended, readings: erased })).toEqual([again]);
+        expect(answers({ ...ended, settings: DISCORD_OFF })).toEqual([again]);
       });
       it('and automatic work goes by the plan whatever it says', () => {
         const auto = offBecause('owner', { occasion: seenAgo(60) });
@@ -1900,6 +1908,46 @@ describe('work_stopped', () => {
         expect(answers(given_(...half))).toEqual([again]);
         expect(answers(given_(...half, newer(J2)))).toEqual([LEAVE]);
       });
+    });
+  });
+
+  describe('names an account that later work named and never reached (T12)', () => {
+    const J = { server: 'jellyfin', server_id: JELLYFIN_SERVER, account_id: onJellyfin('j-river') };
+    const both = { accounts: [jellyfinId(20), jellyfinId(21)] };
+    /** Turning on both stopped, and then turning off the first did. */
+    const given_ = (newer: object, ...steps: Step[]): Given => ({
+      people: [payer('brigantine')],
+      accounts: [jellyfin(off('owner')), secondJellyfin(off('owner'))],
+      work: [work('turn_on', both, { refusal: stop }), turnOff('owner', { id: 31, ...newer })],
+      steps,
+    });
+    const says = (change: Given) =>
+      asked('work_stopped', change)
+        .filter((need) => need.facts.work_id === 30)
+        .map(({ answers, facts }) => [answers, ids(facts.accounts)]);
+    const newer = (change: object = {}) =>
+      step('turn_off', 'done', { work_id: 31, target: J, ...change });
+    const cancelled = { refusal: refuse('stopped_by_owner', { copy: null }) };
+
+    it('because trying again would switch it', () => {
+      expect(says(given_({}))).toEqual([[again, [20, 21]]]);
+      expect(says(given_(cancelled))).toEqual([[again, [20, 21]]]);
+      const refused = newer({ state: 'refused', code: 'media_refused' });
+      expect(says(given_({}, refused))).toEqual([[again, [20, 21]]]);
+    });
+    it('but not one that it has decided about, or is still to come to', () => {
+      expect(says(given_({}, newer()))).toEqual([[again, [21]]]);
+      const running = { refusal: undefined, state: 'running' };
+      expect(says(given_(running))).toEqual([[['leave'], [21]]]);
+    });
+    it('nor one that trying again does not come to', () => {
+      const own_ = step('turn_on', 'done', { target: J });
+      expect(says(given_(cancelled, own_))).toEqual([[again, [21]]]);
+    });
+    it('and is not asked about for that account alone', () => {
+      const alone = { ...given_({}), work: [turnOn(), turnOff('owner', { id: 31 })] };
+      expect(says(alone)).toEqual([]);
+      expect(says({ ...alone, work: [turnOn()] })).toEqual([[again, [20]]]);
     });
   });
 
@@ -2420,6 +2468,7 @@ describe('a stopped End Emby and the last day', () => {
 
   describe('is not tried again where the engine leaves alone what newer work has switched', () => {
     const [A, B] = ['e-river', 'e-river-2'].map((id) => ({
+      server: 'emby',
       server_id: EMBY_SERVER,
       account_id: onEmby(id),
     }));
@@ -2491,6 +2540,7 @@ describe('a stopped End Emby and the last day', () => {
         ['is another kind of step', newer(A, { action: 'copy' })],
         ['is for another account', newer(B)],
         ['is for that ID on another server', newer({ ...A, server_id: 'other-server' })],
+        ['is for the same IDs on the other kind of server', newer({ ...A, server: 'jellyfin' })],
         ['is its own, of an earlier try', newer(A, { work_id: 30, n: 7, facts: { item: 9 } })],
       ])('but is tried again when the newer step %s', (_, other) => {
         expect(answered(one(other))).toEqual(AGAIN);

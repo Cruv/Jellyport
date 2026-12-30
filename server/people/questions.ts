@@ -305,19 +305,23 @@ export const makingIsOffered = (it: Situation) =>
   !isHeldBack(it);
 
 /**
- * Whether the engine turns nobody off by the plan now: two plan roles, a chosen role that does not
- * exist, or another server or role and no reading since. Then nobody knows who pays, and such work
- * only stops (7, "2.6 reviews"). What the owner asks for by hand needs no plan.
+ * Whether the engine turns nobody off by the plan now: two plan roles, Discord switched off, a chosen
+ * role that does not exist, or another server or role and no reading since. Then nobody knows who
+ * pays, and such work only stops (7, "2.6 reviews"). What the owner asks for by hand needs no plan.
  *
- * DECISION: the last two not for somebody who was added by name, as in the engine: they have no
+ * DECISION: all but the first not for somebody who was added by name, as in the engine: they have no
  * roles that Discord could be wrong about.
  */
 function planIsUnclear(it: Situation): boolean {
-  const { discord } = it.world.records.readings;
+  const { readings, settings } = it.world.records;
+  const { on, server_id } = settings.discord;
   return (
     hasTwoPlans(it) ||
     (it.person.discord_id !== null &&
-      (discord?.baseline_at === null || discord?.code === 'role_missing'))
+      (!on ||
+        server_id === null ||
+        readings.discord?.baseline_at === null ||
+        readings.discord?.code === 'role_missing'))
   );
 }
 
@@ -486,7 +490,8 @@ function switchedSince(world: World, work: Work, id: AccountId): boolean {
           step.state !== 'waiting' &&
           step.state !== 'refused' &&
           step.code !== 'no_effect' &&
-          step.target?.server_id === account.server_id &&
+          step.target?.server === account.server &&
+          step.target.server_id === account.server_id &&
           step.target.account_id === account.account_id,
       ),
   );
@@ -586,9 +591,9 @@ function unfinished(it: Situation, work: Work): Unfinished {
     const makes = typeof to === 'object' && (jellyfin?.set_up_at ?? null) === null ? to.slot : null;
     return done ? [] : [{ emby, jellyfin, makes }];
   });
-  const accounts = it.accounts.filter((account) => {
+  const toSwitch = it.accounts.filter((account) => {
     if (work.kind !== 'turn_on' && work.kind !== 'turn_off') return false;
-    if (!switches(work, account) || later.some((other) => switches(other, account))) return false;
+    if (!switches(work, account)) return false;
     if (work.kind === 'turn_on') return !isOn(it, account) && inSlots(account, it.slots.covered);
     return (
       account.is_on &&
@@ -596,6 +601,19 @@ function unfinished(it: Situation, work: Work): Unfinished {
       (work.facts.asked.because === 'owner' || !inSlots(account, it.slots.covered))
     );
   });
+  const isLater = (account: Account) => later.some((other) => switches(other, account));
+  /**
+   * Later work that named an account and ended before it reached it does not hold the engine back, so
+   * "try again" would switch that account, and the question has to name it (7, "2.6 reviews").
+   *
+   * DECISION: only beside an account that no later work named. Without one this work is not asked
+   * about, and the later work asks for itself.
+   */
+  const accounts = toSwitch.every(isLater)
+    ? []
+    : toSwitch.filter(
+        (account) => !isLater(account) || (!it.open && mayStillSwitch(it, work, account)),
+      );
   return { slots, accounts, pairs };
 }
 

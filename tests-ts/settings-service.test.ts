@@ -780,9 +780,14 @@ describe('Jellyfin', () => {
       (one) => one.id !== template_id && !one.policy.IsAdministrator && !one.policy.IsDisabled,
     )!;
     expect(await jellyfin({ template_id: dashed(other.id) })).toEqual(YES);
+    // It is saved as Jellyfin lists it, whatever form was given: the make and the gate ask the
+    // server for the template by the saved ID, and compare it as it is.
+    expect(records.setting('jellyfin').template_id).toBe(other.id);
     // The same one, written otherwise, is no new choice.
     other.policy.IsDisabled = true;
     expect(await jellyfin({ template_id: other.id })).toEqual(YES);
+    expect(await jellyfin({ template_id: dashed(other.id) })).toEqual(YES);
+    expect(records.setting('jellyfin').template_id).toBe(other.id);
   });
 
   it('a library scan is no failed test', async () => {

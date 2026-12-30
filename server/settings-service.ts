@@ -178,19 +178,26 @@ export class SettingsService {
     }
     // DECISION: only a newly chosen template is checked. One that became unusable is a fact that
     // Setup shows, and must not keep the owner from saving another field.
+    // The ID is saved as Jellyfin lists it, whatever form was given: the make and the gate ask the
+    // server for the template by the saved ID, and the make compares it as it is. The same one
+    // written otherwise is no new choice and keeps the saved form.
+    let chosen = template_id === null ? null : saved.template_id;
     if (template_id !== null && !sameId(template_id, saved.template_id)) {
       const accounts = await gate.accountsAt('jellyfin', url, key);
       if (!accounts.whole) return no(accounts.refusal);
       if (accounts.server_id !== saved.server_id)
         return no(refuse('wrong_server', { server: 'jellyfin' }));
-      if (!accounts.accounts.some((a) => a.usable_as_template && sameId(a.account_id, template_id)))
-        return no(refuse('template_unusable'));
+      const listed = accounts.accounts.find(
+        (a) => a.usable_as_template && sameId(a.account_id, template_id),
+      );
+      if (!listed) return no(refuse('template_unusable'));
+      chosen = listed.account_id;
     }
     const session = await still_good();
     if (!session.ok) return session;
     const result = this.save('jellyfin', body, (change) => {
       const { state, server_id } = saved;
-      const next = { state, url, key, server_id, key_name, public_url, template_id };
+      const next = { state, url, key, server_id, key_name, public_url, template_id: chosen };
       change.saveSetting('jellyfin', next);
     });
     if (!result.ok) return result;

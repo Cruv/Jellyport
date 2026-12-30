@@ -126,9 +126,10 @@ export function seenOfMatches(
   matches: Omit<MatchesAnswer, 'seen'>,
   people: readonly Pick<Person, 'id' | 'name'>[],
 ): Seen {
-  const named = new Set<PersonId | null>(
-    [...matches.same_name, ...matches.guesses, ...matches.can_be_picked].map((m) => m.person_id),
-  );
+  const named = new Set<PersonId | null>([
+    ...[...matches.same_name, ...matches.guesses, ...matches.can_be_picked].map((m) => m.person_id),
+    ...matches.fits_several.flatMap((m) => m.people),
+  ]);
   // `protected_no_move` is left out: no answer is about those accounts.
   return hash('matches', {
     same_name: inOrder(
@@ -142,6 +143,9 @@ export function seenOfMatches(
         inOrder(guess.reasons),
         guess.newcomer_since,
       ]),
+    ),
+    fits_several: inOrder(
+      matches.fits_several.map((m) => [accountShown(m.account), inOrder(m.people)]),
     ),
     rest: inOrder(matches.rest.map(accountShown)),
     can_be_picked: inOrder(

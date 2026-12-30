@@ -472,6 +472,7 @@ describe('`seen` of the matching list', () => {
   const list: Omit<MatchesAnswer, 'seen'> = {
     same_name: [same],
     guesses: [guess],
+    fits_several: [{ account: free(18, 'moor'), people: [personId(1), personId(2)] }],
     rest: [free(13, 'dell'), free(14, 'fen')],
     can_be_picked: [{ account: free(15, 'lake'), person_id: personId(3) }],
     protected_no_move: [free(16, 'root')],
@@ -502,6 +503,17 @@ describe('`seen` of the matching list', () => {
       false,
     ],
     ['the date of a newcomer', { guesses: [{ ...guess, newcomer_since: T1 }] }, true],
+    ['an account that fits several people is answered', { fits_several: [] }, true],
+    [
+      'whom such an account fits',
+      { fits_several: [{ ...list.fits_several[0]!, people: [personId(1), personId(3)] }] },
+      true,
+    ],
+    [
+      'the people it fits in another order',
+      { fits_several: [{ ...list.fits_several[0]!, people: [personId(2), personId(1)] }] },
+      false,
+    ],
     ['an account more in the rest', { rest: [...list.rest, free(17, 'glen')] }, true],
     ['an account less in the rest', { rest: list.rest.slice(1) }, true],
     ['the rest in another order', { rest: [...list.rest].reverse() }, false],

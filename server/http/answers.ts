@@ -974,6 +974,16 @@ export interface MatchesAnswer {
   readonly seen: Seen;
   readonly same_name: readonly Pick<Guess, 'account' | 'person_id' | 'slot'>[];
   readonly guesses: readonly Guess[];
+  /**
+   * Accounts that fit more than one person, with everybody they fit. They get no guess and are in
+   * no answer for several accounts at once: the owner picks one of the people, or somebody else,
+   * or says "not in Discord" for that account alone.
+   */
+  readonly fits_several: readonly {
+    readonly account: AccountFact;
+    readonly people: readonly PersonId[];
+  }[];
+  /** Accounts that fit nobody. Only these can be answered together as "not in Discord". */
   readonly rest: readonly AccountFact[];
   /** Also accounts of people who are not in Discord; `person_id` is theirs. */
   readonly can_be_picked: readonly {

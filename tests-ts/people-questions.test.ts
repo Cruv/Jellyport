@@ -11,6 +11,7 @@ import type {
   Occasion,
   PeopleInput,
   Person,
+  Step,
   StoredCopy,
 } from '../server/contracts.js';
 import { openRecords } from '../server/db/index.js';
@@ -2087,8 +2088,9 @@ describe('a stopped End Emby and the last day', () => {
   });
 
   describe('is tried again only when that turns off nothing it does not name', () => {
-    const turnedOn = turnOn({ state: 'done' });
-    it('not when later work turned the other account on', () => {
+    /** A turn-on that Emby refused. The account was turned on in Emby itself after that. */
+    const turnedOn = turnOn({ refusal: refused });
+    it('not when the other account was turned on outside this app', () => {
       // Emby refused both. The first was turned off by hand and on again.
       expect(answered(change([emby(), old], turnedOn))).toEqual([[['leave'], []]]);
       expect(named(change([emby(), old], turnedOn))).toEqual([11]);
@@ -2134,6 +2136,133 @@ describe('a stopped End Emby and the last day', () => {
     });
     it('while both are named and on, it is', () => {
       expect(answered(change([emby(), old]))).toEqual([[['again', 'leave'], []]]);
+    });
+  });
+
+  describe('is not tried again where the engine leaves alone what newer work has switched', () => {
+    const [A, B] = ['e-river', 'e-river-2'].map((id) => ({
+      server_id: EMBY_SERVER,
+      account_id: onEmby(id),
+    }));
+    /** A step of newer work. */
+    const newer = (target: object | undefined, more: object = {}) =>
+      step('turn_off', 'done', { work_id: 31, target, ...more });
+    const ofA = step('turn_off', 'refused', { target: A, code: 'media_refused' });
+    const ofB = step('turn_off', 'refused', {
+      n: 4,
+      facts: { item: 1 },
+      target: B,
+      code: 'media_refused',
+    });
+    const doneA = step('turn_off', 'done', { target: A });
+    const turnOff = (progress: object = {}) =>
+      work(
+        'turn_off',
+        { accounts: [FIRST.emby], because: 'owner' },
+        { id: 31, state: 'done', ...progress },
+      );
+    const AGAIN = [[['again', 'leave'], []]];
+    const LEAVE = [[['leave'], []]];
+
+    describe('with one account, turned off by newer work and on again in Emby itself', () => {
+      const alone = work('end_emby', { pairs: [FIRST] }, { refusal: refused });
+      const one = (...steps: Given['steps'] & object): Given => ({
+        people: [payer('brigantine')],
+        accounts: [emby(), old],
+        work: [alone, turnOff()],
+        steps: [ofA, ...steps],
+      });
+      it('only leaves it', () => {
+        expect(named(one(newer(A)))).toEqual([10]);
+        expect(answered(one(newer(A)))).toEqual(LEAVE);
+      });
+      it('also when the newer step found it so already, turned it on, or was not the last try', () => {
+        expect(answered(one(newer(A, { sent_at: null })))).toEqual(LEAVE);
+        expect(answered(one(newer(A, { action: 'turn_on' })))).toEqual(LEAVE);
+        const last = newer(A, { state: 'refused', attempt: 2 });
+        expect(answered(one(newer(A), last))).toEqual(LEAVE);
+      });
+      it('but is tried again while it is still off, which the engine passes as off already', () => {
+        const isOff = (off_at: string) => ({
+          ...one(newer(A)),
+          accounts: [emby({ ...off('owner'), off_at }), old],
+        });
+        expect(answered(isOff(ago(5)))).toEqual(AGAIN);
+        expect(answered(isOff(T1))).toEqual([[['again', 'copy', 'leave'], [10]]]);
+      });
+      it('also when the newer work is an End Emby that the owner stopped', () => {
+        const cancelled = later('end_emby', {
+          refusal: refuse('stopped_by_owner', { copy: null }),
+        });
+        expect(answered({ ...one(newer(A)), work: [alone, cancelled] })).toEqual(LEAVE);
+      });
+      it('also when the work had not come to its own step', () => {
+        expect(answered({ ...one(), steps: [newer(A)] })).toEqual(LEAVE);
+        expect(answered({ ...one(), steps: [] })).toEqual(AGAIN);
+      });
+      it.each<[string, Step]>([
+        ['was refused', newer(A, { state: 'refused' })],
+        ['is another kind of step', newer(A, { action: 'copy' })],
+        ['is for another account', newer(B)],
+        ['is for that ID on another server', newer({ ...A, server_id: 'other-server' })],
+        ['is its own, of an earlier try', newer(A, { work_id: 30, n: 7, facts: { item: 9 } })],
+      ])('but is tried again when the newer step %s', (_, other) => {
+        expect(answered(one(other))).toEqual(AGAIN);
+      });
+      it('but is tried again when the other work has a lower number', () => {
+        const older = { ...one(newer(A, { work_id: 29 })), work: [turnOff({ id: 29 }), alone] };
+        expect(answered(older)).toEqual(AGAIN);
+      });
+    });
+
+    describe('with two accounts', () => {
+      const two = (first: ReturnType<typeof emby>, ...steps: Step[]): Given => ({
+        ...change([first, old], turnOff()),
+        steps,
+      });
+      it('is tried again while newer work has switched only one of them', () => {
+        expect(named(two(emby(), ofA, ofB, newer(A)))).toEqual([10, 11]);
+        expect(answered(two(emby(), ofA, ofB, newer(A)))).toEqual(AGAIN);
+        expect(answered(two(emby(), ofA, ofB, newer(B)))).toEqual(AGAIN);
+        // The work had not come to the other one. Trying again does.
+        expect(answered(two(emby(), ofA, newer(A)))).toEqual(AGAIN);
+        expect(answered(two(emby(), ofA, ofB, newer(A), newer(B, { n: 2 })))).toEqual(LEAVE);
+      });
+      it('is tried again while one of them is off, though newer work has switched both', () => {
+        const both = [ofA, ofB, newer(A), newer(B, { n: 2 })];
+        const isOff = emby({ ...off('owner'), off_at: ago(5) });
+        expect(named(two(isOff, ...both))).toEqual([10, 11]);
+        expect(answered(two(isOff, ...both))).toEqual(AGAIN);
+        expect(answered(two(emby(), ...both))).toEqual(LEAVE);
+      });
+      it('not when the step of the other one is done, though the question names both', () => {
+        expect(named(two(ended, doneA, ofB, newer(B)))).toEqual([10, 11]);
+        // The last day of the first can be fetched, and that stays an answer.
+        expect(answered(two(ended, doneA, ofB, newer(B)))).toEqual([[['copy', 'leave'], [10]]]);
+        expect(answered(two(ended, doneA, ofB))).toEqual([[['again', 'copy', 'leave'], [10]]]);
+      });
+      it('is tried again when what it does not name is on, and newer work has switched that', () => {
+        const byWork = { ...two(emby(), ofA, ofB), work: [stopped, turnOn({ state: 'done' })] };
+        const on = newer(A, { action: 'turn_on' });
+        expect(named({ ...byWork, steps: [ofA, ofB, on] })).toEqual([11]);
+        expect(answered({ ...byWork, steps: [ofA, ofB, on] })).toEqual(AGAIN);
+        // Newer work that has switched only the one it names does not protect the other.
+        expect(answered({ ...byWork, steps: [ofA, ofB, newer(B)] })).toEqual(LEAVE);
+        expect(answered(byWork)).toEqual(LEAVE);
+      });
+    });
+
+    it('while every step is done, that is no reason', () => {
+      const doneB = step('turn_off', 'done', { n: 4, facts: { item: 1 }, target: B });
+      const both = { ...change([ended, old], turnOff()), steps: [doneA, doneB, newer(A)] };
+      expect(answered(both)).toEqual([[['again', 'copy', 'leave'], [10]]]);
+    });
+
+    it.each(['copy', 'move'] as const)('which is no rule for a stopped %s', (kind) => {
+      const given_ = change([emby(), old], turnOff());
+      const all = [work(kind, { pairs: [FIRST, SECOND] }, { refusal: refused }), turnOff()];
+      const steps = [newer(A), newer(B, { n: 2 })];
+      expect(answered({ ...given_, work: all, steps })).toEqual(AGAIN);
     });
   });
 

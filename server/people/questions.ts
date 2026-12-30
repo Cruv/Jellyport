@@ -451,6 +451,27 @@ const turnOffOf = (world: World, work: Work, id: AccountId) =>
   );
 
 /**
+ * Whether newer work has switched that account: work with a higher number, of any kind and in any
+ * state, has a `done` step that turned it on or off, sent or found so already. The engine asks the
+ * same (`switchedSince`) before it sends such a step, and stops the older one with `changed`.
+ */
+function switchedSince(world: World, work: Work, id: AccountId): boolean {
+  const account = world.records.accounts.find((each) => each.id === id);
+  if (!account) return false;
+  return world.records.work.some(
+    (other) =>
+      other.id > work.id &&
+      (world.steps.get(other.id) ?? []).some(
+        (step) =>
+          (step.action === 'turn_on' || step.action === 'turn_off') &&
+          step.state === 'done' &&
+          step.target?.server_id === account.server_id &&
+          step.target.account_id === account.account_id,
+      ),
+  );
+}
+
+/**
  * When this End Emby found the account off already, or null if it did not (7, "A2"). Such a step is
  * `done` without a request. After a step that was sent, an account that something else has off now
  * was on again in between, so the time of the work says nothing about it.
@@ -623,21 +644,42 @@ function stoppedWork(it: Situation, work: Work): Stopped | null {
     }
   };
   /**
-   * "Try again" of End Emby turns off every account of the work that is on and whose own step is not
-   * `done`. One that the question does not name, such as one that newer work turned on again, must
-   * not go off by it (7, "A2").
+   * The accounts whose turn-off "try again" of End Emby comes to: their own step is not `done`.
+   *
+   * DECISION: a pair without a step counts, because trying again makes that step.
    */
-  const turnsOffUnnamed =
-    work.kind === 'end_emby' &&
-    pairsOf(work).some(
-      ({ emby: id }) =>
-        !left.pairs.some(({ emby }) => emby.id === id) &&
-        world.records.accounts.some((account) => account.id === id && account.is_on) &&
-        turnOffOf(world, work, id)?.state !== 'done',
-    );
+  const toEnd =
+    work.kind === 'end_emby'
+      ? pairsOf(work)
+          .filter(({ emby }) => turnOffOf(world, work, emby)?.state !== 'done')
+          .map(({ emby: id }) => ({
+            id,
+            is_on: world.records.accounts.some((account) => account.id === id && account.is_on),
+            switched: switchedSince(world, work, id),
+          }))
+      : [];
+  /**
+   * One that is on and that the question does not name, such as one that was turned on again outside
+   * this app, must not go off by it (7, "A2"). The engine leaves alone what newer work has switched.
+   */
+  const turnsOffUnnamed = toEnd.some(
+    ({ id, is_on, switched }) =>
+      is_on && !switched && !left.pairs.some(({ emby }) => emby.id === id),
+  );
+  /**
+   * Every one of them is on and newer work has switched it, so trying again could only stop with
+   * `changed`. One that is off the engine passes as off already, and then waits for the next file.
+   */
+  const onlyChanged = toEnd.length > 0 && toEnd.every(({ is_on, switched }) => is_on && switched);
   // While it is being checked it is open work itself.
   const canAgain =
-    !it.open && !no_result && !copyBegan && filesFit && !turnsOffUnnamed && worthIt();
+    !it.open &&
+    !no_result &&
+    !copyBegan &&
+    filesFit &&
+    !turnsOffUnnamed &&
+    !onlyChanged &&
+    worthIt();
   const pairs = left.pairs.flatMap(({ emby, jellyfin }) => (jellyfin ? [{ emby, jellyfin }] : []));
   const { history } = world.files;
   /**

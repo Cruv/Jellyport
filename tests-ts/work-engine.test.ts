@@ -3,12 +3,13 @@
  * are stood in for by small rules that send nothing outside; the real makes and messages come from
  * the test world. What each real action does with each result is in `work-make` and `work-login`.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   Account,
   FileId,
   MediaGate,
   Records,
+  StepKey,
   StepRef,
   StepTargets,
 } from '../server/contracts.js';
@@ -17,6 +18,7 @@ import { refuse } from '../server/refuse.js';
 import {
   createEngine,
   endWithCode,
+  isOvertaken,
   type AllStepRules,
   type Ended,
   type Halt,
@@ -47,10 +49,12 @@ function script() {
     check: new Map<string, Halt | 'already' | 'throws' | (() => void)>(),
     send: new Map<string, SwitchEnded>(),
     settle: new Map<string, Ended<'turn_off'>['outcome']>(),
+    settle_stops: null as Ended<'turn_off'>['stops'] | null,
     may_try_again: true,
     reason_gone: null as ReturnType<WorkPlan<'turn_off'>['reason_gone']>,
     goes_on: false,
     file_is_usable: true,
+    switches_after: false,
     /** The number of the work whose plan fails. */
     broken: null as WorkId | null,
     plan_check: 'passes' as 'passes' | 'throws' | Halt,
@@ -112,6 +116,7 @@ function script() {
     },
     settle: async ({ target }) => ({
       how: 'ended',
+      ...(says.settle_stops ? { stops: says.settle_stops } : {}),
       outcome: says.settle.get(target.name) ?? {
         state: 'unknown',
         refusal: refuse('result_unknown'),
@@ -181,6 +186,8 @@ function script() {
         return [
           { n: 1, action: 'turn_off', item: 0 },
           { n: 2, action: 'copy', item: 0 },
+          // As the message about one account, which comes before the turn-off of the next.
+          ...(says.switches_after ? [{ n: 3, action: 'turn_off', item: 1 } as const] : []),
         ];
       },
       reason_gone: () => null,
@@ -492,7 +499,8 @@ describe('steps that are independent', () => {
       read('done');
       expect(await work.engine.check(id)).toMatchObject({ ok: true });
       await work.later(MINUTE);
-      expect(work.work(id)).toMatchObject(STOPPED);
+      expect(work.steps(id)).toEqual(['turn_off done', 'turn_off done']);
+      expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'result_unknown' });
       expect(sent).toEqual(FIRST);
     });
 
@@ -1015,35 +1023,6 @@ describe('work whose plan keeps failing', () => {
     expect(sent).toEqual([]);
   });
 
-  it('that was left and is checked later does not switch an account that newer work switched', async () => {
-    const { says, sent, more } = script();
-    await start({ more });
-    const { a, b } = names();
-    says.send.set('Aunt Rosalind', { throws: true });
-    const wait = { how: 'wait', for: 'emby', refusal: refuse('media_offline', { server: 'emby' }) };
-    says.check.set('blank_page', wait as Halt);
-    const id = turnOff('shut_door', a, b);
-    await work.settle();
-    expect(work.steps(id)).toEqual(['turn_off unknown result_unknown']);
-    // "Leave it". The person is free, and newer work decides about the other account.
-    work.records.change((change) =>
-      change.endWork(id, { state: 'stopped', refusal: refuse('result_unknown') }),
-    );
-    says.check.clear();
-    says.send.clear();
-    const newer = turnOff('shut_door', b);
-    await work.settle();
-    expect(work.work(newer).state).toBe('done');
-    expect(sent).toEqual(['Aunt Rosalind', 'blank_page']);
-    // "Check" settles the first account and opens the old work again. Its second step still waits.
-    const facts = { item: 0, planned: { before: 'before' as never, after: 'after' as never } };
-    says.settle.set('Aunt Rosalind', { state: 'done', value: { ...facts, is_on: null } });
-    expect(await work.engine.check(id)).toMatchObject({ ok: true });
-    await work.later(2 * MINUTE);
-    expect(sent).toEqual(['Aunt Rosalind', 'blank_page']);
-    expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'changed' });
-  });
-
   it('is settled when something was sent, and then stops', async () => {
     const { says, id } = await killedWhileSent();
     says.settle.set('Aunt Rosalind', { state: 'not_done', refusal: refuse('no_effect') });
@@ -1152,6 +1131,280 @@ describe('observe-only', () => {
     await work.later(6 * MINUTE);
     expect(ids.map((id) => work.work(id).state)).toEqual(['done', 'stopped', 'stopped', 'done']);
     expect(work.steps(sent)).toEqual(['make_account not_done no_effect']);
+  });
+});
+
+// --- newer work --------------------------------------------------------------------------------
+
+/** "Leave it". */
+const leave = (id: WorkId) =>
+  work.records.change((change) =>
+    change.endWork(id, { state: 'stopped', refusal: refuse('result_unknown') }),
+  );
+const PLANNED = { before: 'before' as never, after: 'after' as never };
+const OFF = { state: 'done', value: { item: 0, planned: PLANNED, is_on: null } } as const;
+const EMBY_DOWN: Halt = {
+  how: 'wait',
+  for: 'emby',
+  refusal: refuse('media_offline', { server: 'emby' }),
+};
+
+describe('"Try again" on work that is older', () => {
+  /** Older work that stopped before it sent anything for this account. */
+  async function older() {
+    const scripted = script();
+    const { says, more } = scripted;
+    await start({ more });
+    says.check.set('blank_page', { how: 'stop', refusal: refuse('no_effect') });
+    const id = turnOff('shut_door', names().b);
+    await work.settle();
+    expect(work.work(id).state).toBe('stopped');
+    says.check.clear();
+    return { ...scripted, id };
+  }
+  const { code, facts } = refuse('changed', { seen: null, account: null, is_on: null });
+  const changed = { code, facts: { ...facts, is_on: true } } as const;
+  const refused = refuse('media_refused', { server: 'emby' });
+
+  it.each<[string, SwitchEnded, boolean]>([
+    ['is done', OFF, false],
+    ['has a result that nobody knows', { throws: true }, false],
+    ['ended not done, with `changed`', { state: 'not_done', refusal: changed }, false],
+    ['was refused', { state: 'refused', refusal: refused }, true],
+    ['had no effect', { state: 'not_done', refusal: refuse('no_effect') }, true],
+  ])('when the newer request %s', async (_, outcome, sends) => {
+    const { says, sent, id } = await older();
+    says.send.set('blank_page', outcome);
+    const newer = turnOff('shut_door', names().b);
+    await work.settle();
+    if ('throws' in outcome) leave(newer);
+    expect(sent).toEqual(['blank_page']);
+    says.send.clear();
+    expect(work.engine.again(id, null)).toMatchObject({ ok: true });
+    await work.engine.idle();
+    expect(sent).toHaveLength(sends ? 2 : 1);
+    expect(work.work(id)).toMatchObject(
+      sends ? { state: 'done' } : { state: 'stopped', code: 'changed' },
+    );
+  });
+
+  it('when the newer work found the account so already', async () => {
+    const { says, sent, id } = await older();
+    says.check.set('blank_page', 'already');
+    turnOff('shut_door', names().b);
+    await work.settle();
+    says.check.clear();
+    work.engine.again(id, null);
+    await work.engine.idle();
+    expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'changed' });
+    expect(sent).toEqual([]);
+  });
+
+  it('when the newer request was for another account', async () => {
+    const { sent, id } = await older();
+    turnOff('shut_door', names().c);
+    await work.settle();
+    work.engine.again(id, null);
+    await work.engine.idle();
+    expect(work.work(id).state).toBe('done');
+    expect(sent).toEqual(['shut_door', 'blank_page']);
+  });
+
+  it('when the newer step still waits', async () => {
+    const { sent, id } = await older();
+    const newer = turnOff('shut_door', names().b);
+    work.records.change((change) => {
+      const key = { work_id: newer, n: 1, attempt: 1 };
+      change.addStep(key, 'turn_off', { item: 0, planned: null, is_on: null });
+    });
+    leave(newer);
+    expect(work.steps(newer)).toEqual(['turn_off waiting']);
+    work.engine.again(id, null);
+    await work.engine.idle();
+    expect(work.work(id).state).toBe('done');
+    expect(sent).toEqual(['blank_page']);
+  });
+
+  it.each([
+    ['server ID', { server_id: 'another-server' }],
+    ['kind of server', { server: 'jellyfin' }],
+  ])('when the newer request was for the same account ID on another %s', async (_, other) => {
+    const { sent, id } = await older();
+    work.records.change((change) => {
+      const known = change.account(names().b)!;
+      type Read = Parameters<typeof change.readAccount>[0];
+      change.readAccount({ ...known, ...other, name: 'elsewhere' } as Read);
+    });
+    const elsewhere = work.records.view().accounts.find(({ name }) => name === 'elsewhere')!;
+    expect(elsewhere.account_id).toBe(work.records.account(names().b)!.account_id);
+    turnOff('shut_door', elsewhere.id);
+    await work.settle();
+    work.engine.again(id, null);
+    await work.engine.idle();
+    expect(work.work(id).state).toBe('done');
+    expect(sent).toEqual(['elsewhere', 'blank_page']);
+  });
+});
+
+describe('"Check" on work that was left', () => {
+  it.each(['has', 'has not'])(
+    'switches nothing more, and "Try again" does so when newer work %s decided',
+    async (how) => {
+      const { says, sent, more } = script();
+      await start({ more });
+      const { a, b } = names();
+      says.send.set('Aunt Rosalind', { throws: true });
+      says.check.set('blank_page', EMBY_DOWN);
+      const id = turnOff('shut_door', a, b);
+      await work.settle();
+      expect(work.steps(id)).toEqual(['turn_off unknown result_unknown']);
+      leave(id);
+      says.check.clear();
+      says.send.clear();
+      if (how === 'has') {
+        turnOff('shut_door', b);
+        await work.settle();
+      }
+      const before = [...sent];
+      says.settle.set('Aunt Rosalind', OFF);
+      expect(await work.engine.check(id)).toMatchObject({ ok: true, value: { id } });
+      for (let taps = 0; taps < 2; taps++) {
+        await work.engine.check(id);
+        for (let hours = 0; hours < 3; hours++) await work.later(60 * MINUTE);
+        expect(work.steps(id)).toEqual(['turn_off done']);
+        expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'result_unknown' });
+        expect(sent).toEqual(before);
+      }
+      expect(work.engine.again(id, null)).toMatchObject({ ok: true });
+      await work.engine.idle();
+      expect(sent).toEqual(how === 'has' ? before : [...before, 'blank_page']);
+      expect(work.work(id)).toMatchObject(
+        how === 'has' ? { state: 'stopped', code: 'changed' } : { state: 'done' },
+      );
+    },
+  );
+
+  it('switches nothing either when another step comes before the one that switches', async () => {
+    const { says, sent, more } = script();
+    await start({ more });
+    says.switches_after = true;
+    says.goes_on = true;
+    says.send.set('Aunt Rosalind', { throws: true });
+    says.check.set('blank_page', EMBY_DOWN);
+    const pairs = [...pairOf('Aunt Rosalind', 'fenwick'), ...pairOf('blank_page', 'fenwick')];
+    const id = work.create({
+      person_id: work.person('fenwick').id,
+      kind: 'end_emby',
+      asked: { pairs },
+      by: 'owner',
+      request_id: 'two-pairs',
+    });
+    await work.settle();
+    leave(id);
+    says.check.clear();
+    says.settle.set('Aunt Rosalind', OFF);
+    await work.engine.check(id);
+    await work.later(60 * MINUTE);
+    expect(sent).toEqual(['Aunt Rosalind']);
+    expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'result_unknown' });
+  });
+
+  it('gives the work the code of the reading when that stops it', async () => {
+    const { says, sent, more } = script();
+    await start({ more });
+    const { a, b } = names();
+    says.send.set('Aunt Rosalind', { throws: true });
+    says.check.set('blank_page', EMBY_DOWN);
+    const id = turnOff('shut_door', a, b);
+    await work.settle();
+    leave(id);
+    says.check.clear();
+    says.settle.set('Aunt Rosalind', OFF);
+    says.settle_stops = refuse('changed', { seen: null, account: null, is_on: null });
+    await work.engine.check(id);
+    await work.later(MINUTE);
+    expect(work.steps(id)).toEqual(['turn_off done']);
+    expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'changed' });
+    expect(sent).toEqual(['Aunt Rosalind']);
+  });
+});
+
+describe('a result that is read late', () => {
+  afterEach(() => void vi.useRealTimers());
+  const NOON = Date.parse('2026-06-01T12:00:00.000Z');
+  /** A request about this account that goes out at that time, in newer work each time. */
+  function request(at: number, how: 'done' | 'already' | 'unknown' | 'no_effect' = 'done') {
+    vi.setSystemTime(at);
+    const { b } = names();
+    const work_id = turnOff('shut_door', b);
+    const key: StepKey = { work_id, n: 1, attempt: 1 };
+    work.records.change((change) => {
+      const target = targetOf(change.account(b)!);
+      change.moveWork(work_id, {
+        state: 'running',
+        waits_for: null,
+        code: null,
+        finished_at: null,
+      });
+      change.addStep(key, 'turn_off', { item: 0, planned: null, is_on: null });
+      if (how === 'already') change.settleStep<'turn_off'>(key, { state: 'already', target });
+      else {
+        const { value: facts } = OFF;
+        change.markSent<'turn_off'>({ key, action: 'turn_off', target, facts, login: null });
+        if (how === 'done') change.settleStep<'turn_off'>(key, OFF);
+        else if (how === 'unknown')
+          change.settleStep<'turn_off'>(key, {
+            state: 'unknown',
+            refusal: refuse('result_unknown'),
+          });
+        else
+          change.settleStep<'turn_off'>(key, { state: 'not_done', refusal: refuse('no_effect') });
+      }
+      change.endWork(work_id, { state: 'stopped', refusal: refuse('result_unknown') });
+    });
+    return key;
+  }
+  async function begin() {
+    await start();
+    vi.useFakeTimers({ toFake: ['Date'] });
+  }
+
+  it('is overtaken by newer work, also when the clock was set back between the two', async () => {
+    await begin();
+    const ours = request(NOON, 'unknown');
+    expect(isOvertaken(work.records, ours)).toBe(false);
+    const newer = request(NOON - 10 * MINUTE);
+    const at = (key: StepKey) => work.records.steps(key.work_id)[0]!.sent_at!;
+    expect(at(newer) < at(ours)).toBe(true);
+    expect(isOvertaken(work.records, ours)).toBe(true);
+    // The newest never is.
+    expect(isOvertaken(work.records, newer)).toBe(false);
+  });
+
+  it('is not overtaken by older work, also when that was sent later', async () => {
+    await begin();
+    const older = request(NOON + 10 * MINUTE);
+    const ours = request(NOON, 'unknown');
+    expect(isOvertaken(work.records, ours)).toBe(false);
+    expect(isOvertaken(work.records, older)).toBe(false);
+  });
+
+  it.each(['already', 'unknown', 'no_effect'] as const)(
+    'is not overtaken by a newer step that is `%s`',
+    async (how) => {
+      await begin();
+      const ours = request(NOON, 'unknown');
+      request(NOON + MINUTE, how);
+      expect(isOvertaken(work.records, ours)).toBe(false);
+    },
+  );
+
+  it('is not overtaken when nothing was sent, or there is no such step', async () => {
+    await begin();
+    const ours = request(NOON, 'already');
+    request(NOON + MINUTE);
+    expect(isOvertaken(work.records, ours)).toBe(false);
+    expect(isOvertaken(work.records, { ...ours, attempt: 2 })).toBe(false);
   });
 });
 

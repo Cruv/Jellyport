@@ -935,6 +935,50 @@ export function moveRules(options: MoveOptions): MoveRules {
           isOvertaken(records, step),
       );
 
+  /**
+   * The End Emby that turned the account off owns the message about it, if that message arrived (7,
+   * "2.6 reviews"). So this work sends none when it only found the account off, and the person was
+   * told about the last turn-off by an End Emby: by the one that turned it off, which is the one in
+   * the work with the highest number (the account can have been on again after an earlier one), or
+   * by a later one.
+   */
+  function toldByAnother(records: RecordsRead, work: Work, item: number): boolean {
+    const { emby } = pairsOf(work)[item]!;
+    if (records.account(emby)?.off_by !== 'emby_ended') return false;
+    const isDoneTurnOff = (step: Step) => step.action === 'turn_off' && step.state === 'done';
+    const passed = records
+      .steps(work.id)
+      .some((step) => isDoneTurnOff(step) && step.facts.item === item && step.sent_at === null);
+    if (!passed) return false;
+    const ends = records.view().work.flatMap((other) =>
+      other.kind === 'end_emby' && other.id !== work.id
+        ? records
+            .steps(other.id)
+            .filter((step) => isDoneTurnOff(step) && step.sent_at !== null)
+            .filter((step) => pairsOf(other)[step.facts.item]?.emby === emby)
+        : [],
+    );
+    const last = ends.find((step) => ends.every(({ work_id }) => work_id <= step.work_id));
+    if (last === undefined) return false;
+    // Told by that one, or by a later one that found the account off and told in its place.
+    return records
+      .view()
+      .work.some(
+        (other) =>
+          other.kind === 'end_emby' &&
+          other.id !== work.id &&
+          other.id >= last.work_id &&
+          records
+            .steps(other.id)
+            .some(
+              (step) =>
+                step.action === 'send_emby_off' &&
+                step.state === 'done' &&
+                pairsOf(other)[step.facts.item]?.emby === emby,
+            ),
+      );
+  }
+
   function turnedOff(
     work_id: Work['id'],
     item: number,
@@ -1104,6 +1148,13 @@ export function moveRules(options: MoveOptions): MoveRules {
       // DECISION: it says that Emby is off because of this work. Newer work has decided since, and
       // may have turned it on again, so nobody is told.
       if (offIsOvertaken(records, work, item)) return not(changedAccount(account));
+      if (toldByAnother(records, work, item))
+        return {
+          how: 'nothing_to_send',
+          // DECISION: no history line. One that says "not sent" would read as if nobody was told.
+          write: (change, key) =>
+            change.refuseMessage<'send_emby_off'>(key, target, changedAccount(account)),
+        };
       if (!hasMessages(records, person))
         return not(refuse('not_connected', { service: 'discord' }));
 

@@ -30,7 +30,6 @@
     "tests-ts/setup-paths.test.ts", // until task 2.4
     "tests-ts/startup.test.ts", // until task 3.2
     "tests-ts/dev-proxy.test.ts", // until task 3.2
-    "tests-ts/ci-runtime.test.ts", // until task 4.5
-    "tests-ts/fixtures/community.ts" // until task 1.7
+    "tests-ts/ci-runtime.test.ts" // until task 4.5
   ]
 }

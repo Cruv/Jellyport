@@ -46,6 +46,7 @@ import type {
 import type { SharedCode, WorkCode } from './http/codes.js';
 import { MediaError } from './errors.js';
 import { nameKey } from './identity.js';
+import { validName } from './names.js';
 import type { MediaWorkload } from './media-workload.js';
 import {
   isObject,
@@ -133,10 +134,6 @@ const makeKey = ({ server_id, name }: StepTargets['make_account']): string =>
   `${server_id}/${nameKey(name)}`;
 
 const sameName = (a: string, b: string): boolean => nameKey(a) === nameKey(b);
-
-/** The name rule (D), the old `validateUsername`. Never shortened or trimmed. */
-const validName = (name: string): boolean =>
-  name !== '' && name === name.trim() && [...name].length <= 64 && !/[\p{Cc}\\/<>]/u.test(name);
 
 // --- comparing -------------------------------------------------------------------------------
 

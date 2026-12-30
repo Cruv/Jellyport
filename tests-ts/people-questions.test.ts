@@ -1,16 +1,34 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { KeptLogin, LeftAnswer, Occasion, PeopleInput, Person } from '../server/contracts.js';
+import type {
+  AccountOn,
+  AccountRead,
+  KeptLogin,
+  LeftAnswer,
+  NewWork,
+  Occasion,
+  PeopleInput,
+  Person,
+  StoredCopy,
+} from '../server/contracts.js';
+import { openRecords } from '../server/db/index.js';
 import {
   QUESTION_ANSWERS,
+  type AccountId,
+  type DiscordId,
   type LeavableQuestion,
   type Need,
   type PersonId,
   type Refusal,
+  type Secret,
   type Slot,
   type WorkId,
 } from '../server/http/answers.js';
 import type { QuestionCode, WorkCode } from '../server/http/codes.js';
 import { accountFact } from '../server/people/facts.js';
+import { offers } from '../server/people/offers.js';
 import {
   isLeft,
   leaveFact,
@@ -24,10 +42,12 @@ import {
   toTurnOn,
   worldOf,
 } from '../server/people/questions.js';
+import { seenOfPerson } from '../server/people/seen.js';
 import { refuse } from '../server/refuse.js';
 import {
   ago,
   backups,
+  CURRENT,
   DAY,
   cannotBeLeft,
   EMBY_GONE,
@@ -40,7 +60,10 @@ import {
   NO_TEMPLATE,
   off,
   OLD_FILE,
+  NO_MATCHES,
+  NOW,
   payer,
+  secondEmby,
   secondJellyfin,
   seenAgo,
   smaller,
@@ -56,9 +79,12 @@ import {
   copy,
   COUNTS,
   emby,
+  EMBY_SERVER,
   embyId,
   jellyfin,
+  JELLYFIN_SERVER,
   jellyfinId,
+  onEmby,
   onJellyfin,
   person,
   personId,
@@ -67,6 +93,7 @@ import {
   role,
   T0,
   T1,
+  T2,
 } from './fixtures/people-records.js';
 
 const PAIR = { emby: embyId(10), jellyfin: jellyfinId(20) };
@@ -1541,7 +1568,7 @@ describe('work_stopped', () => {
           }),
         ],
       },
-      again,
+      ['again', 'copy', 'leave'],
     ],
     [
       'an End Emby whose last copy was not clean',
@@ -1762,6 +1789,7 @@ describe('work_stopped', () => {
       accounts: [],
       to_make: [{ slot: 1, name: 'river' }],
       pairs: [],
+      to_copy: [],
     });
     const invalid = refuse('name_not_valid', { slot: 2 });
     const second = { accounts: [emby()], people: [payer('brigantine')] };
@@ -1799,6 +1827,619 @@ describe('work_stopped', () => {
     expect(left()).toEqual([30, 31]);
     expect(left('31')).toEqual([30]);
     expect(left('30', '31')).toEqual([]);
+  });
+});
+
+describe('a stopped End Emby and the last day', () => {
+  const FIRST = PAIR;
+  const SECOND = { emby: embyId(11), jellyfin: jellyfinId(21) };
+  const refused = refuse('media_refused', { server: 'emby' });
+  const fromSecond = { ...copy().from, account_id: onEmby('e-river-2') };
+  /** End Emby for both. The first went off at `T1`; Emby refused the second. */
+  const stopped = work('end_emby', { pairs: [FIRST, SECOND] }, { refusal: refused });
+  const second = secondJellyfin({
+    copied_from: fromSecond,
+    copied_at: T1,
+    copy_facts: copy({ from: fromSecond }),
+  } as Partial<AccountOn<'jellyfin'>>);
+  /** The last copy into the first Jellyfin account. */
+  const into = (last: Partial<StoredCopy>) =>
+    jellyfin({
+      copied_at: ago(20),
+      copy_facts: copy({ at: ago(20), ...last }),
+    } as Partial<AccountOn<'jellyfin'>>);
+  const old = into({ history_at: T0 });
+  const ended = emby(off('emby_ended'));
+  const later = (kind: 'copy' | 'end_emby', change: object = { state: 'done' }) =>
+    work(kind, { pairs: [FIRST] }, { id: 31, ...change });
+  const change = (first: Given['accounts'], ...more: (typeof stopped)[]): Given => ({
+    people: [payer('brigantine')],
+    accounts: [...first!, secondEmby(), second],
+    work: [stopped, ...more],
+  });
+  /** The Emby accounts that the question about the stopped End Emby names. */
+  const named = (given_: Given) =>
+    asked('work_stopped', given_)
+      .filter((need) => need.facts.work_id === 30)
+      .flatMap((need) => need.facts.pairs.map((pair) => pair.emby.id));
+  /** The answers to it, and the Emby accounts that its answer `copy` copies. */
+  const answered = (given_: Given) =>
+    asked('work_stopped', given_)
+      .filter((need) => need.facts.work_id === 30)
+      .map(({ answers, facts }) => [answers, facts.to_copy.map((pair) => pair.emby.id)]);
+  const turnOn = (progress: object) =>
+    work('turn_on', { accounts: [FIRST.emby] }, { id: 31, ...progress });
+
+  it.each<[string, Given, number[]]>([
+    ['nothing came later', change([ended, jellyfin()]), [10, 11]],
+    ['a later copy from a file made before', change([ended, old], later('copy')), [10, 11]],
+    [
+      'a later copy from a file as old as the turn-off',
+      change([ended, into({ history_at: T1 })], later('copy')),
+      [10, 11],
+    ],
+    [
+      'a later copy from a file made after',
+      change([ended, into({ history_at: T2 })], later('copy')),
+      [11],
+    ],
+    ['the same without that work', change([ended, into({ history_at: T2 })]), [11]],
+    [
+      'a later copy that was not clean',
+      change(
+        [ended, into({ history_at: T2, end: 'copy_incomplete' })],
+        later('copy', { refusal: refuse('stopped_by_owner', { copy: null }) }),
+      ),
+      [10, 11],
+    ],
+    [
+      'a later copy from another Emby account',
+      change([ended, into({ history_at: T2, from: fromSecond })], later('copy')),
+      [10, 11],
+    ],
+    [
+      'a later move from a file made before',
+      change([ended, old], work('move', { pairs: [FIRST] }, { id: 31, state: 'done' })),
+      [10, 11],
+    ],
+    [
+      'a later End Emby that waits',
+      change([ended, old], later('end_emby', { waits_for: 'next_emby_file' })),
+      [11],
+    ],
+    [
+      'a later End Emby that stopped, which asks for itself',
+      change([ended, old], later('end_emby', { refusal: refused })),
+      [11],
+    ],
+    [
+      'a later End Emby for the other pair',
+      change([ended, old], work('end_emby', { pairs: [SECOND] }, { id: 31, state: 'done' })),
+      [10],
+    ],
+    [
+      'a later End Emby that the owner stopped',
+      change(
+        [ended, old],
+        later('end_emby', { refusal: refuse('stopped_by_owner', { copy: null }) }),
+      ),
+      [10, 11],
+    ],
+    [
+      'a later End Emby that a still later one replaced',
+      change(
+        [ended, old],
+        later('end_emby', { refusal: refuse('stopped_by_owner', { copy: null }) }),
+        later('end_emby', { id: 32, waits_for: 'next_emby_file' }),
+      ),
+      [11],
+    ],
+    [
+      'later work turned it on, and "try again" turned it off after that',
+      change([ended, old], turnOn({ state: 'done' })),
+      [10, 11],
+    ],
+    ['it was turned on by later work', change([emby(), old], turnOn({ state: 'done' })), [11]],
+    ['later work is turning it on', change([ended, old], turnOn({ state: 'running' })), [11]],
+    [
+      'later work could not turn it on',
+      change([ended, old], turnOn({ refusal: refused })),
+      [10, 11],
+    ],
+    [
+      'later work turned it on and stopped at another account',
+      change([emby(), old], turnOn({ refusal: refused })),
+      [11],
+    ],
+    [
+      'a later turn-off names it',
+      change(
+        [ended, old],
+        work('turn_off', { accounts: [FIRST.emby], because: 'owner' }, { id: 31, state: 'done' }),
+      ),
+      [10, 11],
+    ],
+    ['it is not theirs any more', change([old]), [11]],
+    ['they may have no account any more', { ...change([ended, old]), people: [stranger()] }, []],
+  ])('names a pair until its last day is in: %s', (_name, given_, expected) => {
+    expect(named(given_)).toEqual(expected);
+  });
+
+  it('is gone when the last day of every pair is in', () => {
+    const both = {
+      ...change([ended, into({ history_at: T2 })]),
+      accounts: [
+        ended,
+        into({ history_at: T2 }),
+        secondEmby(off('emby_ended')),
+        secondJellyfin({
+          copied_from: fromSecond,
+          copied_at: T2,
+          copy_facts: copy({ from: fromSecond, history_at: T2 }),
+        } as Partial<AccountOn<'jellyfin'>>),
+      ],
+    };
+    expect(asked('work_stopped', both)).toEqual([]);
+  });
+
+  describe('for an Emby account that End Emby did not turn off', () => {
+    const T3 = '2030-01-04T00:00:00.000Z';
+    const between = '2030-01-02T12:00:00.000Z';
+    const by = (off_by: 'owner' | 'plan' | null) => emby({ ...off(off_by), off_at: null });
+    const passed = step('turn_off', 'done', { sent_at: null });
+    const one = (emby_: ReturnType<typeof emby>, history_at: string, steps = [passed]): Given => ({
+      accounts: [emby_, into({ history_at })],
+      work: [work('end_emby', { pairs: [FIRST] }, { refusal: refused, turned_off_at: T1 })],
+      steps,
+    });
+    it.each([null, 'owner', 'plan'] as const)('and that was off already: %s', (off_by) => {
+      expect(named(one(by(off_by), T2))).toEqual([]);
+      // The file of now can bring it, although the pair counts as copied.
+      expect(named(one(by(off_by), T1))).toEqual([10]);
+      expect(answered(one(by(off_by), T1))).toEqual([[['again', 'copy', 'leave'], [10]]]);
+      const files = { history: { ...CURRENT.history, made_at: T1 } as typeof CURRENT.history };
+      expect(answered({ ...one(by(off_by), T1), files })).toEqual([[['again', 'leave'], []]]);
+    });
+    it('stays while it is on, also when the work had passed it', () => {
+      expect(named(one(emby(), T2))).toEqual([10]);
+      expect(answered(one(emby(), T2))).toEqual([[['again', 'leave'], []]]);
+    });
+    it.each<[string, ReturnType<typeof step>[]]>([
+      ['there is no step', []],
+      ['Emby refused it', [step('turn_off', 'refused')]],
+      ['the step waits', [step('turn_off', 'waiting')]],
+      ['the work turned it off itself, and it was on again', [step('turn_off', 'done')]],
+    ])('does not go by the time of the work when %s', (_name, steps) => {
+      // Nobody knows when it went off, so no file can be trusted.
+      expect(named(one(by(null), T3, steps))).toEqual([10]);
+      expect(answered(one(by(null), T3, steps))).toEqual([[['again', 'leave'], []]]);
+    });
+
+    it('names one that went off again by the owner until a file made after that is copied', () => {
+      // The work turned it off at `T1`. It was on again, and the owner turned it off at `T2`.
+      const again_off = emby({ ...off('owner'), off_at: T2 });
+      const sent = [step('turn_off', 'done')];
+      expect(named(one(again_off, between, sent))).toEqual([10]);
+      expect(answered(one(again_off, between, sent))).toEqual([[['again', 'copy', 'leave'], [10]]]);
+      const files = { history: { ...CURRENT.history, made_at: between } as typeof CURRENT.history };
+      expect(answered({ ...one(again_off, between, sent), files })).toEqual([
+        [['again', 'leave'], []],
+      ]);
+      expect(named(one(again_off, T3, sent))).toEqual([]);
+    });
+
+    it.each([
+      ['the owner cancelled', refuse('stopped_by_owner', { copy: null })],
+      ['Emby refused', refused],
+    ] as const)('names it again after a turn-on that %s', (_name, refusal) => {
+      const given_ = one(by('owner'), T1);
+      const more = { ...given_, work: [...given_.work!, turnOn({ refusal })] };
+      expect(named(more)).toEqual([10]);
+      const open_ = { ...given_, work: [...given_.work!, turnOn({ state: 'running' })] };
+      expect(named(open_)).toEqual([]);
+    });
+
+    it('names one that was refused and went off later, by when it went off', () => {
+      // The first went off at `T1`. Emby refused the second, and it went off at `T2`.
+      const state = (
+        off_at: string | null,
+        turned_off_at: string,
+        history_at: string,
+        ...more: ReturnType<typeof step>[]
+      ): Given => ({
+        people: [payer('brigantine')],
+        accounts: [
+          ended,
+          into({ history_at: T2 }),
+          secondEmby({ ...off(off_at ? 'owner' : null), off_at }),
+          secondJellyfin({
+            copied_from: fromSecond,
+            copied_at: T2,
+            copy_facts: copy({ from: fromSecond, history_at }),
+          } as Partial<AccountOn<'jellyfin'>>),
+        ],
+        work: [work('end_emby', { pairs: [FIRST, SECOND] }, { refusal: refused, turned_off_at })],
+        steps: [
+          step('turn_off', 'done'),
+          step('turn_off', 'refused', { n: 2, facts: { item: 1 } }),
+          ...more,
+        ],
+      });
+      // The owner turned it off here, so its time is known.
+      expect(named(state(T2, T1, between))).toEqual([11]);
+      expect(answered(state(T2, T1, between))).toEqual([[['again', 'copy', 'leave'], [11]]]);
+      expect(asked('work_stopped', state(T2, T1, T3))).toEqual([]);
+      // Outside the app nobody knows, until "try again" finds it off already.
+      expect(named(state(null, T1, T3))).toEqual([11]);
+      expect(answered(state(null, T1, T3))).toEqual([[['again', 'leave'], []]]);
+      const second_try = step('turn_off', 'done', {
+        n: 2,
+        attempt: 2,
+        facts: { item: 1 },
+        sent_at: null,
+      });
+      expect(named(state(null, T2, between, second_try))).toEqual([11]);
+      expect(answered(state(null, T2, between, second_try))).toEqual([
+        [['again', 'copy', 'leave'], [11]],
+      ]);
+      expect(asked('work_stopped', state(null, T2, T3, second_try))).toEqual([]);
+    });
+  });
+
+  describe('is tried again only when that turns off nothing it does not name', () => {
+    const turnedOn = turnOn({ state: 'done' });
+    it('not when later work turned the other account on', () => {
+      // Emby refused both. The first was turned off by hand and on again.
+      expect(answered(change([emby(), old], turnedOn))).toEqual([[['leave'], []]]);
+      expect(named(change([emby(), old], turnedOn))).toEqual([11]);
+    });
+    it('not when a later End Emby has the other account, which is still on', () => {
+      const other = later('end_emby', { refusal: refused });
+      expect(answered(change([emby(), old], other))).toEqual([[['leave'], []]]);
+      expect(answered(change([ended, old], other))).toEqual([[['again', 'leave'], []]]);
+    });
+    it('not when the other account is on and somebody else’s or nobody’s now', () => {
+      const nobodys = { person_id: null, slot: null, linked_by: null } as const;
+      const gone = (first: ReturnType<typeof emby>) =>
+        change([{ ...first, ...nobodys } as typeof first, old]);
+      expect(answered(gone(emby()))).toEqual([[['leave'], []]]);
+      expect(answered(gone(ended))).toEqual([[['again', 'leave'], []]]);
+    });
+    it('but when the step of the work for the other account is done, which is not sent again', () => {
+      const steps = (state: 'done' | 'refused') => [
+        step('turn_off', state),
+        step('turn_off', 'refused', { n: 2, facts: { item: 1 } }),
+      ];
+      const given_ = change([emby(), old], turnedOn);
+      expect(named({ ...given_, steps: steps('done') })).toEqual([11]);
+      expect(answered({ ...given_, steps: steps('done') })).toEqual([[['again', 'leave'], []]]);
+      expect(answered({ ...given_, steps: steps('refused') })).toEqual([[['leave'], []]]);
+      // The step of the pair it names says nothing about the other.
+      const theirs = [step('turn_off', 'done', { n: 2, facts: { item: 1 } })];
+      expect(answered({ ...given_, steps: theirs })).toEqual([[['leave'], []]]);
+    });
+    it.each(['copy', 'move'] as const)('which is no rule for a stopped %s', (kind) => {
+      const given_ = change([emby(), old], later('copy'));
+      const two = work(kind, { pairs: [FIRST, SECOND] }, { refusal: refused });
+      const both_ = { ...given_, work: [two, later('copy')] };
+      expect(named(both_)).toEqual([11]);
+      expect(answered(both_)).toEqual([[['again', 'leave'], []]]);
+    });
+    it('and the copy stays an answer', () => {
+      const given_ = {
+        ...change([emby(), old], turnedOn),
+        accounts: [emby(), old, secondEmby(off('emby_ended')), second],
+      };
+      expect(answered(given_)).toEqual([[['copy', 'leave'], [11]]]);
+    });
+    it('while both are named and on, it is', () => {
+      expect(answered(change([emby(), old]))).toEqual([[['again', 'leave'], []]]);
+    });
+  });
+
+  it('offers the last day that can be fetched beside trying the refused account again', () => {
+    const given_ = change([ended, old]);
+    expect(answered(given_)).toEqual([[['again', 'copy', 'leave'], [10]]]);
+    expect(named(given_)).toEqual([10, 11]);
+  });
+
+  describe('is answered with a copy when the last day can be fetched', () => {
+    /** Both went off, the first at `T1` and the second at `T2`. The first copy was not clean. */
+    const incomplete = refuse('copy_incomplete', {
+      pair: FIRST,
+      copy: { end: 'copy_incomplete', at: ago(50), history_at: T2, counts: COUNTS },
+    });
+    const both = work(
+      'end_emby',
+      { pairs: [FIRST, SECOND] },
+      { refusal: incomplete, turned_off_at: T2 },
+    );
+    const secondOff = (state: 'done' | 'refused' | 'unknown') =>
+      step('turn_off', state, { n: 2, facts: { item: 1 } });
+    const turnedOff = [step('turn_off', 'done'), secondOff('done')];
+    const began = step('copy', 'done', {
+      n: 3,
+      facts: { item: 0, copy: copy({ end: 'copy_incomplete' }) },
+    });
+    const secondEnded = secondEmby({ ...off('emby_ended'), off_at: T2 });
+    const file = (made_at: string) => ({
+      history: { ...CURRENT.history, made_at } as typeof CURRENT.history,
+    });
+    // Since then the first was copied clean from a file that holds its last day.
+    const base: Given = {
+      people: [payer('brigantine')],
+      accounts: [ended, into({ history_at: T2 }), secondEnded, second],
+      work: [both],
+      steps: [...turnedOff, began],
+    };
+    const withSecond = (emby_: typeof secondEnded, jellyfin_ = second): Given => ({
+      accounts: [ended, into({ history_at: T2 }), emby_, jellyfin_],
+    });
+    const passedSecond: Given = {
+      ...withSecond(secondEmby({ ...off(null), off_at: null })),
+      steps: [
+        step('turn_off', 'done'),
+        { ...secondOff('done'), sent_at: null } as typeof began,
+        began,
+      ],
+    };
+
+    it.each<[string, Given, string[]]>([
+      ['the file holds it', {}, ['copy', 'leave']],
+      ['the file is older than the turn-off', { files: file(T1) }, ['leave']],
+      ['the file is as old as the turn-off', { files: file(T2) }, ['leave']],
+      ['no current Emby file', { files: { history: OLD_FILE } }, ['leave']],
+      ['no current Jellyfin file', { files: { items: OLD_FILE } }, ['leave']],
+      ['the Emby account was off already', passedSecond, ['copy', 'leave']],
+      [
+        'it was off already, and the file is as old as the work',
+        { ...passedSecond, files: file(T2) },
+        ['leave'],
+      ],
+      [
+        'it went off outside the app, and the work never found it off',
+        { ...passedSecond, steps: [step('turn_off', 'done'), secondOff('refused'), began] },
+        ['leave'],
+      ],
+      ['Emby is on', withSecond(secondEmby()), ['leave']],
+      ['the Emby account is protected', withSecond({ ...secondEnded, protected: true }), ['leave']],
+      [
+        'the Jellyfin account is missing',
+        withSecond(secondEnded, { ...second, missing_since: T1 }),
+        ['leave'],
+      ],
+      [
+        'the Jellyfin account is off',
+        withSecond(secondEnded, { ...second, ...off('owner') } as typeof second),
+        ['leave'],
+      ],
+      [
+        'other work is open',
+        { work: [both, work('turn_off', { accounts: [], because: 'owner' }, { id: 31 })] },
+        ['leave'],
+      ],
+      [
+        'a last copy waits',
+        { work: [both, later('end_emby', { waits_for: 'next_emby_file' })] },
+        ['leave'],
+      ],
+      [
+        'two last copies wait',
+        {
+          work: [
+            both,
+            later('end_emby', { waits_for: 'next_emby_file' }),
+            later('end_emby', { id: 32, waits_for: 'next_emby_file' }),
+          ],
+        },
+        ['leave'],
+      ],
+      ['no copy began', { steps: turnedOff }, ['again', 'copy', 'leave']],
+      [
+        'no copy began, and a request has no result',
+        { steps: [step('turn_off', 'done'), secondOff('unknown')] },
+        ['check', 'copy', 'leave'],
+      ],
+    ])('%s', (_name, more, answers) => {
+      const found = asked('work_stopped', { ...base, ...more });
+      expect(found.map((need) => need.answers)).toEqual([answers]);
+      expect(found[0]?.facts.pairs.map((pair) => pair.emby.id)).toEqual([11]);
+      const copies = answers.includes('copy') ? found[0]?.facts.pairs : [];
+      expect(found[0]?.facts.to_copy).toEqual(copies);
+    });
+
+    it('names in `to_copy` only the pair whose last day the file holds', () => {
+      const change_ = {
+        ...base,
+        accounts: [ended, old, secondEnded, second],
+        files: file('2030-01-02T12:00:00.000Z'),
+      };
+      expect(named(change_)).toEqual([10, 11]);
+      expect(answered(change_)).toEqual([[['copy', 'leave'], [10]]]);
+      // Without a file that holds either, there is nothing to copy.
+      expect(answered({ ...change_, files: file(T1) })).toEqual([[['leave'], []]]);
+    });
+
+    it.each(['copy', 'move'] as const)('names in `to_copy` only what a %s can copy', (kind) => {
+      const unclean = { copied_from: null, copied_at: null };
+      const [first, other] = [
+        into({ end: 'copy_incomplete' }),
+        secondJellyfin({
+          copy_facts: copy({ from: fromSecond, end: 'copy_incomplete' }),
+        } as object),
+      ];
+      const change_ = (state: object): Given => ({
+        people: [payer('brigantine')],
+        accounts: [emby(), { ...first, ...unclean, ...state } as typeof first, secondEmby(), other],
+        work: [work(kind, { pairs: [FIRST, SECOND] }, { refusal: incomplete })],
+        steps: [{ ...began, n: 1 } as typeof began],
+      });
+      expect(answered(change_({}))).toEqual([
+        [
+          ['copy', 'leave'],
+          [10, 11],
+        ],
+      ]);
+      expect(answered(change_(off('owner')))).toEqual([[['copy', 'leave'], [11]]]);
+      expect(named(change_(off('owner')))).toEqual([10, 11]);
+    });
+
+    it('is not so for a copy or a move of a pair that counts as copied', () => {
+      for (const kind of ['copy', 'move'] as const) {
+        const stoppedToo = work(kind, { pairs: [SECOND] }, { refusal: incomplete });
+        const steps = [{ ...began, n: 1 } as typeof began];
+        const found = asked('work_stopped', { ...base, work: [stoppedToo], steps });
+        expect(found.map((need) => need.answers)).toEqual([['leave']]);
+      }
+    });
+  });
+
+  it('is never forgotten because of a copy from an older file, through the real records', async () => {
+    const folder = mkdtempSync(join(tmpdir(), 'jellyport-last-day-'));
+    const records = await openRecords({ data_dir: folder, observe_only: false });
+    try {
+      const connection = {
+        state: 'connected',
+        url: 'http://127.0.0.1:9',
+        key: 'invented-key' as Secret,
+      } as const;
+      const who = records.change((write) => {
+        write.saveSetting('emby', { ...connection, server_id: EMBY_SERVER });
+        write.saveSetting('jellyfin', {
+          ...connection,
+          server_id: JELLYFIN_SERVER,
+          key_name: null,
+          public_url: null,
+          template_id: null,
+        });
+        write.saveSetting('plans', PLANS);
+        const { id, keep, created_at, request_id, ...read } = person();
+        return write.readPerson({ ...read, discord_id: 'member-river' as DiscordId });
+      });
+      const account = (server: 'emby' | 'jellyfin', slot: Slot) =>
+        records.change((write) => {
+          const id = write.readAccount({
+            server,
+            server_id: server === 'emby' ? EMBY_SERVER : JELLYFIN_SERVER,
+            account_id: `${server}-${slot}`,
+            name: `river_${slot}`,
+            protected: false,
+            last_seen_at: T0,
+            missing_since: null,
+            is_on: true,
+          } as AccountRead);
+          write.linkAccount(id, who, slot);
+          return id;
+        });
+      const pairOf = (slot: Slot) => ({
+        emby: account('emby', slot) as AccountId<'emby'>,
+        jellyfin: account('jellyfin', slot) as AccountId<'jellyfin'>,
+      });
+      const [a, b] = [pairOf(1), pairOf(2)];
+      const copyInto = (slot: Slot, history_at: string) =>
+        records.change((write) =>
+          write.saveCopy(
+            (slot === 1 ? a : b).jellyfin,
+            copy({
+              from: { server_id: EMBY_SERVER, account_id: onEmby(`emby-${slot}`) },
+              history_at,
+            }),
+          ),
+        );
+      const create = (request_id: string, kind: 'copy' | 'end_emby', pairs: (typeof a)[]) =>
+        records.change((write) => {
+          const made = write.createWork({
+            person_id: who,
+            kind,
+            asked: { pairs },
+            by: 'owner',
+            request_id,
+          } as NewWork);
+          if (made.how !== 'created') throw new Error(made.how);
+          return made.work.id;
+        });
+      const now = (made_at: string) => {
+        const history = { ...CURRENT.history, made_at } as typeof CURRENT.history;
+        const input: PeopleInput = [
+          records.view(),
+          NO_MATCHES,
+          { ...CURRENT, history },
+          backups(),
+          NOW,
+        ];
+        const { by_hand, notices } = offers(records.person(who)!, ...input);
+        const more = by_hand.find((one) => one.code === 'copy_once_more');
+        return {
+          named: questions(...input).flatMap((need) =>
+            need.code === 'work_stopped' ? need.facts.pairs.map((pair) => pair.emby.id) : [],
+          ),
+          once_more: (more?.facts as { pairs: { emby: { id: number } }[] } | undefined)?.pairs.map(
+            (pair) => pair.emby.id,
+          ),
+          waiting: notices
+            .filter((notice) => notice.code === 'last_copy_waiting')
+            .map((notice) => ids(notice.accounts)),
+        };
+      };
+      const every_seen = [seenOfPerson(records.view(), records.person(who)!)];
+      const changed = () => {
+        const seen = seenOfPerson(records.view(), records.person(who)!);
+        expect(every_seen).not.toContain(seen);
+        every_seen.push(seen);
+      };
+
+      copyInto(1, T0);
+      copyInto(2, T0);
+      const both = create('one', 'end_emby', [a, b]);
+      records.change((write) => {
+        write.setAccountOn(a.emby, { is_on: false, off_by: 'emby_ended', off_at: T1 });
+        write.endWork(both, { state: 'stopped', refusal: refused });
+      });
+      changed();
+      expect(now(T0)).toEqual({ named: [a.emby, b.emby], once_more: undefined, waiting: [] });
+      expect(now(T2).once_more).toEqual([a.emby]);
+
+      // A copy for A from the file of the night before it went off, however it came about.
+      const older = create('two', 'copy', [a]);
+      records.change((write) => write.endWork(older, { state: 'done', code: null }));
+      expect(now(T0).named).toEqual([a.emby, b.emby]);
+
+      // Two last copies wait: each with its own work, and both are shown.
+      const waits = { state: 'waiting', waits_for: 'next_emby_file' } as const;
+      const waiting = [create('three', 'end_emby', [a])];
+      records.change((write) =>
+        write.moveWork(waiting[0]!, { ...waits, code: null, finished_at: null }),
+      );
+      changed();
+      expect(now(T2)).toEqual({
+        named: [b.emby],
+        once_more: undefined,
+        waiting: [[a.emby, a.jellyfin]],
+      });
+      waiting.push(create('four', 'end_emby', [b]));
+      records.change((write) => {
+        write.setAccountOn(b.emby, { is_on: false, off_by: 'emby_ended', off_at: T1 });
+        write.moveWork(waiting[1]!, { ...waits, code: null, finished_at: null });
+      });
+      changed();
+      const shown = now(T2);
+      expect(shown.named).toEqual([]);
+      expect(shown.waiting.map((all) => new Set(all))).toEqual([
+        new Set([a.emby, a.jellyfin, b.emby, b.jellyfin]),
+      ]);
+
+      // The file of the next night: both last days are in, and nothing is asked.
+      copyInto(1, T2);
+      copyInto(2, T2);
+      records.change((write) => {
+        for (const id of waiting) write.endWork(id, { state: 'done', code: null });
+      });
+      changed();
+      expect(now(T2)).toEqual({ named: [], once_more: [a.emby, b.emby], waiting: [] });
+    } finally {
+      records.close();
+      rmSync(folder, { recursive: true, force: true });
+    }
   });
 });
 
@@ -2109,6 +2750,27 @@ describe('facts without an answer', () => {
       },
       ['last_copy_waiting'],
       [10, 20],
+    ],
+    [
+      'two last copies wait',
+      {
+        accounts: [
+          emby(off('emby_ended')),
+          jellyfin(),
+          secondEmby(off('emby_ended')),
+          secondJellyfin(),
+        ],
+        work: [
+          work('end_emby', { pairs: [PAIR] }, { waits_for: 'next_emby_file' }),
+          work(
+            'end_emby',
+            { pairs: [{ emby: embyId(11), jellyfin: jellyfinId(21) }] },
+            { id: 31, waits_for: 'next_emby_file' },
+          ),
+        ],
+      },
+      ['last_copy_waiting'],
+      [10, 20, 11, 21],
     ],
     [
       'an account is missing',

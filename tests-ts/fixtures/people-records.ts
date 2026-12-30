@@ -20,6 +20,7 @@ import type {
 
 export const T0 = '2030-01-01T00:00:00.000Z';
 export const T1 = '2030-01-02T00:00:00.000Z';
+export const T2 = '2030-01-03T00:00:00.000Z';
 
 export const role = (name: string) => `role-${name}` as DiscordId;
 export const plan = (name: string) => name as PlanId;

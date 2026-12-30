@@ -18,6 +18,7 @@ import {
   off,
   OLD_FILE,
   payer,
+  secondEmby,
   secondJellyfin,
   seenAgo,
   smaller,
@@ -41,6 +42,7 @@ import {
   READY,
   T0,
   T1,
+  T2,
 } from './fixtures/people-records.js';
 
 const PAIR = { emby: embyId(10), jellyfin: jellyfinId(20) };
@@ -70,15 +72,6 @@ const pairs = (
 const never = { copied_from: null, copied_at: null, copy_facts: null };
 const fresh = (change: Partial<AccountOn<'jellyfin'>> = {}) =>
   jellyfin({ ...never, ...change } as Partial<AccountOn<'jellyfin'>>);
-/** The Emby account 11 of person 1, on, in slot 2. */
-const secondEmby = (change: Partial<AccountOn<'emby'>> = {}) =>
-  emby({
-    id: embyId(11),
-    account_id: onEmby('e-river-2'),
-    name: 'river_2',
-    slot: 2,
-    ...change,
-  } as Partial<AccountOn<'emby'>>);
 const ended = off('emby_ended');
 const waitingLastCopy = work('end_emby', { pairs: [PAIR] }, { waits_for: 'next_emby_file' });
 const lastCopySteps = [step('turn_off', 'done')];
@@ -505,7 +498,8 @@ describe('make_jellyfin', () => {
   });
 
   it('has the date of the Emby file', () => {
-    expect(next('make_jellyfin', { accounts: [emby()] })).toEqual({
+    const files = { history: READY };
+    expect(next('make_jellyfin', { accounts: [emby()], files })).toEqual({
       accounts: [{ emby: accountFact(emby()), to_make: { slot: 1, name: 'river' } }],
       history_at: T0,
     });
@@ -728,6 +722,66 @@ describe('by hand', () => {
     ['neither a plan nor free access', { people: [stranger()], accounts: over }, false],
   ])('copy_once_more: %s', (_name, change, offered) => {
     expect(pairs(byHand('copy_once_more', change))).toEqual(offered ? [[10, 20]] : null);
+  });
+
+  describe('copy_once_more, and when the Emby file was made', () => {
+    const second = secondJellyfin({
+      copied_from: { ...copy().from, account_id: onEmby('e-river-2') },
+      copied_at: T1,
+      copy_facts: copy({ from: { ...copy().from, account_id: onEmby('e-river-2') } }),
+    } as Partial<AccountOn<'jellyfin'>>);
+    /** Both ended, 10 at `T1` and 11 at `T2`. */
+    const accounts = [emby(ended), secondEmby({ ...ended, off_at: T2 }), jellyfin(), second];
+    const offered = (made_at: string, more: Given = {}) =>
+      pairs(
+        byHand('copy_once_more', {
+          ...twoSlots,
+          accounts,
+          files: { history: { ...READY, made_at } as typeof READY },
+          ...more,
+        }),
+      );
+
+    it.each<[string, string, number[][] | null]>([
+      ['before both went off', T0, null],
+      ['at the moment the first went off', T1, null],
+      ['directly after that', '2030-01-02T00:00:00.001Z', [[10, 20]]],
+      ['at the moment the second went off', T2, [[10, 20]]],
+      [
+        'after both went off',
+        ago(60),
+        [
+          [10, 20],
+          [11, 21],
+        ],
+      ],
+    ])('is asked for each pair: made %s', (_name, made_at, expected) => {
+      expect(offered(made_at)).toEqual(expected);
+    });
+
+    it('is not offered when nobody knows when the account went off', () => {
+      const unknown = [emby({ ...ended, off_at: null }), jellyfin()];
+      expect(offered(ago(60), { accounts: unknown })).toBeNull();
+    });
+
+    const waits = (id: number, emby: number, jellyfin: number) =>
+      work(
+        'end_emby',
+        { pairs: [{ emby: embyId(emby), jellyfin: jellyfinId(jellyfin) }] },
+        { id, waits_for: 'next_emby_file' },
+      );
+    it.each([
+      ['both wait', [waits(30, 10, 20), waits(31, 11, 21)]],
+      ['only the first waits', [waits(30, 10, 20)]],
+      ['only the second waits', [waits(31, 11, 21)]],
+      ['the first has ended', [{ ...waits(30, 10, 20), state: 'done' }, waits(31, 11, 21)]],
+    ])('waits with every other copy while any last copy does: %s', (_name, waiting) => {
+      const change = { work: waiting as Given['work'] };
+      expect(offered(ago(60), change)).toBeNull();
+      const on = { ...twoSlots, accounts: [emby(), secondEmby(), jellyfin(), secondJellyfin()] };
+      expect(codes(on).next).toEqual(['copy', 'copy_again', 'end_emby']);
+      expect(codes({ ...on, ...change }).next).toEqual(['end_emby']);
+    });
   });
 
   it('turn_on says of each account why it is off', () => {

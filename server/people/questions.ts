@@ -19,6 +19,7 @@ import type {
   Work,
 } from '../contracts.js';
 import type {
+  AccountId,
   AnswerOf,
   Guess,
   LeavableQuestion,
@@ -40,7 +41,9 @@ import { QUESTION_CODES, type NameCode, type WorkCode } from '../http/codes.js';
 import { refuse } from '../refuse.js';
 import {
   accountFact,
+  holdsLastDay,
   isProtected,
+  lastDayIsIn,
   mayBeMessaged,
   pairCopied,
   slotsCovered,
@@ -87,8 +90,8 @@ export interface Situation {
   readonly work: readonly Work[];
   /** Their open work (H). While there is any, new work is refused as `busy`. */
   readonly open: Work | null;
-  /** End Emby that waits for the next Emby file. It is not open work. */
-  readonly last_copy: Work | null;
+  /** Every End Emby that waits for the next Emby file: there can be two. None is open work. */
+  readonly last_copies: readonly Work[];
   /** What they may use: by their plan, or three with free access. */
   readonly slots: SlotsCovered;
   /** What the plan alone allows, also for somebody with free access. */
@@ -145,7 +148,7 @@ export function situationOf(world: World, person: Person): Situation {
     accounts,
     work,
     open: work.find(isOpen) ?? null,
-    last_copy: work.find(isLastCopy) ?? null,
+    last_copies: work.filter(isLastCopy),
     slots: slotsCovered(person, accounts, plans),
     by_plan: slotsCovered({ ...person, keep: 'plan' }, accounts, plans),
     entitled: person.qualifies || person.keep === 'free',
@@ -425,6 +428,39 @@ const switches = (work: Work, account: Account) =>
     ? work.facts.asked.accounts.includes(account.id)
     : work.kind === 'end_emby' && work.facts.asked.pairs.some(({ emby }) => emby === account.id);
 
+/**
+ * Whether later work takes this Emby account over from a stopped End Emby (7, "A2"): another End
+ * Emby has its own wait and question, unless the owner stopped it, and once Emby is on again there
+ * is no last day to fetch. A copy or a move does not: it may be from a file made before the account
+ * went off.
+ *
+ * A turn-on that has ended does so only while the account is on: it may not have turned it on, the
+ * account may have gone off since, and "try again" lets the older End Emby act after the newer work.
+ */
+function takesLastDay(work: Work, emby: AccountOn<'emby'>): boolean {
+  if (!switches(work, emby)) return false;
+  if (work.kind === 'end_emby') return work.code !== 'stopped_by_owner';
+  const over = work.state === 'done' || work.state === 'stopped';
+  return work.kind === 'turn_on' && (!over || emby.is_on);
+}
+
+/** The last attempt of the step with which this End Emby turns that Emby account off. */
+const turnOffOf = (world: World, work: Work, id: AccountId) =>
+  lastAttempts(world, work).find(
+    (step) => step.action === 'turn_off' && pairsOf(work)[step.facts.item]?.emby === id,
+  );
+
+/**
+ * When this End Emby found the account off already, or null if it did not (7, "A2"). Such a step is
+ * `done` without a request. After a step that was sent, an account that something else has off now
+ * was on again in between, so the time of the work says nothing about it.
+ */
+function passedAt(world: World, work: Work, emby: AccountOn<'emby'>): Time | null {
+  const step = turnOffOf(world, work, emby.id);
+  const passed = step?.state === 'done' && step.sent_at === null;
+  return passed ? (work.facts.next_file?.turned_off_at ?? null) : null;
+}
+
 /** What stopped work still has to do. Nothing in it means that its reason is gone. */
 interface Unfinished {
   /** Of a make. */
@@ -442,7 +478,8 @@ interface Unfinished {
 /**
  * DECISION: "its reason still holds" is read as: something that this work was asked for is not so
  * yet, the person may still have it, and no later work was about the same thing. Whether the cause
- * of the stop is gone, such as a server that did not answer, is not known from the records.
+ * of the stop is gone, such as a server that did not answer, is not known from the records. An End
+ * Emby has a rule of its own for its pairs: `lastDayIsIn` and `takesLastDay`.
  *
  * DECISION: `send_login` leaves nothing here. The login it did not send is asked about as
  * `login_undelivered`, which has the answers for it.
@@ -471,16 +508,17 @@ function unfinished(it: Situation, work: Work): Unfinished {
     if (!emby || !it.entitled) return [];
     // An account that was there and is not theirs any more; or a slot they may not fill.
     if (!jellyfin && !(typeof to === 'object' && mayUse.includes(to.slot))) return [];
+    const ends = work.kind === 'end_emby';
     if (
-      later.some(
-        (other) =>
-          pairsOf(other).some((pair) => pair.emby === emby.id) ||
-          (work.kind === 'end_emby' && switches(other, emby)),
+      later.some((other) =>
+        ends ? takesLastDay(other, emby) : pairsOf(other).some((pair) => pair.emby === emby.id),
       )
     )
       return [];
     const copied = jellyfin && pairCopied(emby, jellyfin);
-    const done = !!copied?.counts && copied.copied_at! >= work.created_at;
+    const done = ends
+      ? !!jellyfin && lastDayIsIn(emby, jellyfin, passedAt(it.world, work, emby))
+      : !!copied?.counts && copied.copied_at! >= work.created_at;
     const makes = typeof to === 'object' && (jellyfin?.set_up_at ?? null) === null ? to.slot : null;
     return done ? [] : [{ emby, jellyfin, makes }];
   });
@@ -584,21 +622,43 @@ function stoppedWork(it: Situation, work: Work): Stopped | null {
         return usable && (!makes.length || makingIsOffered(it));
     }
   };
-  // While it is being checked it is open work itself.
-  const canAgain = !it.open && !no_result && !copyBegan && filesFit && worthIt();
-  const pairs = left.pairs.flatMap(({ emby, jellyfin }) => (jellyfin ? [{ emby, jellyfin }] : []));
-  const canCopy =
-    copyBegan &&
-    !it.open &&
-    !it.last_copy &&
-    filesCurrent(world) &&
-    pairs.some(
-      ({ emby, jellyfin }) =>
-        mayBeNamed(it, emby) &&
-        mayBeNamed(it, jellyfin) &&
-        jellyfin.is_on &&
-        !pairCopied(emby, jellyfin).counts,
+  /**
+   * "Try again" of End Emby turns off every account of the work that is on and whose own step is not
+   * `done`. One that the question does not name, such as one that newer work turned on again, must
+   * not go off by it (7, "A2").
+   */
+  const turnsOffUnnamed =
+    work.kind === 'end_emby' &&
+    pairsOf(work).some(
+      ({ emby: id }) =>
+        !left.pairs.some(({ emby }) => emby.id === id) &&
+        world.records.accounts.some((account) => account.id === id && account.is_on) &&
+        turnOffOf(world, work, id)?.state !== 'done',
     );
+  // While it is being checked it is open work itself.
+  const canAgain =
+    !it.open && !no_result && !copyBegan && filesFit && !turnsOffUnnamed && worthIt();
+  const pairs = left.pairs.flatMap(({ emby, jellyfin }) => (jellyfin ? [{ emby, jellyfin }] : []));
+  const { history } = world.files;
+  /**
+   * The pair still lacks its last day, or it would not be named, and the file of now holds it (7,
+   * "A2"). Whether a copy began does not matter, nor whether "try again" is offered too: while Emby
+   * refuses another account of the work, that one never comes to its copies.
+   */
+  const lastDayIsThere = (emby: AccountOn<'emby'>) =>
+    work.kind === 'end_emby' &&
+    history.ready &&
+    holdsLastDay(emby, history.made_at, passedAt(world, work, emby));
+  const copyIsPossible = !it.open && !it.last_copies.length && filesCurrent(world);
+  /** The pairs that the answer `copy` copies now. */
+  const toCopy = pairs.filter(
+    ({ emby, jellyfin }) =>
+      copyIsPossible &&
+      mayBeNamed(it, emby) &&
+      mayBeNamed(it, jellyfin) &&
+      jellyfin.is_on &&
+      ((copyBegan && !pairCopied(emby, jellyfin).counts) || lastDayIsThere(emby)),
+  );
   const refusal = checking
     ? refuse('result_unknown')
     : (work.facts.stopped ?? refuse('unexpected'));
@@ -607,7 +667,7 @@ function stoppedWork(it: Situation, work: Work): Stopped | null {
   if ((checking || no_result) && work.code !== 'account_not_new') answers.push('check');
   if (canAgain) answers.push('again');
   if (canAgain && NAME_CODES.includes(refusal.code)) answers.push('another_name');
-  if (canCopy) answers.push('copy');
+  if (toCopy.length) answers.push('copy');
   answers.push('leave');
   // What a make or a move made and did not finish has its account; what a message was for, too.
   const half = jellyfinOf(it).filter(
@@ -625,6 +685,7 @@ function stoppedWork(it: Situation, work: Work): Stopped | null {
       accounts: [...left.accounts, ...half].map((account) => accountFact(account)),
       to_make: refusedNames(person, refusal),
       pairs: pairs.map(({ emby, jellyfin }) => pairFact(emby, jellyfin)),
+      to_copy: toCopy.map(({ emby, jellyfin }) => pairFact(emby, jellyfin)),
     },
     answers,
   };
@@ -995,8 +1056,8 @@ export function noticesOf(it: Situation): readonly Notice[] {
   if (says.state === 'no' && says.plan !== null) add('required_role_missing');
   if (person.discord_id !== null && !person.in_server) add('left_discord');
   if (it.open?.state === 'checking') add('work_checking');
-  if (it.last_copy) {
-    const ids = pairsOf(it.last_copy).flatMap((pair) => [pair.emby, pair.jellyfin]);
+  if (it.last_copies.length) {
+    const ids = it.last_copies.flatMap(pairsOf).flatMap((pair) => [pair.emby, pair.jellyfin]);
     add(
       'last_copy_waiting',
       accounts.filter((account) => ids.includes(account.id)),

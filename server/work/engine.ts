@@ -26,6 +26,7 @@ import type {
   StepOf,
   StepRef,
   StepTargets,
+  Target,
   Work,
   WorkAsked,
   WorkOf,
@@ -225,23 +226,57 @@ export const halt = (refusal: Refusal<WorkCode>, service: Service): Halt =>
     : { how: 'stop', refusal };
 
 const isSwitch = (action: StepAction): boolean => action === 'turn_on' || action === 'turn_off';
+const isSwitchStep = (step: Step): step is StepOf<'turn_on' | 'turn_off'> => isSwitch(step.action);
+
+/** Whether work with a higher number has such a step that turns this same account on or off. */
+function newerSwitch(
+  records: RecordsRead,
+  id: WorkId,
+  target: Target,
+  counts: (step: StepOf<'turn_on' | 'turn_off'>) => boolean,
+): boolean {
+  const isSame = (other: Target) =>
+    other.server === target.server &&
+    other.server_id === target.server_id &&
+    other.account_id === target.account_id;
+  return records
+    .view()
+    .work.filter((other) => other.id > id)
+    .flatMap((other) => records.steps(other.id))
+    .some(
+      (step) => isSwitchStep(step) && step.target !== null && isSame(step.target) && counts(step),
+    );
+}
 
 /**
- * Whether newer work has decided about this account: in work with a higher number a step that
- * turns on or off is `done` for it, sent or found so already. Older work comes to its own step
- * after that only by "Check" on work that the owner had left, or by "Try again", and must not undo
- * what was decided since (D; 7, "2.6 reviews").
+ * Whether newer work has decided about this account. A request without a clear result counts too,
+ * because it may have done its work; one that was refused, or did nothing, does not. Older work
+ * comes to its own step after that only by "Try again", and must not undo what was decided since
+ * (D; 7, "2.6 reviews").
  */
-function switchedSince(records: RecordsRead, id: WorkId, target: unknown): boolean {
-  const { server_id, account_id } = target as { server_id: string; account_id: string };
-  return records.view().work.some(
-    (other) =>
-      other.id > id &&
-      records.steps(other.id).some((step) => {
-        if (!isSwitch(step.action) || step.state !== 'done' || step.target === null) return false;
-        const of = step.target as { server_id: string; account_id: string };
-        return of.server_id === server_id && of.account_id === account_id;
-      }),
+const switchedSince = (records: RecordsRead, id: WorkId, target: Target): boolean =>
+  newerSwitch(
+    records,
+    id,
+    target,
+    ({ state, code }) => state !== 'waiting' && state !== 'refused' && code !== 'no_effect',
+  );
+
+/**
+ * Whether the result of this turn-on or turn-off, read late, says nothing about the account any
+ * more: newer work has switched it with a request that is done. By the number of the work and never
+ * by the clock, which can be set back. For the rules of 2.6 and 2.7 (7, "2.6 reviews").
+ */
+export function isOvertaken(records: RecordsRead, key: StepKey): boolean {
+  const step = records
+    .steps(key.work_id)
+    .find(({ n, attempt }) => n === key.n && attempt === key.attempt);
+  if (!step || !isSwitchStep(step) || step.target === null || step.sent_at === null) return false;
+  return newerSwitch(
+    records,
+    key.work_id,
+    step.target,
+    ({ state, sent_at }) => state === 'done' && sent_at !== null,
   );
 }
 
@@ -645,6 +680,19 @@ class WorkEngine implements Engine {
     return latestOf(records.steps(work.id)).filter(isNotKnown);
   }
 
+  /**
+   * Whether this work would still come to a step that turns an account on or off. Not only the very
+   * next step: with End Emby the message about one account comes before the turn-off of another.
+   */
+  private stillSwitches(records: RecordsRead, work: Work): boolean {
+    const ended = new Set(
+      records.steps(work.id).flatMap(({ n, state }) => (state === 'waiting' ? [] : [n])),
+    );
+    return this.plan(work)!
+      .steps(work, records)
+      .some(({ n, action }) => isSwitch(action) && !ended.has(n));
+  }
+
   private async pass(id: WorkId, lane: Lane, stop: AbortSignal): Promise<void> {
     const halts = new Map<number, Halt>();
     const start = this.records.work(id)!;
@@ -754,7 +802,8 @@ class WorkEngine implements Engine {
         if (this.reasonGone(change, change.work(id)!, planned)) return 'look_again';
         if (!isDeepStrictEqual(rules.relies_on(change, change.work(id)!, item), basis))
           return 'look_again';
-        if (isSwitch(action) && switchedSince(change, id, send.target)) return 'overtaken';
+        if (isSwitch(action) && switchedSince(change, id, send.target as Target))
+          return 'overtaken';
         ensure(change);
         send.mark?.(change);
         const { target, facts, login } = send;
@@ -1007,6 +1056,9 @@ class WorkEngine implements Engine {
         (work.by === 'automatic' && work.code === 'stopped_by_owner')
       )
         return;
+      // The owner had left it, and may have decided otherwise since, which need not leave a step to
+      // find: an account that is on is not named by what turns on. "Try again" is his to tap.
+      if (!stops && this.stillSwitches(change, work)) return;
       this.noLongerWaits(change, id);
       change.moveWork(id, ITS_TURN);
       if (stops) endWithCode(change, work, { state: 'stopped', refusal: stops });

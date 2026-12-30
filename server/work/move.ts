@@ -62,6 +62,7 @@ import { refuse } from '../refuse.js';
 import {
   endWithCode,
   halt,
+  isOvertaken,
   readFailed,
   type Ended,
   type Halt,
@@ -917,33 +918,11 @@ export function moveRules(options: MoveOptions): MoveRules {
   }
 
   /**
-   * Whether newer work has turned this account on or off after our request was sent. Its result can be
-   * read much later, by "Check" on work that the owner had left, and the account as it is by then is
-   * what the newer work made of it (7, "2.6 reviews"). The newer step has to be `done` and sent: one
-   * that found the account so already changed nothing, so what is read is still ours.
-   */
-  function isOvertaken(change: RecordsRead, { work_id, n, attempt }: StepKey): boolean {
-    const own = change.steps(work_id).find((step) => step.n === n && step.attempt === attempt);
-    if (!own || own.action !== 'turn_off' || !own.target || !own.sent_at) return false;
-    const { target, sent_at } = own;
-    return change
-      .view()
-      .steps.some(
-        (other) =>
-          (other.action === 'turn_on' || other.action === 'turn_off') &&
-          other.state === 'done' &&
-          other.sent_at !== null &&
-          other.sent_at > sent_at &&
-          other.target !== null &&
-          other.target.server === target.server &&
-          other.target.server_id === target.server_id &&
-          other.target.account_id === target.account_id,
-      );
-  }
-
-  /**
-   * The same for the turn-off of this pair, for the message that follows it. Only the attempt that is
-   * `done` counts: a refused one was overtaken by our own next attempt.
+   * Whether newer work has switched the Emby account of this pair after our turn-off of it was sent:
+   * the engine's test, by the number of the work (7, "2.6 reviews"). The result of ours can be read
+   * much later, and the account as it is by then is what the newer work made of it. For the message
+   * that follows the turn-off. Only the attempt that is `done` counts: a refused one was overtaken by
+   * our own next attempt.
    */
   const offIsOvertaken = (records: RecordsRead, work: Work, item: number): boolean =>
     records

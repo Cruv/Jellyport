@@ -304,6 +304,23 @@ export const makingIsOffered = (it: Situation) =>
   cannotMake(it.world.records) === null &&
   !isHeldBack(it);
 
+/**
+ * Whether the engine turns nobody off by the plan now: two plan roles, a chosen role that does not
+ * exist, or another server or role and no reading since. Then nobody knows who pays, and such work
+ * only stops (7, "2.6 reviews"). What the owner asks for by hand needs no plan.
+ *
+ * DECISION: the last two not for somebody who was added by name, as in the engine: they have no
+ * roles that Discord could be wrong about.
+ */
+function planIsUnclear(it: Situation): boolean {
+  const { discord } = it.world.records.readings;
+  return (
+    hasTwoPlans(it) ||
+    (it.person.discord_id !== null &&
+      (discord?.baseline_at === null || discord?.code === 'role_missing'))
+  );
+}
+
 // --- a lost or smaller plan, and "leave it" ---------------------------------------------------
 
 /** What somebody lost (F, "Two kinds of loss"), and the accounts it leaves uncovered. */
@@ -451,9 +468,11 @@ const turnOffOf = (world: World, work: Work, id: AccountId) =>
   );
 
 /**
- * Whether newer work has switched that account: work with a higher number, of any kind and in any
- * state, has a `done` step that turned it on or off, sent or found so already. The engine asks the
- * same (`switchedSince`) before it sends such a step, and stops the older one with `changed`.
+ * Whether newer work has decided about that account (7, "2.6 reviews"): work with a higher number, of
+ * anybody and also passed over, has a step that turns it on or off, with a target, that was not
+ * refused and did not end `no_effect`. One without a clear result may have done its work. The engine
+ * asks the same (`switchedSince`) before it sends such a step, and stops the older one with
+ * `changed`.
  */
 function switchedSince(world: World, work: Work, id: AccountId): boolean {
   const account = world.records.accounts.find((each) => each.id === id);
@@ -464,7 +483,9 @@ function switchedSince(world: World, work: Work, id: AccountId): boolean {
       (world.steps.get(other.id) ?? []).some(
         (step) =>
           (step.action === 'turn_on' || step.action === 'turn_off') &&
-          step.state === 'done' &&
+          step.state !== 'waiting' &&
+          step.state !== 'refused' &&
+          step.code !== 'no_effect' &&
           step.target?.server_id === account.server_id &&
           step.target.account_id === account.account_id,
       ),
@@ -480,6 +501,28 @@ function passedAt(world: World, work: Work, emby: AccountOn<'emby'>): Time | nul
   const step = turnOffOf(world, work, emby.id);
   const passed = step?.state === 'done' && step.sent_at === null;
   return passed ? (work.facts.next_file?.turned_off_at ?? null) : null;
+}
+
+/**
+ * Whether trying a turn-on or a turn-off again could still switch this account, and not only stop
+ * with `changed` (7, "2.6 reviews").
+ *
+ * DECISION: not an account whose own step is `done`, because that step is not sent again.
+ */
+function mayStillSwitch(it: Situation, work: Work, account: Account): boolean {
+  if (work.kind !== 'turn_on' && work.kind !== 'turn_off') return false;
+  const { accounts } = work.facts.asked;
+  const over = lastAttempts(it.world, work).some(
+    (step) => step.state === 'done' && accounts[step.facts.item] === account.id,
+  );
+  if (over || switchedSince(it.world, work, account.id)) return false;
+  if (work.kind === 'turn_on') return true;
+  // Automatic work goes by the plan whatever it says, also after "try again", as in the engine.
+  const because = work.occasion === null ? work.facts.asked.because : 'plan';
+  if (because === 'owner') return true;
+  if (planIsUnclear(it)) return false;
+  // When free access ended no decrease was seen, and `unfinished` asks what the plan covers today.
+  return because !== 'plan' || !!lossOf(it)?.accounts.some(({ id }) => id === account.id);
 }
 
 /** What stopped work still has to do. Nothing in it means that its reason is gone. */
@@ -627,11 +670,12 @@ function stoppedWork(it: Situation, work: Work): Stopped | null {
   );
   /** Whether something is left that trying again could do, by what was read. */
   const worthIt = (): boolean => {
+    const accounts = left.accounts.filter((account) => mayStillSwitch(it, work, account));
     switch (work.kind) {
       case 'turn_off':
-        return toTurnOff(left.accounts, world.records.settings).length > 0;
+        return toTurnOff(accounts, world.records.settings).length > 0;
       case 'turn_on':
-        return !isHeldBack(it) && left.accounts.some((account) => mayBeNamed(it, account));
+        return !isHeldBack(it) && accounts.some((account) => mayBeNamed(it, account));
       case 'make':
         return (
           makingIsOffered(it) &&
@@ -856,7 +900,8 @@ export function needsOf(it: Situation): readonly Need[] {
     why &&
     doing !== 'turn_off' &&
     !isLeft(it, 'lost_plan')
-  )
+  ) {
+    const turnOff = planIsUnclear(it) ? [] : (['turn_off'] as const);
     needs.push({
       code: 'lost_plan',
       about,
@@ -869,8 +914,9 @@ export function needsOf(it: Situation): readonly Need[] {
         plan_was: planName(records, person.plan_was),
         plan: planName(records, person.plan),
       },
-      answers: free ? ['give_free', 'turn_off', 'leave'] : ['leave'],
+      answers: free ? ['give_free', ...turnOff, 'leave'] : ['leave'],
     });
+  }
 
   const { allowed, in_use, room } = by_plan;
   // Without a plan there is no room, and no slot is covered.
@@ -995,12 +1041,16 @@ export const questions: Questions = (...input) => {
     // same-name match of theirs is on their own page.
     whose_account: [] as PersonId[],
   };
+  /** The shared questions about a lost plan in which somebody can be turned off now. */
+  const canTurnOff = new Set<string>();
   for (const person of records.people) {
     const it = situationOf(world, person);
     const { id } = person;
     for (const need of needsOf(it)) {
-      if (need.code === 'lost_plan' && need.facts.why !== 'late') together[need.facts.why].push(id);
-      else if (need.code === 'whose_account' && !hasGuessOfTheirOwn(it)) {
+      if (need.code === 'lost_plan' && need.facts.why !== 'late') {
+        together[need.facts.why].push(id);
+        if (!planIsUnclear(it)) canTurnOff.add(need.facts.why);
+      } else if (need.code === 'whose_account' && !hasGuessOfTheirOwn(it)) {
         if (!hasTwoPlans(it)) together.whose_account.push(id);
       }
       // Asked exactly when `accounts_owed` is on their own page, because that is what "leave it"
@@ -1015,7 +1065,7 @@ export const questions: Questions = (...input) => {
         code: 'lost_plan',
         about: { kind: 'people', people: together[why] },
         facts: { why, accounts: [], free_turns_on: [], plan_was: null, plan: null },
-        answers: ['turn_off', 'leave', 'open_one'],
+        answers: canTurnOff.has(why) ? ['turn_off', 'leave', 'open_one'] : ['leave', 'open_one'],
       });
   if (together.many_new.length)
     needs.push({

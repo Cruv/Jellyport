@@ -30,9 +30,17 @@ import type {
   RecordsView,
   RunReading,
 } from './contracts.js';
-import type { DiscordId, MediaServer, PlanId, Refusal, Service, Time } from './http/answers.js';
+import type {
+  DiscordId,
+  MediaServer,
+  PersonId,
+  PlanId,
+  Refusal,
+  Service,
+  Time,
+} from './http/answers.js';
 import type { ReadingCode } from './http/codes.js';
-import { whoQualifies } from './people/facts.js';
+import { notCoveredBy, stillUncovered, whoQualifies } from './people/facts.js';
 import { refuse } from './refuse.js';
 
 /** From the first event on, so that a stream of events cannot put the reading off for ever. */
@@ -252,7 +260,7 @@ function saveMembers(
   scope: Fingerprint,
   reading: Extract<DiscordReading, { state: 'whole' }>,
 ): Outcome {
-  const { people, readings, settings } = change.view();
+  const { people, accounts, readings, settings } = change.view();
   const last = readings.discord;
   const at = reading.started_at;
   // Settings (2.4) erase scope and baseline in the save that changes a role, and `first_at` too in
@@ -265,9 +273,12 @@ function saveMembers(
   // The one place where this proof of a change that was seen is made (section 5).
   const seen_at = baseline_at === null ? null : (at as Occasion);
 
-  const save = (known: PersonRead, member: DiscordMember | null, is_new = false) => {
-    const now = nextFacts(known, member, settings.plans, at, seen_at);
-    if (!is_new && isDeepStrictEqual(now, known)) return;
+  /** `known_id` is null for somebody new, who has no accounts. */
+  const save = (known: PersonRead, member: DiscordMember | null, known_id: PersonId | null) => {
+    const uncovered = (plan: PlanId | null) =>
+      known_id === null ? [] : notCoveredBy(plan, known_id, accounts, settings.plans);
+    const now = nextFacts(known, member, settings.plans, at, seen_at, uncovered);
+    if (known_id !== null && isDeepStrictEqual(now, known)) return;
     const person_id = change.readPerson(now);
     // The first reading of a server has nothing to compare with (C).
     if (first_at === null) return;
@@ -294,10 +305,10 @@ function saveMembers(
     const { discord_id } = person;
     // Somebody whom the owner added by name is not in Discord, and no reading is about them.
     if (discord_id === null) continue;
-    save(person, members.get(discord_id) ?? null);
+    save(person, members.get(discord_id) ?? null, person.id);
     members.delete(discord_id);
   }
-  for (const member of members.values()) save(neverSeen(member), member, true);
+  for (const member of members.values()) save(neverSeen(member), member, null);
 
   change.saveReading({
     service: 'discord',
@@ -319,6 +330,8 @@ function nextFacts(
   at: Time,
   /** Null at a baseline: then nothing about an earlier change stays but `ever_qualified` (F). */
   seen_at: Occasion | null,
+  /** Their accounts that a plan does not cover at this moment. */
+  uncovered: (plan: PlanId | null) => readonly Account[],
 ): PersonRead & { readonly discord_id: DiscordId } {
   const in_server = member !== null;
   const found = whoQualifies({ in_server, roles: member?.roles ?? [] }, settings);
@@ -337,7 +350,13 @@ function nextFacts(
   const [before, after] = [slots(plan_was), slots(plan)];
   // DECISION: a decrease that was seen is forgotten after one reading without a plan. That errs to
   // the side where nobody loses access.
-  const smaller = before !== null && after !== null && after < before;
+  const decrease = before !== null && after !== null && after < before;
+  // Which accounts it leaves uncovered is fixed here. While the plan stays, nothing is added, and
+  // what the plan covers by now leaves the list.
+  const list = known.plan_smaller_accounts;
+  const same_plan = list && stillUncovered(list, uncovered(plan));
+  const new_plan = decrease ? uncovered(plan).map(({ id }) => id) : null;
+  const plan_smaller_accounts = seen_at && (other_plan ? new_plan : same_plan);
   return {
     ...known,
     // The roles of somebody who left stay as they were last read.
@@ -351,7 +370,8 @@ function nextFacts(
     ever_qualified: known.ever_qualified || qualifies,
     plan,
     plan_was,
-    plan_smaller: seen_at !== null && (other_plan ? smaller : known.plan_smaller),
+    plan_smaller: plan_smaller_accounts !== null,
+    plan_smaller_accounts,
     plan_changed_at: other_plan ? seen_at : seen_at && known.plan_changed_at,
   };
 }
@@ -364,6 +384,7 @@ const neverSeen = (member: DiscordMember): PersonRead => ({
   plan: null,
   plan_was: null,
   plan_smaller: false,
+  plan_smaller_accounts: null,
   plan_changed_at: null,
   qualifies: false,
   qualifies_changed_at: null,

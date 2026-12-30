@@ -699,11 +699,13 @@ describe('an account that fits several people', () => {
 });
 
 describe('the template', () => {
-  it('is known by its ID however that is written, also while the view leaves it out', () => {
+  it('is known by its ID however that is written, also while it cannot be used', () => {
     const account_id = onJellyfin('AB-CD');
     const accounts = [onJ(20, 'river', { ...NOBODYS, account_id, is_on: false })];
-    const from = view([member(1, 'river')], accounts);
-    const list = matches(from, NOW, onJellyfin('abcd'));
+    const { settings, ...from } = view([member(1, 'river')], accounts);
+    const chosen_template_id = onJellyfin('abcd');
+    const template = { connected: true, template_id: null, chosen_template_id };
+    const list = matches({ ...from, settings: { ...settings, jellyfin: template } }, NOW);
     expect([list.same_name, list.guesses, list.rest]).toEqual([[], [], []]);
     expect(list.protected_no_move.map(({ id }) => id)).toEqual([20]);
   });

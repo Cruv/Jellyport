@@ -18,8 +18,17 @@ import type {
   Qualifying,
   RecordsView,
 } from '../contracts.js';
-import type { AccountFact, PlanSettings, Slot, SlotsCovered } from '../http/answers.js';
+import type {
+  AccountFact,
+  AccountId,
+  PersonId,
+  PlanId,
+  PlanSettings,
+  Slot,
+  SlotsCovered,
+} from '../http/answers.js';
 import type { JellyfinReasonCode } from '../http/codes.js';
+import { plainId } from '../names.js';
 import { refuse } from '../refuse.js';
 
 const SLOTS: readonly Slot[] = [1, 2, 3];
@@ -75,11 +84,39 @@ export function slotsCovered(
   };
 }
 
+/**
+ * The accounts on both servers, whatever their state, in the slots that this plan does not cover by
+ * its number of now. Whether the person qualifies is not looked at: losing a required role is
+ * another loss. A reading saves these with a decrease, and nothing adds to them later (F).
+ */
+export function notCoveredBy(
+  plan: PlanId | null,
+  person_id: PersonId,
+  accounts: readonly Account[],
+  settings: PlanSettings,
+): readonly Account[] {
+  const payer = { id: person_id, keep: 'plan', qualifies: true, plan } as const;
+  const { not_covered } = slotsCovered(payer, accounts, settings);
+  return accounts.filter(
+    ({ person_id: owner, slot }) =>
+      owner === person_id && slot !== null && not_covered.includes(slot),
+  );
+}
+
+/**
+ * What stays on the saved list of a decrease, `now` being what the plan does not cover at this
+ * moment. What it covers again leaves the list for good, so that a number raised and lowered later,
+ * or a slot emptied and filled again, never brings an old decrease back (F). A reading asks this,
+ * and the save that changes a plan's number. It only ever shortens.
+ */
+export const stillUncovered = (list: readonly AccountId[], now: readonly Account[]) =>
+  list.filter((id) => now.some((account) => account.id === id));
+
 /** Whether somebody's plan became smaller, and what that leaves uncovered (F). */
 export interface SmallerPlan {
   readonly smaller: boolean;
-  /** The slots in use that the present plan does not cover. None unless it is smaller. */
-  readonly not_covered: readonly Slot[];
+  /** Those the decrease left uncovered that are still theirs and are not covered today either. */
+  readonly accounts: readonly Account[];
 }
 
 /**
@@ -89,19 +126,45 @@ export interface SmallerPlan {
  * role is the other kind of loss, and free access covers three whatever the plan. When it happened
  * is `plan_changed_at`.
  *
- * DECISION: `not_covered` is every slot the present plan does not cover today, as F says, also one
- * that the plan before did not cover.
+ * What it leaves uncovered was fixed when it was seen, `plan_smaller_accounts`, and that list only
+ * gets shorter. So neither a number
+ * changed in Setup nor an account made or linked later adds anything to an old decrease, and an
+ * account that is unlinked leaves the list for good. Today's
+ * number only takes away: what it covers is left alone.
+ *
+ * DECISION: an account that the plan before did not cover either is among them.
  */
 export function smallerPlan(
-  person: Pick<Person, 'id' | 'keep' | 'qualifies' | 'plan' | 'plan_smaller'>,
+  person: Pick<
+    Person,
+    'id' | 'keep' | 'qualifies' | 'plan' | 'plan_smaller' | 'plan_smaller_accounts'
+  >,
   accounts: readonly Account[],
   settings: PlanSettings,
 ): SmallerPlan {
   const smaller = person.keep === 'plan' && person.qualifies && person.plan_smaller;
-  return {
-    smaller,
-    not_covered: smaller ? slotsCovered(person, accounts, settings).not_covered : [],
-  };
+  if (!smaller) return { smaller, accounts: [] };
+  const today = notCoveredBy(person.plan, person.id, accounts, settings);
+  const then = person.plan_smaller_accounts ?? [];
+  return { smaller, accounts: today.filter(({ id }) => then.includes(id)) };
+}
+
+/**
+ * Whether this app leaves the account alone: an administrator, an account whose flag is missing, or
+ * the template (4.1, safeguard 8). The template by its ID as it was chosen, because the stored fact
+ * is as old as the last reading, and also while it is off or missing. The one place that says so
+ * from the records; the media gate looks for itself.
+ */
+export function isProtected(
+  account: Account,
+  { jellyfin: { chosen_template_id } }: Pick<RecordsView['settings'], 'jellyfin'>,
+): boolean {
+  return (
+    account.protected ||
+    (account.server === 'jellyfin' &&
+      chosen_template_id !== null &&
+      plainId(account.account_id) === plainId(chosen_template_id))
+  );
 }
 
 /**
@@ -156,6 +219,7 @@ export function endEmbyReady(
   jellyfin: AccountOn<'jellyfin'>,
   logins: readonly KeptLogin[],
   files: Pick<FilesReady, 'history' | 'items'>,
+  settings: Pick<RecordsView['settings'], 'jellyfin'>,
 ): EndEmbyReady {
   const both = [emby, jellyfin];
   if (emby.person_id === null || emby.person_id !== jellyfin.person_id) {
@@ -163,7 +227,7 @@ export function endEmbyReady(
     const facts = { account: nobodys ? accountFact(nobodys) : null };
     return { ready: false, refusal: refuse('not_linked', facts) };
   }
-  const barred = both.find((account) => account.protected);
+  const barred = both.find((account) => isProtected(account, settings));
   if (barred) {
     const facts = { account: accountFact(barred) };
     return { ready: false, refusal: refuse('protected_account', facts) };

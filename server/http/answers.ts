@@ -724,6 +724,10 @@ export type AccountFact<S extends MediaServer = MediaServer> = S extends MediaSe
       readonly is_on: boolean;
       /** Null while it is on. */
       readonly off: WhyOff | null;
+      /**
+       * As the last reading of the server marked it. A template chosen a moment ago is protected
+       * at once by its ID and gets this mark with the reading that follows the save.
+       */
       readonly protected: boolean;
       readonly missing_since: Time | null;
       readonly set_up: boolean;
@@ -766,6 +770,11 @@ export interface NeedFacts {
      * them is on. Empty in a question about several people.
      */
     readonly accounts: readonly AccountFact[];
+    /**
+     * What the answer `give_free` would turn on besides: accounts their plan had turned off before.
+     * Empty in a question about several people.
+     */
+    readonly free_turns_on: readonly AccountFact[];
     readonly plan_was: PlainText | null;
     readonly plan: PlainText | null;
   };
@@ -868,7 +877,8 @@ export interface ByHandFacts {
   turn_off: { readonly accounts: readonly AccountFact[] };
   /** What their plan had turned off, and free access turns on again (E). */
   give_free: { readonly turns_on: readonly AccountFact[] };
-  keep_if_plan_ends: NoFacts;
+  /** The same for somebody who qualifies now: a slot above a smaller plan comes back on (E). */
+  keep_if_plan_ends: { readonly turns_on: readonly AccountFact[] };
   /**
    * Every account their plan does not cover, on or off as last read: all of them without a plan,
    * the slots above the plan's number for somebody who pays. Empty when the plan covers them all.

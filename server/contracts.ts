@@ -206,6 +206,18 @@ export interface Person {
    * `plan_changed_at`, and not touched when a plan's number is changed in Setup (F).
    */
   readonly plan_smaller: boolean;
+  /**
+   * The accounts that decrease left uncovered: those linked to the person at the moment it was
+   * seen, on either server, in a slot above the new plan's number of that moment. Null whenever
+   * `plan_smaller` is false, a baseline included; an empty list when the decrease left nothing
+   * uncovered. Set by 2.1 in the same statement and never added to afterwards: an account made or
+   * linked later, and a plan's number changed in Setup, add nothing to what a decrease can turn off
+   * (F, "Smaller plan"). It only ever gets shorter. Whatever ends an account's link takes it off the
+   * list in the same commit, so an account that is unlinked and linked again counts as linked
+   * later. An account that the plan covers again leaves it for good, at the next complete reading
+   * of Discord and in the Setup save that changes a plan's number.
+   */
+  readonly plan_smaller_accounts: readonly AccountId[] | null;
   /** Both change times are null at a baseline (F). */
   readonly plan_changed_at: Occasion | null;
   readonly qualifies: boolean;
@@ -636,8 +648,11 @@ export interface RecordsView {
       readonly connected: boolean;
       /** Usable here means chosen, on and not missing. The gate finds anything else (H). */
       readonly template_id: ServerAccountId<'jellyfin'> | null;
-      /** A template is chosen, usable or not: tells `template_unusable` from `no_template` (H). */
-      readonly template_chosen: boolean;
+      /**
+       * The template as it was chosen, usable or not. It is protected by this ID, also while it is
+       * off or missing, and it tells `template_unusable` from `no_template` (H).
+       */
+      readonly chosen_template_id: ServerAccountId<'jellyfin'> | null;
     };
     readonly emby: { readonly connected: boolean };
     readonly discord: { readonly on: boolean; readonly server_id: DiscordId | null };

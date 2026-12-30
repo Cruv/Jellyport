@@ -28,11 +28,11 @@ function record<T>(row: Row, columns: { json?: readonly string[]; yes_no?: reado
 
 /** The columns are named, so that an `encrypted` one is never read by accident. */
 export const PEOPLE = `SELECT id, discord_id, name, nickname, display_name, joined_at,
-  name_changed_at, in_server, roles, keep, plan, plan_was, plan_smaller, plan_changed_at, qualifies,
-  qualifies_changed_at, ever_qualified, created_at, request_id FROM people`;
+  name_changed_at, in_server, roles, keep, plan, plan_was, plan_smaller, plan_smaller_accounts,
+  plan_changed_at, qualifies, qualifies_changed_at, ever_qualified, created_at, request_id FROM people`;
 export const personFrom = (row: Row) =>
   record<Person>(row, {
-    json: ['roles'],
+    json: ['roles', 'plan_smaller_accounts'],
     yes_no: ['in_server', 'plan_smaller', 'qualifies', 'ever_qualified'],
   });
 

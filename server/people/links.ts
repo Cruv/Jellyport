@@ -32,7 +32,6 @@ import type {
   Refusal,
   RouteBodies,
   Seen,
-  ServerAccountId,
   Slot,
   Time,
   WorkId,
@@ -41,16 +40,9 @@ import type {
 import type { RouteCode } from '../http/codes.js';
 import { validName } from '../names.js';
 import { refuse } from '../refuse.js';
-import { accountFact, slotsCovered, whoQualifies } from './facts.js';
-import {
-  isLastCopy,
-  isOpen,
-  isProtected,
-  makeOf,
-  matches,
-  newcomer,
-  unfinishedMakes,
-} from './matches.js';
+import { accountFact, isProtected, whoQualifies } from './facts.js';
+import { isLastCopy, isOpen, makeOf, matches, newcomer, unfinishedMakes } from './matches.js';
+import { turnsOff, turnsOn } from './questions.js';
 import { seenOfPerson } from './seen.js';
 
 /** The body of a route about one person, with the person from its address. */
@@ -132,7 +124,7 @@ export function createLinks(options: {
   readonly observe_only: boolean;
 }): Links {
   const { records, now, leftHolds, observe_only } = options;
-  const listOf = (from: RecordsRead) => matches(from.view(), now(), templateOf(from));
+  const listOf = (from: RecordsRead) => matches(from.view(), now());
 
   return {
     list: () => listOf(records),
@@ -145,7 +137,7 @@ export function createLinks(options: {
       const save = (asked: LinkAsked): Pick<ItemResult, 'refusal' | 'cancelled'> =>
         records.change((change) => {
           const fresh = change.view();
-          const refusal = whyNotLink(change, fresh, asked, links.length > 1, now());
+          const refusal = whyNotLink(fresh, asked, links.length > 1, now());
           return { refusal, cancelled: refusal ? [] : link(change, fresh, asked) };
         });
       const results = links.map((asked): ItemResult => {
@@ -192,7 +184,7 @@ export function createLinks(options: {
         if (accounts.length === 0 || new Set(accounts).size !== accounts.length)
           return refuse('bad_request');
         for (const id of accounts) {
-          const why = whyNotAlone(change, view, id);
+          const why = whyNotAlone(view, id);
           if (why) return why;
           if (accounts.length > 1 && several.has(id)) return changed(seen, accountIn(view, id));
         }
@@ -242,11 +234,9 @@ export function createLinks(options: {
         const present = seenOfPerson(view, person);
         const { state } = whoQualifies(person, view.settings.plans);
         if (keep === 'plan' && state === 'not_known') return no(changed(present));
-        const accounts = (keep === 'free' ? turnsOn : turnsOff)(
-          view,
-          person_id,
-          templateOf(change),
-        ).map((account) => account.id);
+        const accounts = (keep === 'free' ? turnsOn : turnsOff)(view, person_id).map(
+          (account) => account.id,
+        );
         // DECISION: a repeat of an answer that needed no work is known by its result, because the
         // records keep a `request_id` only with work. One that arrives after a later answer took the
         // first one back is therefore carried out again, if the page still fits. That stands.
@@ -363,63 +353,6 @@ const heldWork = (view: RecordsView, person: PersonId) =>
 const hasSentStep = (view: RecordsView, work: Work) =>
   view.steps.some((step) => step.work_id === work.id && step.state === 'sent');
 
-type TemplateId = ServerAccountId<'jellyfin'> | null;
-/** The template as it was chosen. The view leaves it out while it is off or missing. */
-const templateOf = (from: Pick<RecordsRead, 'setting'>): TemplateId =>
-  from.setting('jellyfin').template_id;
-
-/**
- * What free access turns on: what their plan had turned off, never what the owner or somebody else
- * did, or what ended with Emby (E; 4.1). Turning on waits for the server, so nothing on one that is
- * not connected is named.
- */
-export const turnsOn = (
-  view: RecordsView,
-  person: PersonId,
-  template_id: TemplateId = view.settings.jellyfin.template_id,
-): readonly Account[] =>
-  changeable(view, person, template_id).filter(
-    (account) =>
-      !account.is_on && account.off_by === 'plan' && view.settings[account.server].connected,
-  );
-
-/**
- * What ending free access turns off: every account that their plan does not cover, on both servers
- * (E, H). That is all of them for somebody who does not qualify.
- *
- * What the last reading said about on or off is no reason to leave one out: it may have been turned
- * on since, by somebody else or by our own request whose answer was lost. Work reads again and
- * passes over what is off. For the same reason an account is named while its server is not
- * connected: the work then stops and says so, and nothing stays on unseen.
- *
- * It goes by the saved plan. While somebody has two plan roles, `keep` does not ask it.
- */
-export function turnsOff(
-  view: RecordsView,
-  person_id: PersonId,
-  template_id: TemplateId = view.settings.jellyfin.template_id,
-): readonly Account[] {
-  const person = personIn(view, person_id);
-  if (!person) return [];
-  const byPlan = { ...person, keep: 'plan' } as const;
-  const { covered } = slotsCovered(byPlan, view.accounts, view.settings.plans);
-  return changeable(view, person_id, template_id).filter(
-    ({ slot }) => slot !== null && !covered.includes(slot),
-  );
-}
-
-/**
- * Their accounts without those that are protected or gone from the server: no work changes them. One
- * that is missing now and comes back later was not named, and that stands.
- */
-const changeable = (view: RecordsView, person: PersonId, template_id: TemplateId) =>
-  view.accounts.filter(
-    (account) =>
-      account.person_id === person &&
-      account.missing_since === null &&
-      !isProtected(account, template_id),
-  );
-
 function whyNotAsked(view: RecordsView, person_id: PersonId, seen: Seen): No | null {
   const person = personIn(view, person_id);
   if (!person) return refuse('not_found');
@@ -445,15 +378,11 @@ function isWellFormed(view: RecordsView, links: readonly LinkAsked[]): boolean {
 }
 
 /** Why nobody can be given this account now, whoever it is. */
-function whyNotGiven(
-  records: Pick<Records, 'setting'>,
-  view: RecordsView,
-  account: Account | undefined,
-): No | null {
+function whyNotGiven(view: RecordsView, account: Account | undefined): No | null {
   if (!account) return refuse('not_found');
   const { server } = account;
   if (!view.settings[server].connected) return refuse('not_connected', { service: server });
-  if (isProtected(account, templateOf(records)))
+  if (isProtected(account, view.settings))
     return refuse('protected_account', { account: accountFact(account) });
   if (account.missing_since !== null)
     return refuse('account_missing', { account: accountFact(account) });
@@ -462,13 +391,9 @@ function whyNotGiven(
 }
 
 /** Why this account cannot be marked "not in Discord". */
-function whyNotAlone(
-  records: Pick<Records, 'setting'>,
-  view: RecordsView,
-  id: AccountId,
-): No | null {
+function whyNotAlone(view: RecordsView, id: AccountId): No | null {
   const account = accountIn(view, id);
-  const why = whyNotGiven(records, view, account);
+  const why = whyNotGiven(view, account);
   if (why) return why;
   return account!.person_id === null ? null : changed(null, account);
 }
@@ -480,17 +405,11 @@ function whyNotAlone(
  * `seen` of the list does not hold the name of a member who was picked freely, so one who was renamed
  * since is still linked: by ID, to the person the owner picked.
  */
-function whyNotLink(
-  records: Pick<Records, 'setting'>,
-  view: RecordsView,
-  asked: LinkAsked,
-  inList: boolean,
-  at: Time,
-): No | null {
+function whyNotLink(view: RecordsView, asked: LinkAsked, inList: boolean, at: Time): No | null {
   const person = personIn(view, asked.person_id);
   if (!person) return refuse('not_found');
   const account = accountIn(view, asked.account);
-  const why = whyNotGiven(records, view, account);
+  const why = whyNotGiven(view, account);
   if (why || !account) return why;
   // A member keeps what is theirs. Only from somebody not in Discord can it be picked (H).
   const holder = account.person_id === null ? undefined : personIn(view, account.person_id);

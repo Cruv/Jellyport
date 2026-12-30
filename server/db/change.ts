@@ -142,14 +142,16 @@ export class RecordsChanger extends RecordsReader implements RecordsChange {
   readPerson(person: PersonRead & { readonly discord_id: DiscordId }): PersonId {
     this.run(
       `INSERT INTO people (discord_id, name, nickname, display_name, joined_at, name_changed_at,
-         in_server, roles, keep, plan, plan_was, plan_smaller, plan_changed_at, qualifies,
-         qualifies_changed_at, ever_qualified, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'plan', ?, ?, ?, ?, ?, ?, ?, ?)
+         in_server, roles, keep, plan, plan_was, plan_smaller, plan_smaller_accounts,
+         plan_changed_at, qualifies, qualifies_changed_at, ever_qualified, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'plan', ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (discord_id) DO UPDATE SET name = excluded.name, nickname = excluded.nickname,
          display_name = excluded.display_name, joined_at = excluded.joined_at,
          name_changed_at = excluded.name_changed_at, in_server = excluded.in_server,
          roles = excluded.roles, plan = excluded.plan, plan_was = excluded.plan_was,
-         plan_smaller = excluded.plan_smaller, plan_changed_at = excluded.plan_changed_at,
+         plan_smaller = excluded.plan_smaller,
+         plan_smaller_accounts = excluded.plan_smaller_accounts,
+         plan_changed_at = excluded.plan_changed_at,
          qualifies = excluded.qualifies,
          qualifies_changed_at = excluded.qualifies_changed_at,
          ever_qualified = excluded.ever_qualified`,
@@ -164,6 +166,7 @@ export class RecordsChanger extends RecordsReader implements RecordsChange {
       person.plan,
       person.plan_was,
       yesNo(person.plan_smaller),
+      person.plan_smaller_accounts && readableJson(person.plan_smaller_accounts),
       person.plan_changed_at,
       yesNo(person.qualifies),
       person.qualifies_changed_at,
@@ -317,6 +320,22 @@ export class RecordsChanger extends RecordsReader implements RecordsChange {
     this.update(
       'UPDATE accounts SET person_id = NULL, slot = NULL, linked_by = NULL WHERE id = ?',
       id,
+    );
+    this.shortenDecreases();
+  }
+
+  /**
+   * After every end of a link: what is no longer theirs leaves the list of what a decrease left
+   * uncovered. Linked again, also to the same person, it was linked after the decrease, which then
+   * never claims it (F, "Smaller plan"). An emptied list stays a list. Nobody else can end a link:
+   * linking and taking over a made account refuse one that is somebody else's.
+   */
+  private shortenDecreases(): void {
+    this.run(
+      `UPDATE people SET plan_smaller_accounts =
+         (SELECT json_group_array(value) FROM json_each(plan_smaller_accounts)
+          WHERE value IN (SELECT id FROM accounts WHERE person_id = people.id))
+       WHERE plan_smaller_accounts IS NOT NULL`,
     );
   }
 
@@ -845,6 +864,7 @@ export class RecordsChanger extends RecordsReader implements RecordsChange {
       server,
       id,
     );
+    this.shortenDecreases();
     // What was last read of it, and why a reading failed, is about that server too: the next one
     // starts as never read.
     this.run('DELETE FROM readings WHERE service = ?', server);

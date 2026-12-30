@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { AccountOn, FileReady, KeptLogin, Person } from '../server/contracts.js';
+import type { Account, AccountOn, FileReady, KeptLogin, Person } from '../server/contracts.js';
 import {
   LOGIN_STATES,
   type CopyEnd,
@@ -10,12 +10,15 @@ import {
 import {
   accountFact,
   endEmbyReady,
+  isProtected,
   mayBeMessaged,
+  notCoveredBy,
   pairCopied,
   slotsCovered,
   smallerPlan,
   whoQualifies,
 } from '../server/people/facts.js';
+import { refuse } from '../server/refuse.js';
 import {
   copy,
   emby,
@@ -24,12 +27,14 @@ import {
   jellyfin,
   jellyfinId,
   onEmby,
+  onJellyfin,
   PAID,
   person,
   personId,
   plan,
   PLANS,
   READY,
+  records,
   role,
   T0,
   T1,
@@ -176,54 +181,130 @@ describe('the slots a plan covers', () => {
     });
   });
 
-  // Every row has accounts in slots 1, 2 and 3.
+  // Every row has the accounts 100 and 101 in slot 1, 102 in slot 2 and 103 in slot 3.
   const changed = (was: string, now: string, plan_smaller: boolean): Partial<Person> => ({
     ...on(now),
     plan_was: plan(was),
     plan_smaller,
+    // What the reading that saw it recorded, with the numbers of `PLANS`.
+    plan_smaller_accounts: !plan_smaller
+      ? null
+      : now === 'sloop'
+        ? [embyId(102), jellyfinId(103)]
+        : [jellyfinId(103)],
   });
-  const numbers = (sloop: 1 | 2 | 3, galleon: 1 | 2 | 3): PlanSettings => ({
+  const numbers = (
+    sloop: 1 | 2 | 3,
+    galleon: 1 | 2 | 3,
+    brigantine: 1 | 2 | 3 = 2,
+  ): PlanSettings => ({
     ...PLANS,
     plans: PLANS.plans.map((p) => {
       if (p.id === 'sloop') return { ...p, slots: sloop };
+      if (p.id === 'brigantine') return { ...p, slots: brigantine };
       return p.id === 'galleon' ? { ...p, slots: galleon } : p;
     }),
   });
   const DOWN = changed('galleon', 'sloop', true);
   const UP = changed('sloop', 'galleon', false);
+  const TO_TWO = changed('galleon', 'brigantine', true);
   it.each<[string, Partial<Person>, PlanSettings, false | number[]]>([
-    ['a decrease', DOWN, PLANS, [2, 3]],
-    ['a decrease to two', changed('galleon', 'brigantine', true), PLANS, [3]],
+    ['a decrease', DOWN, PLANS, [102, 103]],
+    ['a decrease to two', TO_TWO, PLANS, [103]],
+    [
+      'a decrease to two, that plan lowered to one in Setup afterwards',
+      TO_TWO,
+      numbers(1, 3, 1),
+      [103],
+    ],
+    ['a decrease to two, that plan raised to three afterwards', TO_TWO, numbers(1, 3, 3), []],
+    [
+      'a decrease to two, and Setup no longer has the plan',
+      TO_TWO,
+      { ...PLANS, plans: PLANS.plans.filter(({ id }) => id !== 'brigantine') },
+      [103],
+    ],
+    ['a decrease that left nothing uncovered', { ...DOWN, plan_smaller_accounts: [] }, PLANS, []],
+    ['a decrease without its list', { ...DOWN, plan_smaller_accounts: null }, PLANS, []],
     ['an upgrade', UP, PLANS, false],
     ['an old upgrade, the numbers swapped in Setup afterwards', UP, numbers(3, 1), false],
     ['an old upgrade, the new plan made smaller afterwards', UP, numbers(2, 1), false],
-    ['a decrease, both numbers made equal afterwards', DOWN, numbers(1, 1), [2, 3]],
-    ['a decrease, the present plan raised to two afterwards', DOWN, numbers(2, 3), [3]],
+    ['a decrease, both numbers made equal afterwards', DOWN, numbers(1, 1), [102, 103]],
+    ['a decrease, the present plan raised to two afterwards', DOWN, numbers(2, 3), [103]],
     ['a decrease, the numbers swapped afterwards', DOWN, numbers(3, 1), []],
     [
       'a decrease, and Setup no longer has the plan before',
       changed('schooner', 'sloop', true),
       PLANS,
-      [2, 3],
+      [102, 103],
     ],
     ['a decrease, and free access', { ...DOWN, keep: 'free' }, PLANS, false],
     ['a decrease, and a required role is gone', { ...DOWN, qualifies: false }, PLANS, false],
     ['a decrease, and then no plan', { ...DOWN, ...NONE }, PLANS, false],
   ])('is a smaller plan or not: %s', (_case, who, settings, expected) => {
-    const accounts = linked([E(1), J(1), E(2), J(3)]);
-    expect(smallerPlan(person(who), accounts, settings)).toEqual(
-      expected === false
-        ? { smaller: false, not_covered: [] }
-        : { smaller: true, not_covered: expected },
+    const { smaller, accounts } = smallerPlan(
+      person(who),
+      linked([E(1), J(1), E(2), J(3)]),
+      settings,
     );
+    expect([smaller, accounts.map(({ id }) => id)]).toEqual([expected !== false, expected || []]);
   });
 
-  it.each<[string, Used, number[]]>([
-    ['only slot 2 in use', [E(2)], []],
-    ['slots 2 and 3 in use', [E(2), J(3)], [3]],
-    ['no account', [], []],
-  ])('is smaller, and counts the slots in use: %s', (_case, used, not_covered) => {
-    expect(smallerPlan(person(DOWN), linked(used), PLANS)).toEqual({ smaller: true, not_covered });
+  it.each<[string, string, Used, number[]]>([
+    ['only slot 2 in use', 'sloop', [E(2)], []],
+    ['slots 2 and 3 in use', 'sloop', [E(2), J(3)], [101]],
+    ['both servers in a slot', 'sloop', [E(1), J(1), E(2), J(2)], [102, 103]],
+    [
+      'off, or missing',
+      'sloop',
+      [E(1), ['emby', 2, 'off'], ['jellyfin', 3, 'missing']],
+      [101, 102],
+    ],
+    ['a plan for two', 'brigantine', [E(1), J(2), E(3)], [102]],
+    ['no account', 'sloop', [], []],
+    ['no plan', 'none', [E(1)], [100]],
+  ])('a plan leaves the accounts uncovered above its number: %s', (_case, name, used, expected) => {
+    const theirs = linked(used);
+    const others = [
+      emby({ person_id: personId(2), slot: 3 }),
+      emby({ person_id: null, slot: null, linked_by: null }),
+    ];
+    const id = name === 'none' ? null : plan(name);
+    const found = notCoveredBy(id, personId(1), [...theirs, ...others], PLANS);
+    expect(found.map((account) => account.id)).toEqual(expected);
+  });
+
+  describe('what a decrease left uncovered, later', () => {
+    const [first, second, third] = [
+      emby({ id: embyId(100), slot: 1 }),
+      emby({ id: embyId(102), slot: 2 }),
+      jellyfin({ id: jellyfinId(103), slot: 3 }),
+    ];
+    const uncovered = (accounts: readonly Account[], who = DOWN, settings = PLANS) =>
+      smallerPlan(person(who), accounts, settings).accounts.map(({ id }) => id);
+
+    it('is not added to by a lowered number, with only two slots in use', () => {
+      const used = linked([E(1), J(1), E(2), J(2)]);
+      const who = { ...TO_TWO, plan_smaller_accounts: [] };
+      expect(uncovered(used, who, numbers(1, 3, 1))).toEqual([]);
+      // What the plan covers today is another question, and its answer is today's.
+      expect(slotsCovered(person(who), used, numbers(1, 3, 1)).not_covered).toEqual([2]);
+    });
+
+    it('is not added to by an account that came later, also in the slot of one of them', () => {
+      expect(uncovered([first, second, third])).toEqual([102, 103]);
+      const beside = jellyfin({ id: jellyfinId(110), slot: 2 });
+      const above = emby({ id: embyId(111), slot: 3 });
+      expect(uncovered([first, second, beside, above, third])).toEqual([102, 103]);
+    });
+
+    it('is less by an account that is nobody’s now, or somebody else’s', () => {
+      const nobodys = { ...second, person_id: null, slot: null, linked_by: null } as Account;
+      expect(uncovered([first, nobodys, third])).toEqual([103]);
+      // Theirs has slot 3 too, so that only the owner of the account can leave it out.
+      const others = { ...second, person_id: personId(2), slot: 3 } as Account;
+      expect(uncovered([first, others, third])).toEqual([103]);
+    });
   });
 
   it('counts no account of somebody else or of nobody', () => {
@@ -232,6 +313,27 @@ describe('the slots a plan covers', () => {
       emby({ person_id: null, slot: null, linked_by: null }),
     ];
     expect(slotsCovered(person(), others, PLANS)).toMatchObject({ in_use: [], empty: [1, 2, 3] });
+  });
+});
+
+describe('whether an account is protected', () => {
+  const template = (id: string | null) => ({
+    jellyfin: {
+      connected: true,
+      template_id: null,
+      chosen_template_id: id === null ? null : onJellyfin(id),
+    },
+  });
+  it.each<[string, Account, string | null, boolean]>([
+    ['neither marked nor the template', jellyfin(), 'j-template', false],
+    ['no template is chosen', jellyfin(), null, false],
+    ['marked by the last reading', jellyfin({ protected: true }), null, true],
+    ['marked, on Emby', emby({ protected: true }), null, true],
+    ['the template, not usable and not marked', jellyfin(), 'j-river', true],
+    ['the template, its ID written otherwise', jellyfin(), 'JRIVER', true],
+    ['an Emby account with the ID of the template', emby(), 'e-river', false],
+  ])('%s', (_case, account, chosen, expected) => {
+    expect(isProtected(account, template(chosen))).toBe(expected);
   });
 });
 
@@ -356,7 +458,7 @@ describe('whether Emby can end for a pair', () => {
     onJellyfinSide: Partial<AccountOn<'jellyfin'>> = {},
     logins: readonly KeptLogin[] = [],
     files: { history: FileReady; items: FileReady } = FILES,
-  ) => endEmbyReady(emby(onEmbySide), jellyfin(onJellyfinSide), logins, files);
+  ) => endEmbyReady(emby(onEmbySide), jellyfin(onJellyfinSide), logins, files, records().settings);
   const login = (id: number, state: KeptLogin['state']): KeptLogin => ({
     account_id: jellyfinId(id),
     state,
@@ -366,6 +468,14 @@ describe('whether Emby can end for a pair', () => {
 
   it('is ready when everything holds', () => {
     expect(check()).toEqual({ ready: true });
+  });
+
+  it('is refused for the template, also before a reading has marked it', () => {
+    const account_id = onJellyfin('j-template');
+    expect(check({}, { account_id })).toEqual({
+      ready: false,
+      refusal: refuse('protected_account', { account: accountFact(jellyfin({ account_id })) }),
+    });
   });
 
   it('is ready while a login of another account is kept', () => {

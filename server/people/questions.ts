@@ -40,6 +40,7 @@ import { QUESTION_CODES, type NameCode, type WorkCode } from '../http/codes.js';
 import { refuse } from '../refuse.js';
 import {
   accountFact,
+  isProtected,
   mayBeMessaged,
   pairCopied,
   slotsCovered,
@@ -161,7 +162,7 @@ const isThere = ({ world }: Situation, account: Account) =>
  * disconnected server are not named, because every such request is refused.
  */
 export const mayBeNamed = (it: Situation, account: Account) =>
-  !account.protected && isThere(it, account);
+  !isProtected(account, it.world.records.settings) && isThere(it, account);
 
 /**
  * Of these accounts, the ones that turning on names: not on a server that is not connected (7,
@@ -174,10 +175,22 @@ export const toTurnOn = (
   accounts.filter(
     (account) =>
       !account.is_on &&
-      !account.protected &&
+      !isProtected(account, settings) &&
       account.missing_since === null &&
       settings[account.server].connected,
   );
+
+/**
+ * Of these accounts, the ones that free access turns on: what their plan had turned off, never what
+ * the owner or somebody else did, or what ended with Emby (E; 4.1). Turning on waits for the server,
+ * so nothing on one that is not connected is named. Every offer of free access shows these, and
+ * `keep` names them.
+ */
+export const freeTurnsOn = (
+  accounts: readonly Account[],
+  settings: RecordsView['settings'],
+): readonly Account[] =>
+  toTurnOn(accounts, settings).filter((account) => account.off_by === 'plan');
 
 /**
  * Of these accounts, the ones that ending access names: all that are not protected or missing, also
@@ -185,8 +198,44 @@ export const toTurnOn = (
  * reason for not writing (7, "2.2 and 2.3 builds" and "2.2 review"). Whether anything is asked still
  * goes by what was read: at least one of them is on.
  */
-export const toTurnOff = (accounts: readonly Account[]): readonly Account[] =>
-  accounts.filter((account) => !account.protected && account.missing_since === null);
+export const toTurnOff = (
+  accounts: readonly Account[],
+  settings: Pick<RecordsView['settings'], 'jellyfin'>,
+): readonly Account[] =>
+  accounts.filter((account) => !isProtected(account, settings) && account.missing_since === null);
+
+/**
+ * What free access turns on for this person. `give_free` and `keep_if_plan_ends` show these and
+ * `keep` names them.
+ */
+export const turnsOn = (view: RecordsView, person: PersonId): readonly Account[] =>
+  freeTurnsOn(accountsOf(view, person), view.settings);
+
+/**
+ * What ending free access turns off: every account that their plan does not cover, on both servers
+ * (E, H). That is all of them for somebody who does not qualify.
+ *
+ * What the last reading said about on or off is no reason to leave one out: it may have been turned
+ * on since, by somebody else or by our own request whose answer was lost. Work reads again and
+ * passes over what is off. For the same reason an account is named while its server is not
+ * connected: the work then stops and says so, and nothing stays on unseen.
+ *
+ * It goes by the saved plan and its number of today, not by a decrease that was seen before. While
+ * somebody has two plan roles, `keep` does not ask it. `end_free` shows these and `keep` names them.
+ */
+export function turnsOff(view: RecordsView, person_id: PersonId): readonly Account[] {
+  const person = view.people.find(({ id }) => id === person_id);
+  if (!person) return [];
+  const byPlan = { ...person, keep: 'plan' } as const;
+  const { covered } = slotsCovered(byPlan, view.accounts, view.settings.plans);
+  // One that is missing now and comes back later was not named, and that stands.
+  return toTurnOff(accountsOf(view, person_id), view.settings).filter(
+    (account) => !inSlots(account, covered),
+  );
+}
+
+const accountsOf = (view: RecordsView, person: PersonId) =>
+  view.accounts.filter((account) => account.person_id === person);
 
 /** On, as far as anybody knows: a missing account keeps the value it had. */
 export const isOn = (it: Situation, account: Account) => account.is_on && isThere(it, account);
@@ -228,8 +277,8 @@ export function pairFact(emby: AccountOn<'emby'>, jellyfin: AccountOn<'jellyfin'
 
 /** Why no account can be made, or null (H, "Without a usable template"). */
 export function cannotMake(records: RecordsView): 'no_template' | 'template_unusable' | null {
-  const { template_id, template_chosen } = records.settings.jellyfin;
-  if (!template_chosen) return 'no_template';
+  const { template_id, chosen_template_id } = records.settings.jellyfin;
+  if (chosen_template_id === null) return 'no_template';
   return template_id === null ? 'template_unusable' : null;
 }
 
@@ -279,10 +328,10 @@ export function lossOf(it: Situation): Loss | null {
   const { person, world } = it;
   const { discord } = world.records.readings;
   if (person.keep !== 'plan') return null;
-  const loss = (why: Loss['why'], since: Time, slots: readonly Slot[]): Loss => ({
+  const loss = (why: Loss['why'], since: Time, lost: readonly Account[]): Loss => ({
     why,
     since,
-    accounts: toTurnOff(it.accounts).filter((account) => inSlots(account, slots)),
+    accounts: toTurnOff(lost, world.records.settings),
     // From the start of the last complete reading, so that it began after the wait.
     confirmed:
       why !== 'roles_changed' &&
@@ -290,15 +339,15 @@ export function lossOf(it: Situation): Loss | null {
       between(since, discord.started_at) >= CONFIRMED_AFTER,
   });
   if (person.qualifies) {
-    const { smaller, not_covered } = smallerPlan(person, it.accounts, world.records.settings.plans);
+    const { smaller, accounts } = smallerPlan(person, it.accounts, world.records.settings.plans);
     return smaller && person.plan_changed_at !== null
-      ? loss('plan_smaller', person.plan_changed_at, not_covered)
+      ? loss('plan_smaller', person.plan_changed_at, accounts)
       : null;
   }
   if (person.qualifies_changed_at !== null)
-    return loss('plan_gone', person.qualifies_changed_at, it.slots.in_use);
+    return loss('plan_gone', person.qualifies_changed_at, it.accounts);
   return person.ever_qualified && discord?.baseline_at
-    ? loss('roles_changed', discord.baseline_at, it.slots.in_use)
+    ? loss('roles_changed', discord.baseline_at, it.accounts)
     : null;
 }
 
@@ -521,7 +570,7 @@ function stoppedWork(it: Situation, work: Work): Stopped | null {
   const worthIt = (): boolean => {
     switch (work.kind) {
       case 'turn_off':
-        return toTurnOff(left.accounts).length > 0;
+        return toTurnOff(left.accounts, world.records.settings).length > 0;
       case 'turn_on':
         return !isHeldBack(it) && left.accounts.some((account) => mayBeNamed(it, account));
       case 'make':
@@ -633,7 +682,7 @@ function loginNeeds(it: Situation, stopped: readonly Stopped[]): readonly Need[]
       may_be_messaged &&
       set_up &&
       !it.open &&
-      isThere(it, account) &&
+      mayBeNamed(it, account) &&
       inSlots(account, it.slots.covered);
     const answers: AnswerOf<'login_undelivered'>[] = ['received'];
     if (set_up) answers.unshift('show');
@@ -711,6 +760,9 @@ export function needsOf(it: Situation): readonly Need[] {
       facts: {
         why,
         accounts: loss.accounts.map((account) => accountFact(account)),
+        free_turns_on: freeTurnsOn(it.accounts, records.settings).map((account) =>
+          accountFact(account),
+        ),
         plan_was: planName(records, person.plan_was),
         plan: planName(records, person.plan),
       },
@@ -859,7 +911,7 @@ export const questions: Questions = (...input) => {
       needs.push({
         code: 'lost_plan',
         about: { kind: 'people', people: together[why] },
-        facts: { why, accounts: [], plan_was: null, plan: null },
+        facts: { why, accounts: [], free_turns_on: [], plan_was: null, plan: null },
         answers: ['turn_off', 'leave', 'open_one'],
       });
   if (together.many_new.length)
@@ -932,7 +984,7 @@ export function noticesOf(it: Situation): readonly Notice[] {
   };
   addFor(
     'protected_no_move',
-    accounts.filter((account) => account.protected),
+    accounts.filter((account) => isProtected(account, world.records.settings)),
   );
   if (says.state === 'not_known')
     add(

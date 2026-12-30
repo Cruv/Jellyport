@@ -37,7 +37,10 @@ import type {
 import { Refused } from '../server/http/errors.js';
 import { createMediaGate } from '../server/media-gate.js';
 import { MediaWorkload } from '../server/media-workload.js';
-import { seenOfSetting, type SeenSetting } from '../server/people/seen.js';
+import { smallerPlan } from '../server/people/facts.js';
+import { matches } from '../server/people/matches.js';
+import { lossOf, needsOf, situationOf, worldOf } from '../server/people/questions.js';
+import { seenOfPerson, seenOfSetting, type SeenSetting } from '../server/people/seen.js';
 import { refuse } from '../server/refuse.js';
 import {
   SETTINGS_BODIES,
@@ -45,6 +48,7 @@ import {
   type SettingsOptions,
 } from '../server/settings-service.js';
 import { startMediaServer } from './fixtures/media-stand-in.js';
+import { backups, CURRENT } from './fixtures/people-input.js';
 import { startWorld, type World } from './fixtures/world.js';
 
 const START = Date.parse('2026-10-01T12:00:00.000Z');
@@ -242,6 +246,9 @@ function everything() {
   readMedia('jellyfin', BEFORE);
   bothOn();
 }
+/** An ID of Jellyfin as it can also be written. */
+const dashed = (id: string) =>
+  id.replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-').toUpperCase();
 let members = 0;
 type Member = Partial<Omit<PersonRead, 'discord_id'>>;
 const person = (more: Member = {}): PersonId =>
@@ -258,6 +265,7 @@ const person = (more: Member = {}): PersonId =>
       plan: null,
       plan_was: null,
       plan_smaller: false,
+      plan_smaller_accounts: null,
       plan_changed_at: null,
       qualifies: false,
       qualifies_changed_at: null,
@@ -765,8 +773,6 @@ describe('Jellyfin', () => {
   it('a template ID with dashes is the same as one without', async () => {
     everything();
     const { state, template_id } = world.jellyfin;
-    const dashed = (id: string) =>
-      id.replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-').toUpperCase() as typeof id;
     expect(dashed(template_id)).not.toBe(template_id);
     save('jellyfin', { template_id: dashed(template_id) as ServerAccountId<'jellyfin'> });
     expect((await service.answer()).facts).toEqual([]);
@@ -1143,6 +1149,132 @@ describe('plans and roles', () => {
     expect(run_reading).not.toHaveBeenCalled();
   });
 
+  describe('a changed number, and what an old decrease left uncovered', () => {
+    /** Somebody who came from a Galleon, with an account in each slot. */
+    const decreased = (plan: string, ...uncovered: Slot[]) => {
+      const facts: Member = {
+        roles: [...plansWith().required_role_ids, roleId(plan as 'sloop')],
+        plan: plan as PlanId,
+        plan_was: 'galleon' as PlanId,
+        plan_smaller: true,
+        plan_changed_at: BEFORE as Occasion,
+        qualifies: true,
+        ever_qualified: true,
+      };
+      const id = person({ ...facts, plan_smaller_accounts: [] });
+      const ids = ([1, 2, 3] as const).map((slot) => account('jellyfin', id, slot));
+      const listed = uncovered.map((slot) => ids[slot - 1]!);
+      const { discord_id } = records.person(id)!;
+      records.change((change) =>
+        change.readPerson({
+          ...records.person(id)!,
+          discord_id: discord_id!,
+          plan_smaller_accounts: listed,
+        }),
+      );
+      return { id, listed };
+    };
+    const list = (id: PersonId) => records.person(id)!.plan_smaller_accounts;
+    const named = (id: PersonId) =>
+      smallerPlan(
+        records.person(id)!,
+        records.view().accounts,
+        records.setting('plans'),
+      ).accounts.map((one) => one.id);
+    beforeEach(() => {
+      everything();
+    });
+
+    it('raised and lowered with no reading between, it brings nothing back', async () => {
+      const { id, listed } = decreased('brigantine', 3);
+      const free = decreased('brigantine', 3);
+      records.change((change) => change.setKeep(free.id, 'free'));
+      const other = decreased('sloop', 2, 3);
+      expect(named(id)).toEqual(listed);
+      const before = records.person(id);
+      const seen_before = seenOfPerson(records.view(), records.person(id)!);
+      expect(await plans(plansWith([1, 3, 3]))).toEqual(YES);
+      expect([list(id), list(free.id)]).toEqual([[], []]);
+      expect(await plans(plansWith([1, 2, 3]))).toEqual(YES);
+      expect([list(id), named(id)]).toEqual([[], []]);
+      // Nothing else about them is another, and the number is as it was.
+      expect(records.person(id)).toEqual({ ...before, plan_smaller_accounts: [] });
+      expect(seenOfPerson(records.view(), records.person(id)!)).not.toBe(seen_before);
+      expect(records.person(free.id)!.keep).toBe('free');
+      // Whoever has another plan keeps the list.
+      expect([list(other.id), named(other.id)]).toEqual([other.listed, other.listed]);
+    });
+
+    it('raised to cover one of two, it takes off only that one', async () => {
+      const { id, listed } = decreased('sloop', 2, 3);
+      expect(await plans(plansWith([2, 2, 3]))).toEqual(YES);
+      expect(list(id)).toEqual([listed[1]]);
+      expect(await plans(plansWith([1, 2, 3]))).toEqual(YES);
+      expect([list(id), named(id)]).toEqual([[listed[1]], [listed[1]]]);
+    });
+
+    it('lowered alone, it takes nothing off and adds nothing', async () => {
+      const { id, listed } = decreased('brigantine', 3);
+      expect(await plans(plansWith([1, 1, 3]))).toEqual(YES);
+      expect([list(id), named(id)]).toEqual([listed, listed]);
+    });
+
+    it('lowered before a reading saw that a lower slot was emptied, it claims nothing', async () => {
+      const { id, listed } = decreased('brigantine', 3);
+      const first = records.view().accounts.find((one) => one.person_id === id && one.slot === 1)!;
+      const claims = () => {
+        const now = new Date(clock).toISOString();
+        const view = records.view();
+        const input = [view, matches(view, now), CURRENT, backups(), now] as const;
+        const it = situationOf(worldOf(...input), records.person(id)!);
+        return [
+          lossOf(it)!.accounts.map((one) => one.id),
+          needsOf(it).some(({ code }) => code === 'lost_plan'),
+        ];
+      };
+      // The question can be asked, and is, until slot 1 is empty.
+      save('switches', {
+        make: { on_since: null, ever_on: true },
+        turn_off: { on_since: null, ever_on: true },
+      });
+      expect(claims()).toEqual([listed, true]);
+      records.change((change) => change.unlinkAccount(first.id));
+      expect([list(id), named(id)]).toEqual([listed, []]);
+      expect(await plans(plansWith([1, 1, 3]))).toEqual(YES);
+      expect([list(id), named(id)]).toEqual([[], []]);
+      expect(claims()).toEqual([[], false]);
+    });
+
+    it('is shortened in the commit of the save, so not when that is refused', async () => {
+      const { id, listed } = decreased('brigantine', 3);
+      const meanwhile = { ...plansWith(), plans: [...plansWith().plans].reverse() };
+      world.inject({
+        service: 'discord',
+        call: 'roles',
+        fault: { kind: 'meanwhile', when: 'after', do: () => save('plans', meanwhile) },
+      });
+      const raised = plansWith([1, 3, 3]);
+      const new_role = world.discord.gateway.ids.admin as DiscordId;
+      const next = {
+        ...raised,
+        plans: raised.plans.map((one) =>
+          one.id === 'sloop' ? { ...one, role_id: new_role } : one,
+        ),
+      };
+      expect(await plans(next)).toMatchObject(refusal('changed'));
+      expect(records.setting('plans')).toEqual(meanwhile);
+      expect([list(id), named(id)]).toEqual([listed, listed]);
+    });
+
+    it('is not saved when the save is refused', async () => {
+      const { id, listed } = decreased('brigantine', 3);
+      const old = body('PUT /api/settings/plans', 'plans', plansWith([1, 3, 3]));
+      save('plans', { ...plansWith(), plans: [...plansWith().plans].reverse() });
+      expect(await service.savePlans(old, good)).toMatchObject(refusal('changed'));
+      expect(list(id)).toEqual(listed);
+    });
+  });
+
   it('another name or order is no other role', async () => {
     everything();
     const { plans: list, required_role_ids } = plansWith();
@@ -1255,6 +1387,10 @@ describe('switches', () => {
         is_on: false,
       } as AccountRead),
     );
+    expect(flip('make', true)).toEqual(refusal('template_unusable'));
+    const dashes = dashed(world.jellyfin.template_id) as ServerAccountId<'jellyfin'>;
+    expect(dashes).not.toBe(world.jellyfin.template_id);
+    save('jellyfin', { template_id: dashes });
     expect(flip('make', true)).toEqual(refusal('template_unusable'));
     expect(isOn().make).toBeNull();
   });

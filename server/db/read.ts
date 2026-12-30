@@ -23,6 +23,7 @@ import type {
 } from '../http/answers.js';
 import { SERVICES } from '../http/answers.js';
 import { nameKey } from '../identity.js';
+import { plainId } from '../names.js';
 import {
   ACCOUNTS,
   accountFrom,
@@ -85,11 +86,13 @@ export class RecordsReader implements RecordsRead {
     const jellyfin = this.setting('jellyfin');
     const discord = this.setting('discord');
     const accounts = this.rows(accountFrom, `${ACCOUNTS} ORDER BY id`);
+    // Its ID may be saved with dashes, and Jellyfin lists it without.
+    const chosen = jellyfin.template_id === null ? null : plainId(jellyfin.template_id);
     const template = accounts.find(
       (account) =>
         account.server === 'jellyfin' &&
         account.server_id === jellyfin.server_id &&
-        account.account_id === jellyfin.template_id,
+        plainId(account.account_id) === chosen,
     );
     const readings: Record<Service, Reading | null> = { discord: null, emby: null, jellyfin: null };
     for (const service of SERVICES)
@@ -107,7 +110,7 @@ export class RecordsReader implements RecordsRead {
             template && (!template.is_on || template.missing_since !== null)
               ? null
               : jellyfin.template_id,
-          template_chosen: jellyfin.template_id !== null,
+          chosen_template_id: jellyfin.template_id,
         },
         emby: { connected: this.setting('emby').state === 'connected' },
         discord: { on: discord.on, server_id: discord.server_id },

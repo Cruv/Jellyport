@@ -61,7 +61,7 @@ import {
 import { nameKey } from './identity.js';
 import type { JellyfinAuthentication } from './jellyfin-auth.js';
 import { plainId } from './names.js';
-import { slotsCovered } from './people/facts.js';
+import { notCoveredBy, slotsCovered, stillUncovered } from './people/facts.js';
 import { seenOfSetting, type SeenSetting } from './people/seen.js';
 import { refuse } from './refuse.js';
 import { proposePaths } from './setup-paths.js';
@@ -359,6 +359,7 @@ export class SettingsService {
     }
     const other_roles = rolesSay(next) !== rolesSay(saved);
     const result = this.save('plans', body, (change) => {
+      shortenDecreases(change, next);
       change.saveSetting('plans', next);
       if (!other_roles) return;
       this.turnOffSwitches(change, 'discord_changed');
@@ -415,7 +416,7 @@ export class SettingsService {
     const unanswered = this.options.unanswered();
     if (unanswered > 0) return refuse('matching_open', { unanswered });
     if (settings.jellyfin.template_id !== null) return null;
-    return this.options.records.setting('jellyfin').template_id === null
+    return settings.jellyfin.chosen_template_id === null
       ? refuse('no_template')
       : refuse('template_unusable');
   }
@@ -628,6 +629,28 @@ export class SettingsService {
 }
 
 // --- rules without state -----------------------------------------------------------------------
+
+/**
+ * A plan's number changes nobody's access (F). What the old number or the new one covers leaves the
+ * list of an old decrease in the same commit. So lowering a raised number again brings nothing back,
+ * nor does lowering one that covers an account since a lower slot was emptied, also with no reading
+ * between. `plan_smaller` stays: the decrease was seen.
+ */
+function shortenDecreases(change: RecordsChange, next: PlanSettings): void {
+  const { people, accounts, settings } = change.view();
+  const before = new Map(settings.plans.plans.map((plan) => [plan.id, plan.slots]));
+  const other_number = new Set(
+    next.plans.filter((plan) => before.get(plan.id) !== plan.slots).map((plan) => plan.id),
+  );
+  for (const person of people) {
+    const { id, discord_id, plan, plan_smaller_accounts: list } = person;
+    if (discord_id === null || plan === null || !list || !other_number.has(plan)) continue;
+    const until_now = stillUncovered(list, notCoveredBy(plan, id, accounts, settings.plans));
+    const plan_smaller_accounts = stillUncovered(until_now, notCoveredBy(plan, id, accounts, next));
+    if (plan_smaller_accounts.length < list.length)
+      change.readPerson({ ...person, discord_id, plan_smaller_accounts });
+  }
+}
 
 /** Jellyfin writes one account ID with and without dashes. */
 const sameId = (one: string, other: string | null) =>

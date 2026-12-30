@@ -83,6 +83,7 @@ function member(discord_id: string, more: Partial<Omit<PersonRead, 'discord_id'>
     plan: null,
     plan_was: null,
     plan_smaller: false,
+    plan_smaller_accounts: null,
     plan_changed_at: null,
     qualifies: false,
     qualifies_changed_at: null,
@@ -253,7 +254,7 @@ describe('the database', () => {
     expect(tables).toEqual({
       settings: 'name encrypted',
       people:
-        'id discord_id name nickname display_name joined_at name_changed_at in_server roles keep plan plan_was plan_smaller plan_changed_at qualifies qualifies_changed_at ever_qualified created_at request_id',
+        'id discord_id name nickname display_name joined_at name_changed_at in_server roles keep plan plan_was plan_smaller plan_smaller_accounts plan_changed_at qualifies qualifies_changed_at ever_qualified created_at request_id',
       accounts:
         'id server server_id account_id name person_id slot linked_by set_up_at is_on off_by off_at protected last_seen_at missing_since copied_from copied_at copy_facts',
       not_theirs: 'account_id person_id',
@@ -574,7 +575,7 @@ describe('settings', () => {
     expect(() => records.setting('plans')).toThrow(/missing/);
   });
 
-  it('show the template only while it is usable', () => {
+  it('show the template as usable only while it is, and always the one that was chosen', () => {
     const template_id = 'template' as ServerAccountId<'jellyfin'>;
     records.change((change) =>
       change.saveSetting('jellyfin', {
@@ -588,13 +589,56 @@ describe('settings', () => {
       }),
     );
     const shown = () => records.view().settings.jellyfin;
-    expect(shown()).toEqual({ connected: true, template_id, template_chosen: true });
+    expect(shown()).toEqual({ connected: true, template_id, chosen_template_id: template_id });
     addAccount('jellyfin', 'template');
     expect(shown().template_id).toBe(template_id);
     addAccount('jellyfin', 'template', { is_on: false });
-    expect(shown()).toEqual({ connected: true, template_id: null, template_chosen: true });
+    expect(shown()).toEqual({
+      connected: true,
+      template_id: null,
+      chosen_template_id: template_id,
+    });
     addAccount('jellyfin', 'template', { missing_since: LATER });
-    expect(shown()).toEqual({ connected: true, template_id: null, template_chosen: true });
+    expect(shown()).toEqual({
+      connected: true,
+      template_id: null,
+      chosen_template_id: template_id,
+    });
+  });
+});
+
+describe('the template, saved with dashes', () => {
+  const template_id = 'AB-CD-12' as ServerAccountId<'jellyfin'>;
+  const shown = () => records.view().settings.jellyfin;
+  beforeEach(() => {
+    records.change((change) =>
+      change.saveSetting('jellyfin', {
+        state: 'connected',
+        url: 'http://jellyfin.test',
+        key: 'jellyfin-key' as Secret,
+        server_id: JELLYFIN,
+        key_name: null,
+        public_url: null,
+        template_id,
+      }),
+    );
+    addAccount('jellyfin', 'abcd12');
+  });
+
+  it('is usable while its account is on', () => {
+    expect(shown()).toEqual({ connected: true, template_id, chosen_template_id: template_id });
+  });
+
+  it.each<[string, Partial<AccountRead>]>([
+    ['off', { is_on: false }],
+    ['missing', { missing_since: LATER }],
+  ])('is not usable while its account is %s, and still the one that was chosen', (_name, more) => {
+    addAccount('jellyfin', 'abcd12', more);
+    expect(shown()).toEqual({
+      connected: true,
+      template_id: null,
+      chosen_template_id: template_id,
+    });
   });
 });
 
@@ -636,13 +680,15 @@ describe('people and accounts', () => {
   it('save that a plan got smaller with the plan change, and by no other path', async () => {
     const person = addMember('1', { plan: 'sloop' as PlanId });
     const plan = () => {
-      const { plan, plan_was, plan_smaller, plan_changed_at } = records.person(person)!;
-      return { plan, plan_was, plan_smaller, plan_changed_at };
+      const { plan, plan_was, plan_smaller, plan_smaller_accounts, plan_changed_at } =
+        records.person(person)!;
+      return { plan, plan_was, plan_smaller, plan_smaller_accounts, plan_changed_at };
     };
     const baseline = {
       plan: 'sloop',
       plan_was: null,
       plan_smaller: false,
+      plan_smaller_accounts: null,
       plan_changed_at: null,
     };
     expect(plan()).toEqual(baseline);
@@ -651,6 +697,7 @@ describe('people and accounts', () => {
       plan: 'dinghy' as PlanId,
       plan_was: 'sloop' as PlanId,
       plan_smaller: true,
+      plan_smaller_accounts: [7, 9] as AccountId[],
       plan_changed_at: SECOND,
     };
     expect(() =>
@@ -665,7 +712,7 @@ describe('people and accounts', () => {
     expect(plan()).toEqual(smaller);
     expect(records.view().people[0]).toMatchObject(smaller);
 
-    // Everything else that is saved about the person or the plans leaves the four alone.
+    // Everything else that is saved about the person or the plans leaves the five alone.
     const account = addAccount('emby', 'a');
     records.change((change) => {
       change.saveSetting('plans', {
@@ -680,9 +727,85 @@ describe('people and accounts', () => {
     create(make(person));
     expect(plan()).toEqual(smaller);
 
-    const larger = { ...smaller, plan: 'sloop' as PlanId, plan_smaller: false };
+    const larger = {
+      ...smaller,
+      plan: 'sloop' as PlanId,
+      plan_smaller: false,
+      plan_smaller_accounts: null,
+    };
     addMember('1', larger);
     expect(plan()).toEqual(larger);
+  });
+
+  it.each<[string, boolean, readonly AccountId[] | null]>([
+    ['a decrease without its accounts', true, null],
+    ['accounts without a decrease', false, [1 as AccountId]],
+    ['an empty list without a decrease', false, []],
+  ])('refuse %s', (_name, plan_smaller, plan_smaller_accounts) => {
+    addMember('1');
+    const before = records.view();
+    expect(() => addMember('1', { plan_smaller, plan_smaller_accounts })).toThrow(/CHECK/);
+    expect(() => addMember('2', { plan_smaller, plan_smaller_accounts })).toThrow(/CHECK/);
+    expect(records.view()).toEqual(before);
+  });
+
+  it('refuse a list of a decrease that is not JSON, and keep an empty one', () => {
+    const person = addMember('1', { plan_smaller: true, plan_smaller_accounts: [] });
+    expect(records.person(person)!.plan_smaller_accounts).toEqual([]);
+    const db = new DatabaseSync(join(folder, 'jellyport-1.db'));
+    try {
+      expect(() => db.exec("UPDATE people SET plan_smaller_accounts = '[1,'")).toThrow(/CHECK/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('take an account off the list of a decrease when its link ends, wherever it stands', async () => {
+    const [one, two] = [addMember('1'), addMember('2')];
+    const [a, b, c] = ['a', 'b', 'c'].map((name) => addAccount('emby', name));
+    const list = (person: PersonId) => records.person(person)!.plan_smaller_accounts;
+    records.change((change) => {
+      change.linkAccount(a!, one, 2);
+      change.linkAccount(b!, one, 3);
+      change.linkAccount(c!, two, 2);
+    });
+    addMember('1', { plan_smaller: true, plan_smaller_accounts: [a!, b!] });
+    addMember('2', { plan_smaller: true, plan_smaller_accounts: [c!] });
+    // Another slot of the same person is no end of the link.
+    records.change((change) => change.linkAccount(a!, one, 1));
+    expect(list(one)).toEqual([a, b]);
+
+    expect(() =>
+      records.change((change) => {
+        change.unlinkAccount(a!);
+        throw new Error('failed');
+      }),
+    ).toThrow('failed');
+    expect(list(one)).toEqual([a, b]);
+    records.change((change) => {
+      change.unlinkAccount(a!);
+      change.linkAccount(a!, one, 2);
+    });
+    expect([list(one), list(two)]).toEqual([[b], [c]]);
+    records.change((change) => change.unlinkAccount(b!));
+    await restart();
+    // Emptied, it is still a decrease.
+    expect(records.person(one)).toMatchObject({ plan_smaller: true, plan_smaller_accounts: [] });
+    expect(list(two)).toEqual([c]);
+  });
+
+  it('keep on the list of a decrease only what is linked to that person', () => {
+    const [one, two] = [addMember('1'), addMember('2')];
+    const [theirs, others, last] = ['a', 'b', 'c'].map((name) => addAccount('emby', name));
+    records.change((change) => {
+      change.linkAccount(theirs!, one, 2);
+      change.linkAccount(others!, two, 2);
+      change.linkAccount(last!, two, 3);
+    });
+    // No reading writes this list. It stands for whatever could.
+    addMember('1', { plan_smaller: true, plan_smaller_accounts: [theirs!, others!] });
+    records.change((change) => change.unlinkAccount(last!));
+    expect(records.person(one)!.plan_smaller_accounts).toEqual([theirs]);
   });
 
   it('are kept apart by server ID', () => {
@@ -731,6 +854,7 @@ describe('people and accounts', () => {
       in_server: false,
       keep: 'free',
       plan_smaller: false,
+      plan_smaller_accounts: null,
       qualifies: false,
       roles: [],
       request_id: 'r1',
@@ -1935,6 +2059,29 @@ describe('the history', () => {
 });
 
 describe('forgetting a server', () => {
+  it('takes its accounts off the list of a decrease', () => {
+    const person = addMember('1');
+    const [there, here] = [addAccount('jellyfin', 'a'), addAccount('emby', 'a')];
+    records.change((change) => {
+      change.linkAccount(there, person, 2);
+      change.linkAccount(here, person, 2);
+    });
+    addMember('1', { plan_smaller: true, plan_smaller_accounts: [there, here] });
+    records.change((change) =>
+      change.saveSetting('jellyfin', {
+        ...jellyfin,
+        state: 'not_connected',
+        key: null,
+        server_id: JELLYFIN,
+      }),
+    );
+    expect(forget(JELLYFIN)).toEqual({ ok: true, value: { accounts: 1 } });
+    expect(records.person(person)).toMatchObject({
+      plan_smaller: true,
+      plan_smaller_accounts: [here],
+    });
+  });
+
   const jellyfin = {
     url: 'http://jellyfin.test',
     key_name: null,

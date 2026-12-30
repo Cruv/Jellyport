@@ -32,6 +32,8 @@ CREATE TABLE people (
   plan TEXT,
   plan_was TEXT,
   plan_smaller INTEGER NOT NULL DEFAULT 0 CHECK (plan_smaller IN (0, 1)),
+  plan_smaller_accounts TEXT CHECK (json_valid(plan_smaller_accounts))
+    CHECK ((plan_smaller_accounts IS NULL) = (plan_smaller = 0)),
   plan_changed_at TEXT,
   qualifies INTEGER NOT NULL CHECK (qualifies IN (0, 1)),
   qualifies_changed_at TEXT,

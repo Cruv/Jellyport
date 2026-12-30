@@ -105,6 +105,7 @@ async function existingInstallation() {
         plan: null,
         plan_was: null,
         plan_smaller: false,
+        plan_smaller_accounts: null,
         plan_changed_at: null,
         qualifies: false,
         qualifies_changed_at: null,

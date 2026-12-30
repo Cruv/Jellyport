@@ -29,12 +29,14 @@ import type {
 import type { WorkCode } from '../../server/http/codes.js';
 import { leftFor, questions } from '../../server/people/questions.js';
 import {
+  embyId,
   jellyfin,
   jellyfinId,
   onJellyfin,
   person,
   personId,
   plan,
+  PLANS,
   READY,
   records,
   role,
@@ -67,11 +69,18 @@ export const lapsed = (minutes: number, change: Partial<Person> = {}): Person =>
 /** A Sloop payer who has the Galleon role too now. What was saved before stays. */
 export const twoPlans = (change: Partial<Person> = {}): Person =>
   payer('sloop', { roles: [...person().roles, role('galleon')], ...change });
-/** Somebody whose plan got smaller so many minutes ago. */
+/**
+ * Somebody whose plan got smaller so many minutes ago, seen with the numbers of `PLANS`. They had the
+ * accounts of these tests then: 11 and 21 in slot 2, 12 and 22 in slot 3.
+ */
 export const smaller = (from: string, to: string, minutes: number, change: Partial<Person> = {}) =>
   payer(to, {
     plan_was: plan(from) as PlanId,
     plan_smaller: true,
+    plan_smaller_accounts: [
+      ...(PLANS.plans.find(({ id }) => id === to)!.slots < 2 ? [embyId(11), jellyfinId(21)] : []),
+      ...[embyId(12), jellyfinId(22)],
+    ],
     plan_changed_at: seenAgo(minutes),
     ...change,
   });
@@ -244,14 +253,18 @@ export const given = (change: Given = {}): PeopleInput => {
 
 /** The template as the view of the settings gives it (H). */
 export const NO_TEMPLATE = {
-  jellyfin: { connected: true, template_id: null, template_chosen: false },
+  jellyfin: { connected: true, template_id: null, chosen_template_id: null },
 } as const;
 export const TEMPLATE_UNUSABLE = {
-  jellyfin: { connected: true, template_id: null, template_chosen: true },
+  jellyfin: { connected: true, template_id: null, chosen_template_id: onJellyfin('j-template') },
 } as const;
 /** Jellyfin was disconnected, and the template is still known. */
 export const JELLYFIN_GONE = {
-  jellyfin: { connected: false, template_id: onJellyfin('j-template'), template_chosen: true },
+  jellyfin: {
+    connected: false,
+    template_id: onJellyfin('j-template'),
+    chosen_template_id: onJellyfin('j-template'),
+  },
 } as const;
 /** Emby was disconnected. Its accounts keep what the last reading said. */
 export const EMBY_GONE = { emby: { connected: false } } as const;

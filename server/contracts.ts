@@ -457,6 +457,11 @@ interface StepFactShapes {
     readonly item: number;
     /** The first complete list, after sending, that did not have the name. */
     readonly absent_at: Time | null;
+    /**
+     * The account this step made, written with `done`. The later steps of the work write to this
+     * account and to no other: it is never looked for by its name.
+     */
+    readonly made: ServerAccountId<'jellyfin'> | null;
   };
   apply_template: { readonly item: number; readonly planned: PlannedTemplate | null };
   turn_off: SwitchFacts;

@@ -165,7 +165,7 @@ const TARGET: Target<'jellyfin'> = {
   name: NAME,
 };
 const FACTS: { [A in keyof StepFacts]: StepFacts[A] } = {
-  make_account: { item: 0, absent_at: null },
+  make_account: { item: 0, absent_at: null, made: null },
   apply_template: { item: 0, planned: null },
   turn_off: { item: 0, planned: null, is_on: null },
   turn_on: { item: 0, planned: null, is_on: null },

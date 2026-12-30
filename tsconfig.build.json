@@ -7,12 +7,5 @@
     "sourceMap": true
   },
   "include": ["server/**/*.ts"],
-  "exclude": [
-    "tests-ts",
-    "node_modules",
-    "dist",
-    "server/reset-auth.ts", // until task 2.8
-    "server/backup-verification.ts", // until task 2.8
-    "server/verify-backup-cli.ts" // until task 2.8
-  ]
+  "exclude": ["tests-ts", "node_modules", "dist"]
 }

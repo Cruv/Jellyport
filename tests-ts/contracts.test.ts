@@ -188,6 +188,7 @@ const COLUMNS: {
     plan: 'or null',
     plan_was: 'or null',
     plan_smaller: 'always',
+    plan_smaller_slots: 'or null',
     plan_changed_at: 'or null',
     qualifies: 'always',
     qualifies_changed_at: 'or null',

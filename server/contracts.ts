@@ -206,6 +206,13 @@ export interface Person {
    * `plan_changed_at`, and not touched when a plan's number is changed in Setup (F).
    */
   readonly plan_smaller: boolean;
+  /**
+   * How many accounts the new plan allowed at the moment that decrease was seen: 1 to 3. Null
+   * whenever `plan_smaller` is false, a baseline included. Set by 2.1 in the same statement. What a
+   * decrease leaves uncovered is what was not covered then and is not covered today, so a plan's
+   * number lowered in Setup uncovers nothing more (F, "Smaller plan").
+   */
+  readonly plan_smaller_slots: number | null;
   /** Both change times are null at a baseline (F). */
   readonly plan_changed_at: Occasion | null;
   readonly qualifies: boolean;
@@ -633,8 +640,11 @@ export interface RecordsView {
       readonly connected: boolean;
       /** Usable here means chosen, on and not missing. The gate finds anything else (H). */
       readonly template_id: ServerAccountId<'jellyfin'> | null;
-      /** A template is chosen, usable or not: tells `template_unusable` from `no_template` (H). */
-      readonly template_chosen: boolean;
+      /**
+       * The template as it was chosen, usable or not. It is protected by this ID, also while it is
+       * off or missing, and it tells `template_unusable` from `no_template` (H).
+       */
+      readonly chosen_template_id: ServerAccountId<'jellyfin'> | null;
     };
     readonly emby: { readonly connected: boolean };
     readonly discord: { readonly on: boolean; readonly server_id: DiscordId | null };

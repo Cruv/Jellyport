@@ -313,7 +313,8 @@ export interface LeftAnswer {
 }
 
 /**
- * `readings` (C, F). From 1.1. Written by 2.1. For 2.1, 2.2, 2.4, 3.1 and 3.2.
+ * `readings` (C, F). From 1.1. Written by 2.1; 2.4 only erases, in the save that changes the Discord
+ * server or a chosen role. For 2.1, 2.2, 2.4, 3.1 and 3.2.
  * The times are those of the last complete reading. `code` is null after a complete one,
  * and says why the latest attempt failed otherwise, so the last good facts keep their time.
  */

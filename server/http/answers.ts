@@ -1089,6 +1089,8 @@ export interface ItemResult {
   readonly person_id: PersonId | null;
   readonly account: AccountId | null;
   readonly work: WorkFact | null;
+  /** Work that this answer cancelled: a waiting last copy of an account that went to another. */
+  readonly cancelled: readonly WorkId[];
   readonly refusal: Refusal<RouteCode> | null;
 }
 

@@ -44,8 +44,8 @@ it('signs in through the Vite proxy only with the browser origin and session CSR
   const session = await fetch(`${origin}/api/session`);
   expect(session.status).toBe(200);
   const cookie = session.headers.get('set-cookie')!.split(';')[0];
-  const { csrf_token } = (await session.json()) as { csrf_token: string };
-  const login = (source: string, token = csrf_token) =>
+  const { token: given } = (await session.json()) as { token: string };
+  const login = (source: string, token = given) =>
     fetch(`${origin}/api/login`, {
       method: 'POST',
       headers: {
@@ -54,15 +54,18 @@ it('signs in through the Vite proxy only with the browser origin and session CSR
         'x-csrf-token': token,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ username: 'admin', password: 'demo-jellyport' }),
+      body: JSON.stringify({ name: 'admin', password: 'demo-jellyport' }),
     });
 
-  expect((await login('https://untrusted.example')).status).toBe(403);
-  expect((await login(target)).status).toBe(403);
-  const invalid = await login(origin, 'wrong-token');
-  expect(invalid.status).toBe(403);
-  expect(await invalid.json()).toMatchObject({ detail: expect.stringContaining('CSRF') });
+  for (const wrong of [
+    await login('https://untrusted.example'),
+    await login(target),
+    await login(origin, 'wrong-token'),
+  ]) {
+    expect(wrong.status).toBe(403);
+    expect(await wrong.json()).toEqual({ code: 'cross_site', facts: {} });
+  }
   const response = await login(origin);
   expect(response.status).toBe(200);
-  expect(await response.json()).toMatchObject({ authenticated: true });
+  expect(await response.json()).toMatchObject({ signed_in: true });
 });

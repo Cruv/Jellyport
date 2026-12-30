@@ -1,52 +1,612 @@
+/**
+ * The start and the stop of the whole app (section 3 of docs/rewrite/design/04-architecture.md).
+ *
+ * Every part is made here, once, and given what it needs; none finds another by itself. This is also
+ * the only file that asks whether it is an observe-only start (J), whether it is a demo, and where
+ * the data folder is. There is no default folder.
+ *
+ * Start: look at the options, open the records, make the parts, and only then let the clocks run.
+ * Stop: end what waits on a server, wait for what was sent, and close the records last.
+ */
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import staticFiles from '@fastify/static';
 import Fastify, { type FastifyInstance } from 'fastify';
-import type { JellyfinAuthentication } from './jellyfin-auth.js';
-import type { ClientFactory } from './media.js';
+import type {
+  CreateAppOptions,
+  Discord,
+  MakeDiscord,
+  MediaGate,
+  Records,
+  RunAutomation,
+  RunningApp,
+  RunReading,
+  RunWork,
+  SavedState,
+} from './contracts.js';
+import { ImportCoordinator } from './daily-import-schedule.js';
+import { openRecords } from './db/index.js';
+import { claimDemoFolder, DemoServers, leaveDemoFolder } from './demo.js';
+import {
+  backupStatus,
+  DestinationCatalogs,
+  filesReady,
+  type JellyfinBackupState,
+} from './destination-catalogs.js';
+import { makeDiscord } from './discord/index.js';
+import type { Time } from './http/answers.js';
+import { FAILURE_OPTIONS, Refused } from './http/errors.js';
+import { allowedHostNames, hostCheck, installGuard } from './http/guard.js';
+import { secret, templateId } from './http/input.js';
+import { addRoutes } from './http/routes/index.js';
+import { createLooks, type Backups } from './http/routes/parts.js';
+import { JellyfinAuthClient } from './jellyfin-auth.js';
+import { MediaWorkload } from './media-workload.js';
+import { createMediaGate } from './media-gate.js';
+import { MediaClient, type ClientFactory } from './media.js';
+import { ObserveOnlyError } from './observe.js';
+import { OwnCopy } from './own-copy.js';
+import { createLinks } from './people/links.js';
+import { unansweredAccounts } from './people/matches.js';
+import { createReadings } from './readings.js';
+import { refuse } from './refuse.js';
+import { SettingsService } from './settings-service.js';
+import { fileId, SourceSnapshots, type EmbyHistoryState } from './source-snapshots.js';
+import { StartError } from './startup.js';
+import { transfer } from './transfer.js';
+import { accessRules, type AccessOptions } from './work/access.js';
+import {
+  createEngine,
+  type AllStepRules,
+  type Engine,
+  type EngineOptions,
+  type WorkPlans,
+} from './work/engine.js';
+import { loginRules, type LoginOptions } from './work/login.js';
+import { makeRules, type MakeOptions } from './work/make.js';
+import {
+  lastCopyRunsOutAt,
+  moveRules,
+  turnOffRules,
+  type MoveOptions,
+  type NightlyFiles,
+} from './work/move.js';
 
-// WebKit injects "text-overflow:inherit" on native selects. Allow just that declaration.
-const CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-hashes' 'sha256-3oFxofzq3N//6J8H86e9ul4WT2OkJrtonB66gn/TLJw='; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
-
-/** Only `staticDir` has an effect until the new application is joined; the rest are ignored. */
-export interface CreateAppOptions {
-  demoPassword?: string;
-  dataDir?: string;
-  demo?: boolean;
-  secureCookie?: boolean;
-  clientFactory?: ClientFactory;
-  staticDir?: string;
-  authClient?: JellyfinAuthentication;
-  allowedHosts?: string[];
+/** What automation is made with (F). */
+export interface AutomationParts {
+  readonly records: Records;
+  readonly read: RunReading;
+  /** After work was created. */
+  readonly run_work: RunWork;
+  /** How many accounts in "Whose account?" have no answer now. */
+  readonly unanswered: () => number;
+  readonly log: (line: string) => void;
 }
-export type JellyportApp = FastifyInstance;
 
-/** Stub for the rewrite: health and the interface only. It opens no data folder or connection. */
-export async function createApp(options: CreateAppOptions = {}): Promise<JellyportApp> {
-  const app = Fastify({ logger: false });
-  app.addHook('onRequest', async (_request, reply) => {
-    reply.headers({
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-      'X-Frame-Options': 'DENY',
-      'Referrer-Policy': 'no-referrer',
-      'Content-Security-Policy': CSP,
-    });
-  });
-  app.get('/health', async () => ({ status: 'ok' }));
-  const staticDir = resolve(options.staticDir ?? 'dist/client');
-  if (existsSync(resolve(staticDir, 'index.html'))) {
-    await app.register(staticFiles, { root: staticDir, index: false });
-    app.get('/', (_request, reply) => reply.sendFile('index.html'));
-  } else {
-    app.get('/', (_request, reply) =>
-      reply.code(503).send({
-        detail:
-          'Build the React interface with npm run build, or use npm run dev:ui during development.',
-      }),
-    );
+export interface AppOptions extends CreateAppOptions {
+  /**
+   * CONTRACT: automation (task 3.1) is joined here, and until then nothing is automatic. It is
+   * called after each complete reading that an event or the clock began, never twice at once, and
+   * not at all in an observe-only start.
+   */
+  readonly automation?: (parts: AutomationParts) => RunAutomation;
+  /**
+   * CONTRACT: the pretend Discord of the demo (task 3.3), and in tests a stand-in. A demo without one
+   * has a Discord that is not connected, never the real one.
+   */
+  readonly makeDiscord?: MakeDiscord;
+  /** One line with a code and a module. Never a name, an address or the text of an error. */
+  readonly log?: (line: string) => void;
+}
+
+export interface JellyportApp extends RunningApp {
+  /** Every route that answers, `GET /api/state`. */
+  readonly routes: readonly string[];
+}
+
+const yes = (value: string | undefined) => value === 'true';
+
+/** Requests of more than this, and longer than this, are refused (4.1, safeguard 1). */
+const MOST_BYTES = 64 * 1024;
+const LONGEST_MS = 30_000;
+
+export async function createApp(options: AppOptions = {}): Promise<JellyportApp> {
+  const { env } = process;
+  const log = options.log ?? ((line: string) => console.error(line));
+  const demo = options.demo ?? yes(env.JELLYPORT_DEMO);
+  const observe_only = options.observeOnly ?? yes(env.JELLYPORT_OBSERVE_ONLY);
+  const allowed_hosts = options.allowedHosts ?? allowedHostNames(env.JELLYPORT_ALLOWED_HOSTS);
+
+  // What can be wrong with the options is said before anything is opened or written.
+  hostCheck(allowed_hosts);
+  const data_dir = options.dataDir ?? env.JELLYPORT_DATA_DIR ?? '';
+  if (!data_dir.trim()) throw new StartError('data_dir_missing');
+  const claim = demo ? claimDemoFolder(data_dir) : leaveDemoFolder(data_dir);
+  const records = await openRecords({ data_dir, observe_only });
+  /** What has been started so far, for a start that fails half-way too. */
+  const parts: Running = { records, log };
+  try {
+    claim?.seal();
+    return await assemble();
+  } catch (error) {
+    await stopAll(parts);
+    throw error;
   }
-  await app.ready();
-  return app;
+
+  async function assemble(): Promise<JellyportApp> {
+    const now = (): Time => new Date().toISOString();
+    const own_copy = (parts.own_copy = new OwnCopy(data_dir));
+    const demo_password = options.demoPassword ?? 'demo-jellyport';
+    const pretend = demo
+      ? new DemoServers({ admin: { username: 'admin', password: demo_password } })
+      : null;
+    const client_factory = options.clientFactory ?? pretend?.factory ?? null;
+    const auth_client = options.authClient ?? pretend?.authentication ?? new JellyfinAuthClient();
+
+    // --- what reaches outside ---
+    const gate = (parts.gate = createMediaGate({
+      records,
+      observe_only,
+      workload: new MediaWorkload(),
+      client_factory,
+    }));
+    const discord = (parts.discord = (options.makeDiscord ?? (demo ? noDiscord : makeDiscord))({
+      observe_only,
+    }));
+    if (pretend) await connectDemo(records, gate, pretend);
+
+    // --- the two nightly files ---
+    const schedule = (at: 'jellyfin' | 'emby_history') => () => {
+      const backups = records.setting('backups');
+      return { at: backups[at], keep: backups.keep };
+    };
+    const shared = {
+      demo,
+      clientFactory: backupClients(client_factory, observe_only),
+      imports: new ImportCoordinator(),
+    };
+    const common = { in_use: () => records.filesInUse(), observe_only };
+    // A file that has just been read may be the one that work waits for (D).
+    const fileWasRead = () => setImmediate(() => engine.run());
+    const emby_files = (parts.emby_files = new SourceSnapshots(
+      {
+        ...common,
+        state: watched(records.savedState<EmbyHistoryState>('emby_history'), fileWasRead),
+        connection: () => {
+          const { emby } = records.connections();
+          return emby.state === 'connected' ? emby : null;
+        },
+        schedule: schedule('emby_history'),
+      },
+      shared,
+    ));
+    const jellyfin_files = (parts.jellyfin_files = new DestinationCatalogs(
+      {
+        ...common,
+        state: watched(records.savedState<JellyfinBackupState>('jellyfin_backup'), fileWasRead),
+        connection: () => {
+          const { jellyfin } = records.connections();
+          return jellyfin.state === 'connected' ? jellyfin : null;
+        },
+        schedule: schedule('jellyfin'),
+      },
+      shared,
+    ));
+    const files: NightlyFiles = pretend
+      ? demoFiles(records, pretend)
+      : {
+          ready: () => filesReady(emby_files, jellyfin_files),
+          known: () => emby_files.known(),
+          history: (...asked) => emby_files.history(...asked),
+          items: (...asked) => jellyfin_files.items(...asked),
+        };
+    const backups: Backups = {
+      ready: () => files.ready(),
+      status: () => backupStatus(emby_files, jellyfin_files, own_copy.status()),
+      run: (file) => (file === 'jellyfin' ? jellyfin_files : emby_files).run(),
+      release: (attempt) => jellyfin_files.release(attempt),
+    };
+
+    // --- readings, answers and work ---
+    const readings = (parts.readings = createReadings({
+      records,
+      gate,
+      discord,
+      on_read: async () => {
+        engine.run(); // What waited for this service, or for somebody to come back.
+        await decide();
+      },
+    }));
+    const read = readings.run;
+    const looks = createLooks({ records, backups, now });
+    const links = createLinks({ records, now, leftHolds: looks.left_holds, observe_only });
+    const unanswered = () => unansweredAccounts(links.list());
+    const engine: Engine = (parts.engine = createEngine({
+      records,
+      observe_only,
+      ...joinWork({ gate, discord, transfer, files, read, unanswered, log }),
+      log,
+    }));
+    const settings = (parts.settings = new SettingsService({
+      records,
+      gate,
+      auth_client,
+      discord,
+      run_reading: async (service) => {
+        const outcome = await read(service);
+        engine.run();
+        return outcome;
+      },
+      unanswered,
+      backup_status: backups.status,
+      demo,
+    }));
+
+    // --- automation ---
+    const automation = observe_only
+      ? null
+      : (options.automation?.({ records, read, run_work: engine.run, unanswered, log }) ?? null);
+    // DECISION: it is asked after a reading of `on_read` alone. Whatever it could act on is seen by
+    // a reading first, and the clock of the readings brings one even when nothing happens.
+    let wanted = false;
+    /** One at a time. A reading that ends meanwhile gets a round of its own after this one. */
+    async function decide(): Promise<void> {
+      wanted = true;
+      if (!automation || parts.deciding) return;
+      parts.deciding = (async () => {
+        while (wanted && !parts.stopping) {
+          wanted = false;
+          await automation();
+        }
+      })();
+      try {
+        await parts.deciding;
+      } catch {
+        log('unexpected automation');
+      } finally {
+        parts.deciding = undefined;
+      }
+      engine.run();
+    }
+
+    // --- the web ---
+    const web = (parts.web = Fastify({
+      ...FAILURE_OPTIONS,
+      logger: false,
+      bodyLimit: MOST_BYTES,
+      trustProxy: false,
+      requestTimeout: LONGEST_MS,
+      connectionTimeout: LONGEST_MS,
+      // Fastify's own answer while it closes is a sentence. See `preHandler` below.
+      return503OnClosing: false,
+    }));
+    const routes: string[] = [];
+    web.addHook('onRoute', ({ method, url }) => {
+      for (const each of [method].flat()) routes.push(`${each} ${url}`);
+    });
+    const guard = await installGuard(web, {
+      records,
+      auth_client,
+      gate,
+      secure_cookie: options.secureCookie ?? yes(env.JELLYPORT_SECURE_COOKIE),
+      demo_password: demo ? demo_password : null,
+      allowed_hosts,
+      on_paired: () => {
+        settings.findFolders();
+        void read('jellyfin').then(engine.run, () => {});
+      },
+      log,
+    });
+    // After the guard has let somebody in. What was asked for before the stop goes on to its end.
+    web.addHook('preHandler', async () => {
+      if (parts.stopping) throw new Refused(refuse('busy', { work_id: null }));
+    });
+    addRoutes(web, {
+      records,
+      looks,
+      links,
+      engine,
+      read,
+      settings,
+      backups,
+      guard,
+      observe_only,
+      log,
+    });
+    await addPages(web, resolve(options.staticDir ?? 'dist/client'));
+    await web.ready();
+
+    // --- from here on things happen by themselves ---
+    // None of these waits for another: a server that does not answer holds up only its own (3.2-B1).
+    own_copy.start();
+    settings.findFolders();
+    void discord.apply(records.setting('discord')).catch(() => log('unexpected discord'));
+    readings.start();
+    for (const nightly of [emby_files, jellyfin_files])
+      void nightly.start().catch(() => log('unexpected nightly'));
+    engine.run();
+    parts.clock = startClock(records, engine.run);
+
+    return {
+      routes,
+      listen: (to) => web.listen(to),
+      close: () => (parts.stopped ??= stopAll(parts)),
+    };
+  }
+}
+
+// --- the work --------------------------------------------------------------------------------------
+
+/**
+ * Every plan and every rule of the engine, in the one table it has by action. Two of them are joined:
+ * `make_account` is the one of the moves, which asks the plain one and looks at the files first;
+ * `turn_off` is that of End Emby for End Emby and that of the plain turn-off for the rest.
+ */
+export function joinWork({
+  log,
+  now,
+  ...parts
+}: Pick<EngineOptions, 'log' | 'now'> &
+  MakeOptions &
+  Omit<MoveOptions, 'make'> &
+  AccessOptions &
+  LoginOptions): { readonly plans: WorkPlans; readonly rules: AllStepRules } {
+  const { gate, discord, read, unanswered, files } = parts;
+  const at = { ...(now && { now }) };
+  const make = makeRules({ gate, discord, read, unanswered, ...at });
+  const move = moveRules({
+    gate,
+    discord,
+    transfer: parts.transfer,
+    files,
+    read,
+    make,
+    ...(log && { log }),
+    ...at,
+  });
+  const access = accessRules({ gate, discord, read, ...at });
+  const login = loginRules({ gate, discord });
+  return {
+    plans: {
+      make: make.plan,
+      send_login: login.plan,
+      move: move.move,
+      copy: move.copy_again,
+      end_emby: move.end_emby,
+      ...access.plans,
+    },
+    rules: {
+      make_account: move.make_account,
+      apply_template: make.apply_template,
+      send_login: login.send_login,
+      copy: move.copy,
+      send_emby_off: move.send_emby_off,
+      turn_on: access.rules.turn_on,
+      turn_off: turnOffRules(move.turn_off, access.rules.turn_off),
+    },
+  };
+}
+
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+
+/**
+ * The engine has no clock for work that waits for a file (2.7). So it is called once an hour whatever
+ * the switches say, and when the first last copy has waited long enough. That is asked again every
+ * minute, because the work changes; a time that has passed already then costs one look a minute.
+ */
+export function startClock(records: Pick<Records, 'view'>, run: RunWork): () => void {
+  let last = Date.now();
+  const timer = setInterval(() => {
+    const now = Date.now();
+    const runs_out = lastCopyRunsOutAt(records.view().work);
+    if (now - last < HOUR_MS && !(runs_out !== null && Date.parse(runs_out) <= now)) return;
+    if (now - last >= HOUR_MS) last = now;
+    run();
+  }, MINUTE_MS);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
+// --- the nightly files --------------------------------------------------------------------------------
+
+/** Says so when another file is the newest one, once it is saved. */
+export function watched<T extends { readonly generations: readonly (string | { id: string })[] }>(
+  state: SavedState<T>,
+  another: () => void,
+): SavedState<T> {
+  const newest = (value: T | null) => {
+    const file = value?.generations[0];
+    return typeof file === 'object' ? file.id : file;
+  };
+  let known = newest(state.load());
+  return {
+    load: () => state.load(),
+    save(value) {
+      state.save(value);
+      const file = newest(value);
+      if (file === known) return;
+      known = file;
+      if (file !== undefined) another();
+    },
+  };
+}
+
+/**
+ * The clients that the nightly files use, which do not go through the gate (J).
+ * CONTRACT: the design lets the gate and the sign-in and backup clients import `MediaClient`. The
+ * nightly classes take a factory, so the backup client is made here.
+ *
+ * Both classes refuse by themselves to ask for a backup in an observe-only start. This is the second
+ * lock on the one request that writes.
+ */
+export function backupClients(factory: ClientFactory | null, observe_only: boolean): ClientFactory {
+  return (url, key, kind) => {
+    const client = factory?.(url, key, kind) ?? new MediaClient(url, key, kind);
+    if (observe_only)
+      client.createJellyfinBackup = async () => {
+        throw new ObserveOnlyError();
+      };
+    return client;
+  };
+}
+
+// --- the demo ------------------------------------------------------------------------------------------
+
+/** A demo has a Discord only when it is given one. The real one is never used in its place. */
+const noDiscord: MakeDiscord = () => {
+  const refusal = refuse('not_connected', { service: 'discord' });
+  const nothing = async () => ({ state: 'not_sent', refusal }) as const;
+  return {
+    apply: async () => ({ ok: true, value: undefined }),
+    readMembers: async () => ({ state: 'partial', refusal }),
+    readMember: async () => ({ state: 'not_known', refusal }),
+    sendLogin: nothing,
+    sendEmbyOff: nothing,
+    lookUp: async () => ({ ok: false, refusal: refuse('discord_offline') }),
+    onChange: () => {},
+    close: async () => {},
+  } satisfies Discord;
+};
+
+/** Connects a new demo to its two pretend servers. The people come with its Discord (3.3). */
+async function connectDemo(records: Records, gate: MediaGate, servers: DemoServers): Promise<void> {
+  if (records.setting('jellyfin').state === 'connected') return;
+  const { emby, jellyfin, template_id, folders } = servers;
+  const keyOf = secret(4096);
+  const [emby_key, jellyfin_key] = [keyOf(emby.key), keyOf(jellyfin.key)];
+  const emby_is = await gate.identify('emby', emby.url, emby_key);
+  const jellyfin_is = await gate.identify('jellyfin', jellyfin.url, jellyfin_key);
+  if (!emby_is.ok || !jellyfin_is.ok) throw new Error('The demo has no servers.');
+  records.change((change) => {
+    change.saveSetting('emby', {
+      state: 'connected',
+      url: emby.url,
+      key: emby_key,
+      server_id: emby_is.value,
+    });
+    change.saveSetting('jellyfin', {
+      state: 'connected',
+      url: jellyfin.url,
+      key: jellyfin_key,
+      server_id: jellyfin_is.value,
+      key_name: null,
+      public_url: jellyfin.url,
+      template_id: templateId(template_id),
+    });
+    change.saveSetting('folders', folders);
+  });
+}
+
+/** What the helper would have read. A demo has no helper and never starts an import (3.2-X5). */
+function demoFiles(records: Records, servers: DemoServers): NightlyFiles {
+  const saved = () =>
+    servers.saved({ history: fileId('demo-history'), items: fileId('demo-items') });
+  return {
+    ready: async () => saved().ready,
+    known: () => saved().ready.known_history,
+    async history(_file, account_id) {
+      const { server_id } = records.setting('emby');
+      const history = server_id && saved().history({ server_id, account_id });
+      const facts = { reason: 'account_not_in_file', made_at: null } as const;
+      return history
+        ? { ok: true, value: history }
+        : { ok: false, refusal: refuse('history_not_ready', facts) };
+    },
+    async items() {
+      const { server_id } = records.setting('jellyfin');
+      return server_id
+        ? { ok: true, value: saved().items(server_id) }
+        : { ok: false, refusal: refuse('items_not_ready', { reason: 'no_file', made_at: null }) };
+    },
+  };
+}
+
+// --- the interface ------------------------------------------------------------------------------------
+
+/** The built interface: `/`, and one route for all its files. Without a build both say `not_found`. */
+async function addPages(web: FastifyInstance, folder: string): Promise<void> {
+  if (existsSync(resolve(folder, 'index.html'))) {
+    await web.register(staticFiles, { root: folder, index: false });
+    web.get('/', (_request, reply) => reply.sendFile('index.html'));
+    return;
+  }
+  const missing = async () => {
+    throw new Refused(refuse('not_found'));
+  };
+  web.get('/', missing);
+  web.get('/*', missing);
+}
+
+// --- the stop -------------------------------------------------------------------------------------------
+
+interface Running {
+  readonly records: Records;
+  readonly log: (line: string) => void;
+  own_copy?: OwnCopy;
+  gate?: MediaGate;
+  discord?: Discord;
+  emby_files?: SourceSnapshots;
+  jellyfin_files?: DestinationCatalogs;
+  readings?: ReturnType<typeof createReadings>;
+  engine?: Engine;
+  settings?: SettingsService;
+  deciding?: Promise<void> | undefined;
+  web?: FastifyInstance;
+  clock?: () => void;
+  stopping?: boolean;
+  stopped?: Promise<void>;
+}
+
+/** So long a request that is still being answered may go on, before its connection is cut. */
+const GRACE_MS = 5_000;
+/** The container is stopped after 35 seconds. By then the records have to be closed. */
+const LIMIT_MS = 25_000;
+
+/**
+ * In order: nothing new begins; the gate and Discord end what waits on them; what was sent has its
+ * answer written down; and the records close last, so that nothing can be written after. A part that
+ * does not end within the limit is left behind, and finds the records closed.
+ */
+async function stopAll(parts: Running): Promise<void> {
+  parts.stopping = true;
+  parts.clock?.();
+  const { web, gate, discord, engine, readings, settings, records } = parts;
+  const waiting = new Set<string>();
+  const wait = async (name: string, ended: () => unknown) => {
+    waiting.add(name);
+    try {
+      await ended();
+    } catch {
+      parts.log(`unexpected stop ${name}`);
+    }
+    waiting.delete(name);
+  };
+  // `close` stops listening at once, before the first wait.
+  const answered = wait('web', () => web?.close());
+  gate?.close();
+  const cut = setTimeout(() => web?.server.closeAllConnections(), GRACE_MS);
+  // A connection whose request was answered just now would be kept for the next one.
+  const idle = setInterval(() => web?.server.closeIdleConnections(), 200);
+  let limit: NodeJS.Timeout | undefined;
+  await Promise.race([
+    Promise.all([
+      answered,
+      wait('discord', () => discord?.close()),
+      wait('engine', () => engine?.close()),
+      wait('readings', () => readings?.close()),
+      // A save that was being answered can still begin something.
+      wait('settings', () => answered.then(() => settings?.settled())),
+      wait('automation', () => parts.deciding),
+      wait('emby_files', () => parts.emby_files?.stop()),
+      wait('jellyfin_files', () => parts.jellyfin_files?.stop()),
+      wait('own_copy', () => parts.own_copy?.close()),
+    ]),
+    new Promise<void>((resolve) => (limit = setTimeout(resolve, LIMIT_MS))),
+  ]);
+  clearTimeout(cut);
+  clearInterval(idle);
+  clearTimeout(limit);
+  if (waiting.size > 0) parts.log(`stop limit ${[...waiting].join(' ')}`);
+  records.close();
 }

@@ -8,9 +8,6 @@ export default defineConfig({
       ...configDefaults.exclude,
       'tests-ts/reset-auth.test.ts', // until task 2.8
       'tests-ts/backup-verification.test.ts', // until task 2.8
-      'tests-ts/source-snapshots.test.ts', // until task 1.4
-      'tests-ts/destination-catalogs.test.ts', // until task 1.4
-      'tests-ts/jellyfin-backup-schedule.test.ts', // until task 1.4
       'tests-ts/setup-discord.test.ts', // until task 1.5
       'tests-ts/auth.test.ts', // until task 1.6
       'tests-ts/auth-http.test.ts', // until task 1.6

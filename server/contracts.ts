@@ -382,6 +382,14 @@ export interface WorkFacts<K extends WorkKind> {
   readonly waiting_since: Time | null;
   /** Set when the work is stopped. Its code is also in the `code` column. */
   readonly stopped: Refusal<WorkCode> | null;
+  /**
+   * Why a step of this work stopped at its check, from that moment until "Try again". The work
+   * ends with it as soon as no result is missing, also after a restart, after "Leave it" and
+   * "Check": the app never tries again by itself (D; 7, "2.6 reviews"). Not `stopped`, which is
+   * there only while the work is stopped, and which "Leave it" writes over. Only the engine writes
+   * it.
+   */
+  readonly halted?: Refusal<WorkCode> | null;
 }
 
 type Origin =

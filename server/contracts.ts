@@ -355,7 +355,10 @@ export interface WorkAsked {
 /** `work.facts` (C, D). From 2.5 to 2.7. For 1.1, 2.2 and 3.2. */
 export interface WorkFacts<K extends WorkKind> {
   readonly asked: WorkAsked[K];
-  /** The two files this work uses to its end; they are not removed meanwhile (I). */
+  /**
+   * The two files this work uses until it ends or the owner taps "Try again", which gives them up
+   * (nothing is sent or unknown then); they are not removed meanwhile (I).
+   */
   readonly files: { readonly history: FileId; readonly items: FileId } | null;
   /** End Emby only, set at the turn-off: what the next Emby file must differ from (D). */
   readonly next_file: {

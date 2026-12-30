@@ -1033,7 +1033,10 @@ class WorkEngine implements Engine {
         change.addStep(key, step.action, this.rules(step.action)!.first_facts(step.facts.item));
       }
       if (work.by === 'automatic') change.takeOverWork(id);
-      change.saveWorkFacts(id, { waiting_since: null, ...(asked ? { asked } : {}) });
+      // The files go too: nothing of this work is sent or unknown here, so no step needs them, and
+      // a later try with files of days ago would only ever be told that they are too old.
+      const fresh = { waiting_since: null, files: null, ...(asked ? { asked } : {}) };
+      change.saveWorkFacts(id, fresh);
       change.moveWork(id, ITS_TURN);
     });
     this.not_before.delete(id);

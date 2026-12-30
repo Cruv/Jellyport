@@ -4,7 +4,14 @@
  * the test world. What each real action does with each result is in `work-make` and `work-login`.
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import type { Account, MediaGate, Records, StepRef, StepTargets } from '../server/contracts.js';
+import type {
+  Account,
+  FileId,
+  MediaGate,
+  Records,
+  StepRef,
+  StepTargets,
+} from '../server/contracts.js';
 import type { AccountId, WorkId } from '../server/http/answers.js';
 import { refuse } from '../server/refuse.js';
 import {
@@ -381,6 +388,29 @@ describe('steps that are independent', () => {
     expect(work.work(id).state).toBe('done');
     expect(sent).toEqual(['Aunt Rosalind', 'blank_page', 'shut_door', 'Aunt Rosalind']);
     expect(work.steps(id)).toHaveLength(4);
+  });
+
+  it('"Try again" gives up the files the work had chosen, so the next try chooses anew', async () => {
+    const { says, more } = script();
+    await start({ more });
+    const { a, b, c } = names();
+    says.send.set('Aunt Rosalind', {
+      state: 'refused',
+      refusal: refuse('media_refused', { server: 'emby' }),
+    });
+    const id = turnOff('shut_door', a, b, c);
+    await work.settle();
+    expect(work.work(id).state).toBe('stopped');
+    // Stopped work has no step that is sent or unknown, so nothing needs its files any more. Kept,
+    // they would be too old for every later try (2.7, both reviews).
+    const files = { history: 'history-of-monday' as FileId, items: 'items-of-monday' as FileId };
+    work.records.change((change) => change.saveWorkFacts(id, { files }));
+    expect(work.work(id).facts.files).toEqual(files);
+    says.send.clear();
+    work.engine.again(id, null);
+    expect(work.work(id).facts.files).toBeNull();
+    await work.engine.idle();
+    expect(work.work(id)).toMatchObject({ state: 'done', facts: { files: null } });
   });
 
   it('go on after one that cannot be read, and that one follows later', async () => {

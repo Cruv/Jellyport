@@ -1,57 +1,37 @@
-import { ChannelType, DefaultUserAgent, PermissionFlagsBits, Routes } from 'discord.js';
-import type { FastifyReply, FastifyRequest } from 'fastify';
-import { snowflake } from './bot.js';
-import { ServiceError } from './errors.js';
-import type { JellyportApp } from './main.js';
+import { DefaultUserAgent, PermissionFlagsBits, Routes } from 'discord.js';
+import type { Result } from './contracts.js';
+import { DiscordFailure, failureCode, refusalOf } from './discord/failures.js';
+import { isDiscordId } from './discord/ids.js';
+import type { DiscordFound, DiscordId, Named, PlainText, Secret } from './http/answers.js';
 import { abortable, isObject, type JsonObject } from './media.js';
-import { WindowLimiter } from './security.js';
-import { onboardingRoleIds } from './onboarding-role-settings.js';
-import { DEMO_COMMUNITY_SETTINGS, type Settings } from './types.js';
+import { refuse } from './refuse.js';
 
-type Input = { token?: string; guild_id?: string };
-type Choice = { id: string; name: string };
-type Options = {
-  application_id: string;
-  guilds: Choice[];
-  guild_id?: string;
-  roles: Choice[];
-  channels: Choice[];
-  bots: Choice[];
-};
-type Read = {
-  signal: AbortSignal;
-  guard: () => void;
-  fail: (error: unknown) => never;
-  dispose: () => void;
-};
-const invalid = () => new ServiceError('Discord returned incomplete setup details. Try again.');
-const unavailable = () => new ServiceError('Could not reach Discord. Try again.');
-const guildError = () => new ServiceError('Select a server this bot has joined.');
-const validId = (value: unknown): value is string =>
-  typeof value === 'string' && value.length >= 5 && snowflake(value) === value;
+const invalid = () => new DiscordFailure('unexpected');
+const unavailable = () => new DiscordFailure('discord_offline');
+const refused = () => new DiscordFailure('discord_refused');
 
-function choice(row: JsonObject, id = row.id): Choice {
-  const name = row.name;
-  if (
-    !validId(id) ||
-    typeof name !== 'string' ||
-    !name.trim() ||
-    name.length > 200 ||
-    /\p{Cc}/u.test(name)
-  )
-    throw invalid();
+/** The name of a server or a role as Discord gives it, or null if it cannot be shown. */
+export const shownName = (name: unknown): PlainText | null =>
+  typeof name !== 'string' || !name.trim() || name.length > 200 || /\p{Cc}/u.test(name)
+    ? null
+    : name;
+
+function named(row: JsonObject): Named {
+  const { id } = row;
+  const name = shownName(row.name);
+  if (!isDiscordId(id) || name === null) throw invalid();
   return { id, name };
 }
 
-function rows(value: unknown, limit: number, guild?: string): JsonObject[] {
+function rows(value: unknown, limit: number, server?: DiscordId): JsonObject[] {
   if (!Array.isArray(value) || value.length > limit) throw invalid();
   const seen = new Set<string>();
   for (const row of value) {
     if (
       !isObject(row) ||
-      !validId(row.id) ||
+      !isDiscordId(row.id) ||
       seen.has(row.id) ||
-      (row.guild_id !== undefined && row.guild_id !== guild)
+      (row.guild_id !== undefined && row.guild_id !== server)
     )
       throw invalid();
     seen.add(row.id);
@@ -80,59 +60,53 @@ async function body(response: Response, signal: AbortSignal): Promise<unknown> {
     return JSON.parse(text + decoder.decode());
   } catch {
     void reader.cancel().catch(() => {});
-    throw invalid();
+    throw signal.aborted ? unavailable() : invalid();
   } finally {
     reader.releaseLock();
   }
 }
 
-/** Discover options without starting the gateway, changing settings or retaining a draft token. */
+/** Reads without starting the gateway, changing settings or keeping the token. */
 async function discover(
-  token: string,
-  guild: string | undefined,
-  read: Pick<Read, 'signal' | 'guard'>,
-  selectedRoles?: readonly string[],
-): Promise<Options> {
-  if (!/^[A-Za-z0-9._-]{1,4096}$/.test(token))
-    throw new ServiceError('Enter the Discord bot token.');
-  if (guild !== undefined && !validId(guild)) throw guildError();
+  token: Secret,
+  server: DiscordId | null,
+  signal: AbortSignal,
+): Promise<DiscordFound> {
+  if (!/^[A-Za-z0-9._-]{1,4096}$/.test(token)) throw refused();
+  if (server !== null && !isDiscordId(server)) throw refused();
   async function get(path: string) {
-    read.guard();
     let response: Response;
     try {
+      signal.throwIfAborted();
       response = await abortable(
         fetch('https://discord.com/api/v10' + path, {
           method: 'GET',
           redirect: 'error',
           credentials: 'omit',
           cache: 'no-store',
-          signal: read.signal,
+          signal,
           headers: {
             Authorization: 'Bot ' + token,
             Accept: 'application/json',
             'User-Agent': DefaultUserAgent,
           },
         }),
-        read.signal,
+        signal,
       );
     } catch {
       throw unavailable();
     }
     if (response.status !== 200 || response.redirected) {
       void response.body?.cancel().catch(() => {});
-      if (response.status === 401) throw new ServiceError('Discord rejected the bot token.');
-      if (response.status === 403 || response.status === 404) throw guildError();
-      if (response.status === 429)
-        throw new ServiceError('Discord is busy. Wait a minute and try again.');
-      throw unavailable();
+      // 404: this bot is not in that server.
+      throw [401, 403, 404].includes(response.status) ? refused() : unavailable();
     }
-    const result = await body(response, read.signal);
-    read.guard();
-    return result;
+    return body(response, signal);
   }
   const app = await get(Routes.currentApplication());
-  if (!isObject(app) || !validId(app.id)) throw invalid();
-  const result: Options = { application_id: app.id, guilds: [], roles: [], channels: [], bots: [] };
+  if (!isObject(app) || !isDiscordId(app.id)) throw invalid();
+  const servers: Named[] = [];
+  const roles: Named[] = [];
   // Never accept an arbitrary guild path, even when the selected ID came from an earlier lookup.
   const seen = new Set<string>();
   let after = '';
@@ -142,135 +116,46 @@ async function discover(
       200,
     );
     for (const row of values) {
-      const item = choice(row);
+      const item = named(row);
       if (seen.has(item.id)) throw invalid();
       seen.add(item.id);
-      result.guilds.push(item);
+      servers.push(item);
       after = item.id;
     }
     if (values.length < 200) break;
   }
-  if (guild) {
-    if (!seen.has(guild)) throw guildError();
-    result.guild_id = guild;
-    const bots = new Set<string>();
-    for (const role of rows(await get(Routes.guildRoles(guild)), 500, guild)) {
-      if (role.id === guild) continue;
-      if (
-        selectedRoles?.includes(String(role.id)) &&
-        (typeof role.permissions !== 'string' ||
-          !/^[0-9]{1,20}$/.test(role.permissions) ||
-          (BigInt(role.permissions) & PermissionFlagsBits.Administrator) !== 0n)
-      )
-        throw new ServiceError('Choose ordinary, non-administrator roles for onboarding.');
-      if (role.managed === false) result.roles.push(choice(role));
-      // Managed bot roles carry an immutable bot ID. Never search all members
-      // or identify a trusted message author by display name.
-      if (role.managed === true && isObject(role.tags)) {
-        const id = role.tags.bot_id;
-        if (validId(id) && id !== app.id && !bots.has(id)) {
-          result.bots.push(choice(role, id));
-          bots.add(id);
-        }
-      }
+  if (server) {
+    if (!seen.has(server)) throw refused();
+    for (const role of rows(await get(Routes.guildRoles(server)), 500, server)) {
+      // Left out: "everyone", which has the server's ID, and the roles of bots and integrations.
+      if (role.id === server || role.managed !== false) continue;
+      if (typeof role.permissions !== 'string' || !/^[0-9]{1,20}$/.test(role.permissions))
+        throw invalid();
+      if ((BigInt(role.permissions) & PermissionFlagsBits.Administrator) === 0n)
+        roles.push(named(role));
     }
-    if (!selectedRoles)
-      for (const channel of rows(await get(Routes.guildChannels(guild)), 1000, guild))
-        if (
-          channel.guild_id === guild &&
-          (channel.type === ChannelType.GuildText || channel.type === ChannelType.GuildAnnouncement)
-        )
-          result.channels.push(choice(channel));
   }
-  for (const options of [result.guilds, result.roles, result.channels, result.bots])
-    options.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  for (const list of [servers, roles])
+    list.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  const result: DiscordFound = { application_id: app.id, servers, roles };
   if (JSON.stringify(result).includes(token)) throw invalid();
   return result;
 }
 
-// The active gateway is still serving the saved connection. Re-read the
-// proposed roles using the proposed token before committing either change.
-export async function verifyProposedDiscord(
-  settings: Settings,
-  read: Pick<Read, 'signal' | 'guard'>,
-) {
-  const options = await discover(
-    settings.discord_bot_token,
-    settings.discord_guild_id,
-    read,
-    onboardingRoleIds(settings),
-  );
-  if (
-    (settings.discord_application_id &&
-      settings.discord_application_id !== options.application_id) ||
-    (settings.discord_admin_role_id &&
-      !options.roles.some((role) => role.id === settings.discord_admin_role_id))
-  )
-    throw new ServiceError('Refresh Discord and select this bot and its administrator role.');
-  return options;
-}
-
-function demo(guild?: string): Options {
-  const id = DEMO_COMMUNITY_SETTINGS.discord_guild_id;
-  if (guild !== undefined && guild !== id) throw guildError();
-  return {
-    application_id: '111111111111111112',
-    guilds: [{ id, name: 'Demo server' }],
-    ...(guild ? { guild_id: guild } : {}),
-    roles: guild
-      ? [
-          { id: '111111111111111113', name: 'Administrators' },
-          { id: DEMO_COMMUNITY_SETTINGS.discord_member_role_id, name: 'Subscribers' },
-        ]
-      : [],
-    channels: guild ? [{ id: '111111111111111114', name: 'subscriptions' }] : [],
-    bots: guild ? [{ id: '111111111111111115', name: 'MEE6' }] : [],
-  };
-}
-
-export function registerDiscordSetup(
-  app: JellyportApp,
-  workflowRequest: (request: FastifyRequest, reply: FastifyReply, timeout?: number) => Read,
-) {
-  const limiter = new WindowLimiter(20, 60_000);
-  app.addHook('onClose', async () => limiter.clear());
-  app.post<{ Body: Input }>(
-    '/api/discord/setup',
-    {
-      schema: {
-        querystring: { type: 'object', additionalProperties: false, properties: {} },
-        body: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            token: { type: 'string', minLength: 1, maxLength: 4096 },
-            guild_id: { type: 'string', pattern: '^[1-9][0-9]{4,19}$' },
-          },
-        },
-      },
-    },
-    async (request, reply) => {
-      if (!limiter.allow(request.ip)) {
-        reply.header('Retry-After', '60');
-        throw Object.assign(new Error('Wait a minute before refreshing Discord setup.'), {
-          statusCode: 429,
-        });
-      }
-      const read = workflowRequest(request, reply, 15_000);
-      try {
-        read.guard();
-        const { service, store } = app.jellyport;
-        const { token, guild_id } = request.body;
-        const result = service.demo
-          ? demo(guild_id)
-          : await discover(token ?? store.settings().discord_bot_token, guild_id, read);
-        read.guard();
-        return result;
-      } catch (error) {
-        return read.fail(error);
-      } finally {
-        read.dispose();
-      }
-    },
-  );
+/** The servers a token's bot has joined and, for a chosen one, its ordinary roles. */
+export async function lookUpDiscord(
+  token: Secret,
+  server_id: DiscordId | null,
+  signal: AbortSignal,
+): Promise<Result<DiscordFound, 'discord_offline' | 'discord_refused' | 'unexpected'>> {
+  try {
+    return { ok: true, value: await discover(token, server_id, signal) };
+  } catch (error) {
+    const refusal = refusalOf(failureCode(error));
+    // Nothing above gives `not_connected`: a look-up needs no saved connection.
+    return {
+      ok: false,
+      refusal: refusal.code === 'not_connected' ? refuse('unexpected') : refusal,
+    };
+  }
 }

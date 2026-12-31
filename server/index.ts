@@ -17,6 +17,11 @@ try {
         })
         .catch(() => {
           process.exitCode = 1;
+        })
+        .finally(() => {
+          // The records are closed. Whatever still holds the process, such as a connection that will
+          // not end, is not waited for.
+          setTimeout(() => process.exit(), 2_000).unref();
         });
     });
   const port = Number(process.env.PORT ?? 8000);

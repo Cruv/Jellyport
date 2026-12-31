@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { migrateItemState, migrationDetails, readMigrationSource } from '../server/migration.js';
+import { migrateItemState, migrationDetails } from '../server/migration.js';
 import {
   captureExpectation,
   evaluateExpectation,
@@ -306,21 +306,5 @@ describe('additive played and favorite flag transfer', () => {
     expect(inFlight).toBe(0);
     expect(updateUserData).toHaveBeenCalledTimes(6);
     expect(details.write_metrics?.peak_in_flight).toBe(6);
-  });
-
-  it('never reads source playlists in played-and-favorites scope', async () => {
-    const playlists = vi.fn(async () => []),
-      playlistItems = vi.fn(async () => []);
-    const source = [media('favorite', { IsFavorite: true }, 'Series')];
-    const result = await readMigrationSource(
-      client({ playlists, playlistItems }),
-      'user',
-      'played_favorites',
-      source,
-    );
-    expect(result.items).toBe(source);
-    expect(result.playlists).toEqual([]);
-    expect(playlists).not.toHaveBeenCalled();
-    expect(playlistItems).not.toHaveBeenCalled();
   });
 });

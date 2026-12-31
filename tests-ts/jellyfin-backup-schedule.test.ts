@@ -3,7 +3,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DestinationCatalogs, JELLYFIN_BACKUP_WAIT_MS } from '../server/destination-catalogs.js';
+import {
+  DestinationCatalogs,
+  JELLYFIN_BACKUP_WAIT_MS,
+  type JellyfinBackupState,
+} from '../server/destination-catalogs.js';
 import { ImportCoordinator } from '../server/daily-import-schedule.js';
 import { MediaError, ServiceError } from '../server/errors.js';
 import type { JellyfinBackupManifest, JellyfinBackupTask } from '../server/jellyfin-backup-api.js';
@@ -21,7 +25,8 @@ import {
   writeEnvelope,
 } from '../server/snapshot-files.js';
 import * as snapshotFiles from '../server/snapshot-files.js';
-import { DEFAULT_SETTINGS, Store } from '../server/store.js';
+import type { Secret } from '../server/http/answers.js';
+import { memoryState, nightlyInputs, nightlyWorld } from './fixtures/nightly.js';
 import {
   backupCleanupPrefix,
   type BackupCleanupRequest,
@@ -32,7 +37,7 @@ import {
 const serverId = 'a'.repeat(32);
 const initialTime = Date.parse('2026-10-18T02:00:00.000Z');
 const dueTime = Date.parse('2026-10-18T03:00:00.000Z');
-const resources: Array<{ manager: DestinationCatalogs; store: Store; directory: string }> = [];
+const resources: Array<{ manager: DestinationCatalogs; directory: string }> = [];
 const manifest = (time = Date.now()): JellyfinBackupManifest => ({
   name: `jellyfin-backup-${new Date(time).toISOString().slice(0, 19).replace(/[-:T]/g, '')}.zip`,
   created_at: new Date(time).toISOString(),
@@ -72,23 +77,21 @@ afterEach(async () => {
   vi.restoreAllMocks();
   for (const value of resources.splice(0)) {
     await value.manager.stop();
-    value.store.close();
     await rm(value.directory, { recursive: true, force: true });
   }
   vi.unstubAllEnvs();
   vi.useRealTimers();
 });
 
-async function fixture() {
+async function fixture(options: { observe_only?: boolean } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'jellyport-synthetic-backup-schedule-'));
   const shared = join(directory, 'shared');
   vi.stubEnv('JELLYPORT_SNAPSHOT_DIR', shared);
-  const store = new Store(join(directory, 'state'));
-  store.saveSettings({
-    ...structuredClone(DEFAULT_SETTINGS),
-    jellyfin_url: 'http://jellyfin.test:8096/',
-    jellyfin_api_key: 'synthetic-private-api-key',
-  });
+  const state = memoryState<JellyfinBackupState>();
+  const world = nightlyWorld<'jellyfin'>(
+    { url: 'http://jellyfin.test:8096/', key: 'synthetic-private-api-key', server_id: serverId },
+    options,
+  );
   const imports = new ImportCoordinator();
   const creation = deferred<JellyfinBackupManifest>();
   const old = manifest(initialTime - 60 * 60_000);
@@ -102,7 +105,10 @@ async function fixture() {
     close: vi.fn(async () => {}),
   };
   const factory = vi.fn(() => client as unknown as MediaAPI);
-  let manager = new DestinationCatalogs(store, { clientFactory: () => factory, imports });
+  let manager = new DestinationCatalogs(nightlyInputs(world, state), {
+    clientFactory: factory,
+    imports,
+  });
   await manager.start();
   clearInterval((manager as unknown as { timer: ReturnType<typeof setInterval> }).timer);
   const key = await snapshotKey(shared);
@@ -124,15 +130,6 @@ async function fixture() {
     if (freshHeartbeat) await heartbeat();
     await (manager as unknown as { tick(): Promise<void> }).tick();
   }
-  async function enable(createBackup = true) {
-    const { config } = await manager.status();
-    return manager.configure({
-      ...config,
-      enabled: true,
-      create_backup: createBackup,
-      expected_revision: config.revision,
-    });
-  }
   async function due() {
     vi.setSystemTime(dueTime);
     await tick();
@@ -143,15 +140,13 @@ async function fixture() {
       names.map((name) => readEnvelope<DestinationCatalogRequest>(join(shared, name), key)),
     );
   }
-  function savedState() {
-    const row = store.db
-      .prepare('SELECT encrypted FROM destination_catalog_state WHERE id=1')
-      .get()!;
-    return store.decrypt<Record<string, unknown>>(row.encrypted as Uint8Array);
-  }
+  const savedState = () => state.saved();
   async function restart() {
     await manager.stop();
-    manager = new DestinationCatalogs(store, { clientFactory: () => factory, imports });
+    manager = new DestinationCatalogs(nightlyInputs(world, state), {
+      clientFactory: factory,
+      imports,
+    });
     await heartbeat();
     await manager.start();
     clearInterval((manager as unknown as { timer: ReturnType<typeof setInterval> }).timer);
@@ -207,7 +202,8 @@ async function fixture() {
   const value = {
     directory,
     shared,
-    store,
+    state,
+    world,
     imports,
     client,
     factory,
@@ -220,7 +216,6 @@ async function fixture() {
       await heartbeat();
     },
     tick,
-    enable,
     due,
     requests,
     savedState,
@@ -228,6 +223,13 @@ async function fixture() {
     finish,
     seedGood,
     acknowledge,
+    connect(change: { url?: string; key?: string }) {
+      world.connection = {
+        ...world.connection!,
+        ...(change.url ? { url: change.url } : {}),
+        ...(change.key ? { key: change.key as Secret } : {}),
+      };
+    },
     get manager() {
       return manager;
     },
@@ -240,7 +242,6 @@ describe('scheduled native Jellyfin backup creation', () => {
   it('creates and imports the verified 12.4 backup format after a server upgrade', async () => {
     const f = await fixture();
     f.client.systemInfo.mockResolvedValue({ Id: serverId, Version: '12.4.0' });
-    await f.enable();
     await f.due();
     expect(f.client.createJellyfinBackup).toHaveBeenCalledOnce();
     const fresh = { ...manifest(), server_version: '12.4.0.0' };
@@ -268,7 +269,6 @@ describe('scheduled native Jellyfin backup creation', () => {
       return f.creation.promise;
     });
     const good = await f.seedGood();
-    const saved = await f.enable();
     await f.due();
     expect(f.client.createJellyfinBackup).toHaveBeenCalledOnce();
     expect(await f.requests()).toEqual([]);
@@ -295,7 +295,6 @@ describe('scheduled native Jellyfin backup creation', () => {
     expect(await f.manager.status()).toMatchObject({
       running: false,
       last_outcome: 'succeeded',
-      config: saved.config,
       record: { id: request!.id, backup_created_at: fresh.created_at },
     });
     expect(f.imports.busy).toBe(false);
@@ -303,37 +302,13 @@ describe('scheduled native Jellyfin backup creation', () => {
     expect(f.client.createJellyfinBackup).toHaveBeenCalledOnce();
   });
 
-  it('keeps manual imports import-only even when automatic creation is enabled', async () => {
+  it('reads the newest finished backup without asking for one', async () => {
     const f = await fixture();
-    const saved = await f.enable();
     await f.heartbeat();
     await f.manager.refresh();
     expect((await f.requests())[0]!.expected_backup).toEqual(expectedBackup(f.old));
     expect(f.client.createJellyfinBackup).not.toHaveBeenCalled();
     expect(f.client.jellyfinBackups).toHaveBeenCalledExactlyOnceWith('catalog-import');
-    expect((await f.manager.status()).config).toEqual(saved.config);
-  });
-
-  it('defaults legacy schedules to import-only and persists explicit revisioned opt-in independently', async () => {
-    const f = await fixture();
-    const config = (await f.manager.status()).config;
-    expect(config.create_backup).toBe(false);
-    const legacy = f.savedState();
-    delete (legacy.config as Record<string, unknown>).create_backup;
-    f.store.db
-      .prepare('UPDATE destination_catalog_state SET encrypted=? WHERE id=1')
-      .run(f.store.encrypt(legacy));
-    await f.restart();
-    expect((await f.manager.status()).config.create_backup).toBe(false);
-    const settings = f.store.settings();
-    const enabled = await f.enable();
-    await expect(
-      f.manager.configure({ ...config, create_backup: false, expected_revision: config.revision }),
-    ).rejects.toThrow('schedule changed');
-    await f.restart();
-    expect((await f.manager.status()).config).toEqual(enabled.config);
-    expect(f.store.settings()).toEqual(settings);
-    expect(f.client.createJellyfinBackup).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -344,7 +319,6 @@ describe('scheduled native Jellyfin backup creation', () => {
     async (error) => {
       const f = await fixture();
       f.client.createJellyfinBackup.mockRejectedValueOnce(error);
-      await f.enable();
       await f.due();
       await vi.waitFor(async () => {
         expect((await f.manager.status()).backup_creation?.phase).toBe('waiting');
@@ -362,7 +336,6 @@ describe('scheduled native Jellyfin backup creation', () => {
 
   it('recovers a durable creating intent across restart using observations only', async () => {
     const f = await fixture();
-    await f.enable();
     await f.due();
     expect(f.savedState()).toMatchObject({ backup_creation: { phase: 'creating' } });
     const fresh = manifest();
@@ -376,7 +349,6 @@ describe('scheduled native Jellyfin backup creation', () => {
   it('defers a busy library scan before POST and retries once per minute within the scheduled hour', async () => {
     const f = await fixture();
     f.client.jellyfinBackupTasks.mockResolvedValue([{ key: 'RefreshLibrary', state: 'Running' }]);
-    await f.enable();
     await f.due();
     expect(await f.manager.status()).toMatchObject({
       last_outcome: 'failed',
@@ -398,7 +370,6 @@ describe('scheduled native Jellyfin backup creation', () => {
   it('does not start a deferred native backup after the catch-up hour expires', async () => {
     const f = await fixture();
     f.client.jellyfinBackupTasks.mockResolvedValue([{ key: 'RefreshLibrary', state: 'Running' }]);
-    await f.enable();
     await f.due();
     vi.setSystemTime(dueTime + 59 * 60_000);
     await f.tick();
@@ -414,7 +385,6 @@ describe('scheduled native Jellyfin backup creation', () => {
     'does not let an import-only manual action suppress scheduled fresh creation (manual=%s)',
     async (time) => {
       const f = await fixture();
-      await f.enable();
       vi.setSystemTime(time);
       await f.heartbeat();
       await f.manager.refresh();
@@ -487,7 +457,6 @@ describe('scheduled native Jellyfin backup creation', () => {
   );
 
   async function failedHandoff(f: Awaited<ReturnType<typeof fixture>>) {
-    await f.enable();
     await f.due();
     f.creation.resolve(manifest());
     await vi.waitFor(async () => {
@@ -551,8 +520,7 @@ describe('scheduled native Jellyfin backup creation', () => {
     async (change) => {
       const f = await fixture();
       await failedHandoff(f);
-      if (change === 'url')
-        f.store.saveSettings({ ...f.store.settings(), jellyfin_url: 'http://different.test/' });
+      if (change === 'url') f.connect({ url: 'http://different.test/' });
       else f.client.systemInfo.mockResolvedValue({ Id: 'b'.repeat(32), Version: '12.2.0.0' });
       await f.restart();
       expect(await f.requests()).toEqual([]);
@@ -564,7 +532,7 @@ describe('scheduled native Jellyfin backup creation', () => {
   it('allows a rotated key to recover a pending handoff only after rechecking server identity', async () => {
     const f = await fixture();
     const active = await failedHandoff(f);
-    f.store.saveSettings({ ...f.store.settings(), jellyfin_api_key: 'synthetic-rotated-key' });
+    f.connect({ key: 'synthetic-rotated-key' });
     f.client.systemInfo.mockClear();
     await f.restart();
     expect(f.client.systemInfo).toHaveBeenCalledOnce();
@@ -577,7 +545,6 @@ describe('scheduled native Jellyfin backup creation', () => {
     const good = await f.seedGood();
     f.client.jellyfinBackups.mockClear();
     f.client.systemInfo.mockResolvedValue({ Id: serverId });
-    await f.enable();
     await f.due();
     expect(await f.manager.status()).toMatchObject({
       last_outcome: 'running',
@@ -609,26 +576,10 @@ describe('scheduled native Jellyfin backup creation', () => {
     expect(f.client.createJellyfinBackup).toHaveBeenCalledOnce();
   });
 
-  it.each(['old', 'unavailable'] as const)(
-    'fails before POST when the helper is %s',
-    async (helper) => {
-      const f = await fixture();
-      await f.enable();
-      vi.setSystemTime(dueTime);
-      if (helper === 'old') await f.heartbeat(false);
-      await f.tick(false);
-      expect((await f.manager.status()).last_outcome).toBe('failed');
-      expect(await f.requests()).toEqual([]);
-      expect(f.client.createJellyfinBackup).not.toHaveBeenCalled();
-      expect(f.imports.busy).toBe(false);
-    },
-  );
-
-  it('keeps ambiguous completed backups blocked instead of selecting an arbitrary new archive', async () => {
+  it('never picks one of two new backups, and lets the owner give the attempt up', async () => {
     const f = await fixture();
     const good = await f.seedGood();
     f.client.createJellyfinBackup.mockRejectedValueOnce(new MediaError('Request timed out.'));
-    await f.enable();
     await f.due();
     f.client.jellyfinBackups.mockResolvedValue([f.old, manifest(), manifest(Date.now() + 1000)]);
     await f.tick();
@@ -636,21 +587,22 @@ describe('scheduled native Jellyfin backup creation', () => {
       running: false,
       backup_creation: { phase: 'uncertain' },
       last_outcome: 'interrupted',
+      last_code: 'result_unknown',
       record: { id: good.id },
     });
     expect(await f.requests()).toEqual([]);
-    expect(f.imports.busy).toBe(true);
-    await expect(f.manager.refresh()).rejects.toThrow('already running');
-    await f.acknowledge().catch(() => {});
-    expect((await f.manager.status()).backup_creation?.phase).toBe('uncertain');
-    expect(f.imports.busy).toBe(true);
+    expect(f.imports.busy).toBe(false);
+    await expect(f.manager.refresh(true)).rejects.toThrow('already running');
+    await f.acknowledge();
+    expect((await f.manager.status()).backup_creation).toBeNull();
+    expect(await f.requests()).toEqual([]);
     expect(f.client.createJellyfinBackup).toHaveBeenCalledOnce();
   });
 
-  it('holds the shared slot after timeout until explicit confirmation and never replays that daily claim', async () => {
+  it('gives the lock back after the wait but asks for no other backup until the owner releases it', async () => {
     const f = await fixture();
-    await f.enable();
     await f.due();
+    expect(f.imports.acquire('emby:synthetic-other-import')).toBe(false);
     vi.setSystemTime(dueTime + JELLYFIN_BACKUP_WAIT_MS);
     await f.tick();
     expect(await f.manager.status()).toMatchObject({
@@ -658,24 +610,39 @@ describe('scheduled native Jellyfin backup creation', () => {
       backup_creation: { phase: 'uncertain' },
       last_outcome: 'interrupted',
     });
-    expect(f.imports.acquire('emby:synthetic-other-import')).toBe(false);
-    await expect(f.manager.refresh()).rejects.toThrow('already running');
-    await expect(f.manager.clear()).rejects.toThrow('using this catalog');
-    const reads = f.client.jellyfinBackups.mock.calls.length;
-    await f.acknowledge();
-    expect(f.client.jellyfinBackups.mock.calls.length).toBe(reads + 1);
-    expect((await f.manager.status()).backup_creation).toBeNull();
     expect(f.imports.busy).toBe(false);
-    await f.tick();
+    await expect(f.manager.refresh()).rejects.toThrow('already running');
+    expect(await f.manager.run()).toEqual({
+      ok: false,
+      refusal: { code: 'result_unknown', facts: {} },
+    });
+    await expect(f.manager.clear()).rejects.toThrow('using this catalog');
+    for (const night of [1, 2]) {
+      vi.setSystemTime(dueTime + night * 24 * 60 * 60_000);
+      await f.tick();
+    }
     expect(f.client.createJellyfinBackup).toHaveBeenCalledOnce();
+    const { attempt } = (await f.manager.nightly()).jellyfin;
+    expect(attempt).toMatchObject({ uncertain: true, started_at: new Date(dueTime).toISOString() });
+    const reads = f.client.jellyfinBackups.mock.calls.length;
+    expect(await f.manager.release(attempt!.id)).toEqual({ ok: true, value: undefined });
+    expect(f.client.jellyfinBackups.mock.calls.length).toBe(reads + 1);
+    expect((await f.manager.nightly()).jellyfin.attempt).toBeNull();
+    expect(await f.manager.release(attempt!.id)).toMatchObject({
+      ok: false,
+      refusal: { code: 'changed' },
+    });
+    expect(f.imports.busy).toBe(false);
     expect(await f.requests()).toEqual([]);
+    // The night that was waiting for this answer is free again.
+    await f.tick();
+    expect(f.client.createJellyfinBackup).toHaveBeenCalledTimes(2);
   });
   it.each(['connection', 'shutdown'] as const)(
     'retains an uncertain attempt if %s changes during final reconciliation close',
     async (change) => {
       const f = await fixture();
       f.client.createJellyfinBackup.mockRejectedValueOnce(new MediaError('Synthetic timeout'));
-      await f.enable();
       await f.due();
       vi.setSystemTime(dueTime + JELLYFIN_BACKUP_WAIT_MS);
       await f.tick();
@@ -692,23 +659,18 @@ describe('scheduled native Jellyfin backup creation', () => {
         () => 'blocked',
       );
       await entered.promise;
-      if (change === 'connection')
-        f.store.saveSettings({
-          ...f.store.settings(),
-          jellyfin_url: 'http://replacement.test:8096/',
-        });
+      if (change === 'connection') f.connect({ url: 'http://replacement.test:8096/' });
       else await f.manager.stop();
       closing.resolve();
       expect(await result).toBe('blocked');
       expect((await f.manager.status()).backup_creation?.phase).toBe('uncertain');
-      expect(f.imports.busy).toBe(true);
+      expect(f.imports.busy).toBe(false);
       expect(f.client.createJellyfinBackup).toHaveBeenCalledOnce();
     },
   );
 
   it('ignores a late POST completion after stop and after a restarted attempt has been reconciled', async () => {
     const f = await fixture();
-    await f.enable();
     await f.due();
     await f.restart();
     vi.setSystemTime(dueTime + JELLYFIN_BACKUP_WAIT_MS);
@@ -729,7 +691,6 @@ describe('scheduled native Jellyfin backup creation', () => {
 
   it('fails closed when the server identity changes while a native backup is outstanding', async () => {
     const f = await fixture();
-    await f.enable();
     await f.due();
     f.client.systemInfo.mockResolvedValue({ Id: 'b'.repeat(32), Version: '12.2.0.0' });
     f.creation.resolve(manifest());
@@ -740,7 +701,7 @@ describe('scheduled native Jellyfin backup creation', () => {
     expect((await f.manager.status()).backup_creation?.phase).toBe('uncertain');
     await f.acknowledge().catch(() => {});
     expect((await f.manager.status()).backup_creation?.phase).toBe('uncertain');
-    expect(f.imports.busy).toBe(true);
+    expect(f.imports.busy).toBe(false);
     expect(await f.requests()).toEqual([]);
     expect(f.client.createJellyfinBackup).toHaveBeenCalledOnce();
     expect((await f.manager.status()).backup_cleanup.owned_backups).toBe(0);
@@ -750,11 +711,10 @@ describe('scheduled native Jellyfin backup creation', () => {
     const f = await fixture();
     const baseline = deferred<JellyfinBackupManifest[]>();
     f.client.jellyfinBackups.mockReturnValueOnce(baseline.promise);
-    await f.enable();
     vi.setSystemTime(dueTime);
     const pending = f.tick();
     await vi.waitFor(() => expect(f.client.jellyfinBackups).toHaveBeenCalledOnce());
-    f.store.saveSettings({ ...f.store.settings(), jellyfin_api_key: 'synthetic-replaced-key' });
+    f.connect({ key: 'synthetic-replaced-key' });
     baseline.resolve([f.old]);
     await pending;
     expect(f.client.createJellyfinBackup).not.toHaveBeenCalled();
@@ -764,13 +724,7 @@ describe('scheduled native Jellyfin backup creation', () => {
 
   it('persists the native mutation intent before POST and does not mutate when that persistence fails', async () => {
     const f = await fixture();
-    await f.enable();
-    const encrypt = f.store.encrypt.bind(f.store);
-    vi.spyOn(f.store, 'encrypt').mockImplementation((value) => {
-      if (typeof value === 'object' && value !== null && 'backup_creation' in value)
-        throw new Error('synthetic-private-storage-failure');
-      return encrypt(value);
-    });
+    f.state.refuse = (state) => 'backup_creation' in state;
     await f.due().catch(() => {});
     expect(f.client.createJellyfinBackup).not.toHaveBeenCalled();
     expect(await f.requests()).toEqual([]);
@@ -781,7 +735,6 @@ describe('scheduled native Jellyfin backup creation', () => {
     const f = await fixture();
     const good = await f.seedGood();
     f.client.createJellyfinBackup.mockRejectedValueOnce(new MediaError('Forbidden.', 403));
-    await f.enable();
     await f.due();
     await vi.waitFor(async () => {
       expect((await f.manager.status()).last_outcome).toBe('failed');
@@ -797,7 +750,6 @@ describe('scheduled native Jellyfin backup creation', () => {
   it('bounds repeated observations to the poll interval without repeating creation', async () => {
     const f = await fixture();
     f.client.createJellyfinBackup.mockRejectedValueOnce(new MediaError('Request timed out.'));
-    await f.enable();
     await f.due();
     await f.tick();
     const reads = f.client.jellyfinBackups.mock.calls.length;
@@ -812,11 +764,10 @@ describe('scheduled native Jellyfin backup creation', () => {
   it('allows API-key rotation only after read-only verification of the original server', async () => {
     const f = await fixture();
     f.client.createJellyfinBackup.mockRejectedValueOnce(new MediaError('Request timed out.'));
-    await f.enable();
     await f.due();
     const fresh = manifest();
     f.client.jellyfinBackups.mockResolvedValue([f.old, fresh]);
-    f.store.saveSettings({ ...f.store.settings(), jellyfin_api_key: 'synthetic-rotated-key' });
+    f.connect({ key: 'synthetic-rotated-key' });
     await f.tick();
     expect(f.factory).toHaveBeenLastCalledWith(
       'http://jellyfin.test:8096/',
@@ -831,7 +782,6 @@ describe('scheduled native Jellyfin backup creation', () => {
     'cannot publish a helper request after %s during the final helper await',
     async (change) => {
       const f = await fixture();
-      await f.enable();
       await f.due();
       f.creation.resolve(manifest());
       await vi.waitFor(async () => {
@@ -850,12 +800,7 @@ describe('scheduled native Jellyfin backup creation', () => {
       const stopping =
         change === 'stop'
           ? f.manager.stop()
-          : Promise.resolve(
-              f.store.saveSettings({
-                ...f.store.settings(),
-                jellyfin_api_key: 'synthetic-changed-during-helper-key',
-              }),
-            );
+          : Promise.resolve(f.connect({ key: 'synthetic-changed-during-helper-key' }));
       helperResult.resolve(true);
       await pending;
       await stopping;
@@ -870,7 +815,6 @@ describe('scheduled native Jellyfin backup creation', () => {
     async (phase) => {
       const f = await fixture();
       const observation = deferred<JellyfinBackupManifest[]>();
-      await f.enable();
       if (phase === 'preflight') {
         f.client.jellyfinBackups.mockReturnValueOnce(observation.promise);
         vi.setSystemTime(dueTime);
@@ -902,19 +846,27 @@ describe('scheduled native Jellyfin backup creation', () => {
   );
 
   it.each(['old', 'unavailable'] as const)(
-    'does not release an uncertain attempt when a completed backup cannot use an %s helper',
+    'settles an unknown attempt as made when its backup turns up beside an %s helper',
     async (helper) => {
       const f = await fixture();
-      await f.enable();
       await f.due();
       vi.setSystemTime(dueTime + JELLYFIN_BACKUP_WAIT_MS);
       await f.tick();
       f.client.jellyfinBackups.mockResolvedValue([f.old, manifest(dueTime)]);
       if (helper === 'old') await f.heartbeat(false);
       else await rm(join(f.shared, 'helper.status'));
-      await f.acknowledge().catch(() => {});
-      expect((await f.manager.status()).backup_creation?.phase).toBe('uncertain');
-      expect(f.imports.busy).toBe(true);
+      await f.acknowledge();
+      expect(await f.manager.status()).toMatchObject({
+        backup_creation: null,
+        last_outcome: 'succeeded',
+      });
+      expect((await f.manager.nightly()).jellyfin).toMatchObject({
+        last_made_at: new Date(dueTime).toISOString(),
+        last_read_at: null,
+        left_over: 1,
+        code: null,
+      });
+      expect(f.imports.busy).toBe(false);
       expect(await f.requests()).toEqual([]);
       expect(f.client.createJellyfinBackup).toHaveBeenCalledOnce();
     },
@@ -922,7 +874,6 @@ describe('scheduled native Jellyfin backup creation', () => {
 
   it('rejects stale attempt confirmation before reconciling or releasing the current owner', async () => {
     const f = await fixture();
-    await f.enable();
     await f.due();
     vi.setSystemTime(dueTime + JELLYFIN_BACKUP_WAIT_MS);
     await f.tick();
@@ -930,33 +881,23 @@ describe('scheduled native Jellyfin backup creation', () => {
     await expect(f.manager.acknowledgeBackup(randomUUID())).rejects.toBeInstanceOf(ServiceError);
     expect(f.client.jellyfinBackups).toHaveBeenCalledTimes(reads);
     expect((await f.manager.status()).backup_creation?.phase).toBe('uncertain');
-    expect(f.imports.busy).toBe(true);
+    expect(f.imports.busy).toBe(false);
   });
 });
 
 describe('owned Jellyfin backup retention', () => {
   async function ownedFixture(count = 9) {
     const f = await fixture();
-    const state = f.savedState();
     const owned: OwnedJellyfinBackup[] = Array.from({ length: count }, (_, index) => ({
       attempt_id: randomUUID(),
       binding: { url: 'http://jellyfin.test:8096/', server_id: serverId, version: '12.2.0.0' },
       manifest: manifest(initialTime - index * 60_000),
       fingerprint: createHash('sha256').update(`synthetic-${index}`).digest('hex'),
     }));
-    state.owned_backups = owned;
     f.client.jellyfinBackups.mockResolvedValue([f.old, ...owned.map((entry) => entry.manifest)]);
-    f.store.db
-      .prepare('INSERT OR REPLACE INTO destination_catalog_state VALUES(1,?)')
-      .run(f.store.encrypt(state));
+    f.state.save({ ...f.savedState(), owned_backups: owned });
     await f.restart();
     await f.enableCleanupHelper();
-    const config = (await f.manager.status()).backup_cleanup.config;
-    await f.manager.configureRetention({
-      enabled: true,
-      keep: 7,
-      expected_revision: config.revision,
-    });
     return { f, owned };
   }
   async function cleanupRequest(f: Awaited<ReturnType<typeof fixture>>) {
@@ -967,7 +908,6 @@ describe('owned Jellyfin backup retention', () => {
   }
   it('never claims pre-existing or uncertain recovered native backups as owned', async () => {
     const f = await fixture();
-    await f.enable();
     f.client.createJellyfinBackup.mockRejectedValueOnce(
       new MediaError('Synthetic network uncertainty.'),
     );
@@ -983,7 +923,6 @@ describe('owned Jellyfin backup retention', () => {
   });
   it('records ownership only from a positive creation response and confirms fingerprint after successful import', async () => {
     const f = await fixture();
-    await f.enable();
     await f.due();
     f.creation.resolve(manifest(dueTime));
     await vi.waitFor(async () =>
@@ -994,12 +933,10 @@ describe('owned Jellyfin backup retention', () => {
         { attempt_id: expect.any(String), manifest: { name: manifest(dueTime).name } },
       ],
     });
-    expect((f.savedState().owned_backups as OwnedJellyfinBackup[])[0]!.fingerprint).toBeUndefined();
+    expect(f.savedState().owned_backups[0]!.fingerprint).toBeUndefined();
     await f.tick();
     const result = await f.finish((await f.requests())[0]!);
-    expect((f.savedState().owned_backups as OwnedJellyfinBackup[])[0]!.fingerprint).toBe(
-      result.backup_fingerprint,
-    );
+    expect(f.savedState().owned_backups[0]!.fingerprint).toBe(result.backup_fingerprint);
   });
   it('queues only eligible older owned files after success, retains seven, and durably blocks overlapping work', async () => {
     const { f, owned } = await ownedFixture();
@@ -1023,10 +960,6 @@ describe('owned Jellyfin backup retention', () => {
       backup_cleanup: { running: true },
     });
     await expect(f.manager.refresh()).rejects.toBeInstanceOf(ServiceError);
-    const config = (await f.manager.status()).backup_cleanup.config;
-    await expect(
-      f.manager.configureRetention({ enabled: false, keep: 7, expected_revision: config.revision }),
-    ).rejects.toBeInstanceOf(ServiceError);
     await f.restart();
     expect(f.imports.busy).toBe(true);
     expect((await cleanupRequest(f)).id).toBe(request.id);
@@ -1051,12 +984,10 @@ describe('owned Jellyfin backup retention', () => {
   it('preserves wrong-server, unconfirmed and last-good archives and reports cleanup failure separately', async () => {
     const { f, owned } = await ownedFixture(11);
     const state = f.savedState(),
-      entries = state.owned_backups as OwnedJellyfinBackup[];
-    entries[7]!.binding.server_id = 'b'.repeat(32);
+      entries = state.owned_backups;
+    Object.assign(entries[7]!.binding, { server_id: 'b'.repeat(32) });
     delete entries[8]!.fingerprint;
-    f.store.db
-      .prepare('INSERT OR REPLACE INTO destination_catalog_state VALUES(1,?)')
-      .run(f.store.encrypt(state));
+    f.state.save(state);
     await f.restart();
     await f.enableCleanupHelper();
     const good = await f.seedGood(),
@@ -1109,10 +1040,8 @@ describe('owned Jellyfin backup retention', () => {
       false,
     );
     expect(
-      (f.savedState().owned_backups as OwnedJellyfinBackup[]).some(
-        (entry) => entry.manifest.name === owned[0]!.manifest.name,
-      ),
-    ).toBe(false);
+      f.savedState().owned_backups.find((entry) => entry.manifest.name === owned[0]!.manifest.name),
+    ).toMatchObject({ absent: true });
     expect((await f.manager.status()).backup_cleanup.owned_backups).toBe(8);
     // One completed-manifest selection, then an independent cleanup presence check.
     expect(f.client.jellyfinBackups).toHaveBeenCalledTimes(2);
@@ -1202,20 +1131,18 @@ describe('owned Jellyfin backup retention', () => {
     expect((await readdir(f.shared)).some((name) => name.startsWith('jellyfin-cleanup-'))).toBe(
       false,
     );
-    await f.enable();
     await f.due();
     vi.setSystemTime(dueTime + JELLYFIN_BACKUP_WAIT_MS);
     await f.tick();
-    const config = (await f.manager.status()).backup_cleanup.config;
-    await expect(
-      f.manager.configureRetention({ enabled: false, keep: 7, expected_revision: config.revision }),
-    ).rejects.toBeInstanceOf(ServiceError);
+    expect((await f.manager.status()).backup_creation?.phase).toBe('uncertain');
+    expect((await readdir(f.shared)).some((name) => name.startsWith('jellyfin-cleanup-'))).toBe(
+      false,
+    );
   });
 });
 
 it('keeps last-good raw archives protected and bounds each cleanup batch to sixteen files', async () => {
-  const f = await fixture(),
-    state = f.savedState();
+  const f = await fixture();
   const owned: OwnedJellyfinBackup[] = Array.from({ length: 30 }, (_, index) => ({
     attempt_id: randomUUID(),
     binding: { url: 'http://jellyfin.test:8096/', server_id: serverId, version: '12.2.0.0' },
@@ -1223,19 +1150,11 @@ it('keeps last-good raw archives protected and bounds each cleanup batch to sixt
     fingerprint: 'b'.repeat(64),
   }));
   owned[1]!.manifest = f.old;
-  state.owned_backups = owned;
   f.client.jellyfinBackups.mockResolvedValue(owned.map((entry) => entry.manifest));
-  f.store.db
-    .prepare('INSERT OR REPLACE INTO destination_catalog_state VALUES(1,?)')
-    .run(f.store.encrypt(state));
+  f.state.save({ ...f.savedState(), owned_backups: owned });
   await f.restart();
   await f.enableCleanupHelper();
-  const config = (await f.manager.status()).backup_cleanup.config;
-  await f.manager.configureRetention({
-    enabled: true,
-    keep: 1,
-    expected_revision: config.revision,
-  });
+  f.world.keep = 1;
   await f.seedGood();
   const name = (await readdir(f.shared)).find((name) =>
     /^jellyfin-cleanup-.*\.request$/.test(name),

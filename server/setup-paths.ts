@@ -1,20 +1,13 @@
+/**
+ * Which folder on Emby is which on Jellyfin (decisions B and E of
+ * docs/rewrite/design/04-architecture.md). Pure: it is handed both folder lists as they were read.
+ */
 import { posix } from 'node:path';
-import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { ServiceError } from './errors.js';
+import type { FolderPair } from './http/answers.js';
 import { nameKey } from './identity.js';
-import { normalizeJellyfinUrl } from './jellyfin-auth.js';
-import { abortable, isObject, type MediaAPI, type MediaKind } from './media.js';
-import { WindowLimiter } from './security.js';
-import type { Service } from './service.js';
-import { SECRET_FIELDS } from './settings.js';
-import type { PathMapping, Settings } from './types.js';
+import { isObject } from './media.js';
 
-interface WorkflowRead {
-  signal: AbortSignal;
-  guard: () => void;
-  fail: (error: unknown) => never;
-  dispose: () => void;
-}
 interface Folder {
   type: string;
   roots: string[];
@@ -27,7 +20,7 @@ const normalize = (path: string) =>
 
 // Never project URLs, network credentials, drive roots or the rest of a virtual
 // folder response (which may include network shares and provider configuration).
-function localRoot(value: unknown, secrets: string[]) {
+function localRoot(value: unknown, secrets: readonly string[]) {
   if (
     typeof value !== 'string' ||
     value.length >= 1024 ||
@@ -47,7 +40,7 @@ function localRoot(value: unknown, secrets: string[]) {
   return normalize(path);
 }
 
-function folders(data: unknown, secrets: string[]) {
+function folders(data: unknown, secrets: readonly string[]) {
   if (!Array.isArray(data) || data.length > 256) throw unavailable();
   const unique = new Map<string, Folder | undefined>();
   const roots: string[] = [];
@@ -93,15 +86,20 @@ function overlaps(a: string, b: string) {
 
 // Only pair uniquely named libraries of compatible type. A multi-root library
 // additionally needs a unique matching final folder on each side, never position.
-export function proposePaths(emby: unknown, jellyfin: unknown, settings: Settings): PathMapping[] {
-  const secrets = SECRET_FIELDS.map((field) => settings[field]).filter(Boolean);
+// A path that contains one of the `secrets` is left out; `known` pairs are not proposed again.
+export function proposePaths(
+  emby: unknown,
+  jellyfin: unknown,
+  secrets: readonly string[],
+  known: readonly FolderPair[],
+): FolderPair[] {
   const left = folders(emby, secrets);
   const right = folders(jellyfin, secrets);
-  const saved = settings.path_mappings.map((row) => ({
+  const saved = known.map((row) => ({
     source: normalize(row.source),
     target: normalize(row.target),
   }));
-  const proposals: PathMapping[] = [];
+  const proposals: FolderPair[] = [];
   for (const [name, from] of left.unique) {
     const to = right.unique.get(name);
     if (!from || !to || (from.type && to.type && from.type !== to.type)) continue;
@@ -125,70 +123,4 @@ export function proposePaths(emby: unknown, jellyfin: unknown, settings: Setting
     }
   }
   return proposals;
-}
-
-const route = '/api/setup/path-mappings';
-export function registerSetupPaths(
-  app: FastifyInstance,
-  service: Service,
-  workflowRequest: (request: FastifyRequest, reply: FastifyReply, timeout: number) => WorkflowRead,
-) {
-  const limiter = new WindowLimiter(20, 60_000);
-  app.addHook('onClose', async () => limiter.clear());
-  app.get(route, async (request, reply) => {
-    if (!limiter.allow(request.ip))
-      return reply.header('Retry-After', '60').code(429).send({
-        detail: 'Wait a minute before comparing the libraries again.',
-      });
-    const read = workflowRequest(request, reply, 10_000);
-    const stop = new AbortController();
-    const signal = AbortSignal.any([read.signal, stop.signal]);
-    const clients: MediaAPI[] = [];
-    try {
-      const settings = service.store.settings();
-      const kinds = ['emby', 'jellyfin'] as const;
-      if (kinds.some((kind) => !settings[`${kind}_url`] || !settings[`${kind}_api_key`]))
-        throw new ServiceError('Connect Emby and Jellyfin before comparing libraries.');
-      const expected = (kind: MediaKind) => {
-        const identity = service.store.serverIdentity(kind);
-        if (service.demo) return 'demo-' + kind;
-        if (!identity || identity.address !== normalizeJellyfinUrl(settings[`${kind}_url`]))
-          throw new ServiceError('Verify both media server connections before comparing folders.');
-        return identity.id;
-      };
-      // Require established IDs. This read-only helper may not bind a legacy
-      // server, change settings, crawl media or follow an upstream location.
-      const pinned = kinds.map(expected);
-      try {
-        read.guard();
-        for (const kind of kinds) clients.push(service.client(settings, kind));
-        const verify = async () => {
-          const info = await Promise.all(
-            clients.map((client) => abortable(client.systemInfo({ signal, retry: false }), signal)),
-          );
-          read.guard();
-          if (kinds.some((kind, i) => expected(kind) !== pinned[i] || info[i]!.Id !== pinned[i]))
-            throw unavailable();
-        };
-        await verify();
-        const [emby, jellyfin] = await Promise.all(
-          clients.map((client) => {
-            if (!client.libraryFolders) throw unavailable();
-            return abortable(client.libraryFolders(signal), signal);
-          }),
-        );
-        await verify();
-        return { proposals: proposePaths(emby, jellyfin, settings) };
-      } catch {
-        // No provider text, response bodies or configuration in the error.
-        throw unavailable();
-      }
-    } catch (error) {
-      return read.fail(error);
-    } finally {
-      stop.abort();
-      for (const client of clients) void client.close().catch(() => {});
-      read.dispose();
-    }
-  });
 }

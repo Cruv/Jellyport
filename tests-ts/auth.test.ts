@@ -1,261 +1,106 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
-import { tmpdir } from 'node:os';
-import { createApp, type JellyportApp } from '../server/main.js';
-import { DemoServers } from '../server/demo.js';
-import { JellyfinAuthError, type JellyfinAuthentication } from '../server/jellyfin-auth.js';
-import type { ClientFactory } from '../server/media.js';
-import { Store } from '../server/store.js';
-
-const SERVER_URL = 'http://jellyfin:8096';
-const SERVER_ID = 'jellyfin-server-id';
-const API_KEY = 'user-owned-service-secret';
-const JELLYFIN_PASSWORD = 'actual-Jellyfin-administrator-password!42';
-const apps = new Set<JellyportApp>();
-const directories = new Set<string>();
-type Browser = { cookie: string; csrf: string };
-type Response = Awaited<ReturnType<JellyportApp['inject']>>;
-
-function fakeAuthentication() {
-  const behavior = {
-    validationError: undefined as JellyfinAuthError | undefined,
-    keyValidationError: undefined as JellyfinAuthError | undefined,
-    keyValidationGate: undefined as ((key: string) => Promise<void>) | undefined,
-    revoked: new Set<string>(),
-    tokens: [] as string[],
-    keys: [] as string[],
-  };
-  const auth = {
-    authenticate: vi.fn<JellyfinAuthentication['authenticate']>(
-      async (_baseUrl, username, password, expectedServerId) => {
-        if (expectedServerId !== undefined && expectedServerId !== SERVER_ID)
-          throw new JellyfinAuthError('The linked Jellyfin server does not match.', 502);
-        if (password !== JELLYFIN_PASSWORD)
-          throw new JellyfinAuthError('Jellyfin rejected the credentials.', 401);
-        if (['member', 'disabled-admin'].includes(username))
-          throw new JellyfinAuthError('An enabled administrator account is required.', 403);
-        const accessToken = `interactive-secret-${behavior.tokens.length + 1}`;
-        behavior.tokens.push(accessToken);
-        return {
-          serverId: SERVER_ID,
-          userId: username === 'second-admin' ? 'second-admin-id' : 'administrator-id',
-          username,
-          accessToken,
-        };
-      },
-    ),
-    validateSession: vi.fn<JellyfinAuthentication['validateSession']>(
-      async (_baseUrl, accessToken, expectedServerId, expectedUserId) => {
-        if (behavior.validationError) throw behavior.validationError;
-        if (behavior.revoked.has(accessToken))
-          throw new JellyfinAuthError('Jellyfin rejected the session.', 401);
-        return {
-          serverId: expectedServerId,
-          userId: expectedUserId,
-          username: expectedUserId === 'second-admin-id' ? 'second-admin' : 'administrator',
-          accessToken,
-        };
-      },
-    ),
-    signOut: vi.fn<JellyfinAuthentication['signOut']>(async (_url, accessToken) => {
-      behavior.revoked.add(accessToken);
-    }),
-    validateApiKey: vi.fn<JellyfinAuthentication['validateApiKey']>(
-      async (_baseUrl, apiKey, expectedServerId) => {
-        if (behavior.keyValidationError) throw behavior.keyValidationError;
-        if (expectedServerId !== undefined && expectedServerId !== SERVER_ID)
-          throw new JellyfinAuthError('The linked Jellyfin server does not match.', 502);
-        if (!behavior.keys.includes(apiKey)) behavior.keys.push(apiKey);
-        await behavior.keyValidationGate?.(apiKey);
-        return {
-          serverId: SERVER_ID,
-          apiKeyName: `Supplied key ${apiKey === API_KEY ? 'one' : 'two'}`,
-        };
-      },
-    ),
-  } satisfies JellyfinAuthentication;
-  return { auth, behavior };
-}
-
-async function fixture(
-  options: {
-    directory?: string;
-    authentication?: ReturnType<typeof fakeAuthentication>;
-    existingServerUrl?: string;
-    legacyPendingCode?: string;
-    legacyPreviousServerId?: string;
-    secureCookie?: boolean;
-  } = {},
-) {
-  const directory = options.directory ?? mkdtempSync(join(tmpdir(), 'jellyport-jellyfin-auth-'));
-  directories.add(directory);
-  const servers = new DemoServers();
-  const mediaCalls: Array<Parameters<ClientFactory>> = [];
-  const clientFactory: ClientFactory = (...args) => {
-    mediaCalls.push(args);
-    const client = servers.factory(...args);
-    if ((args[2] ?? 'jellyfin') === 'jellyfin') {
-      const systemInfo = client.systemInfo.bind(client);
-      client.systemInfo = async () => ({ ...(await systemInfo()), Id: SERVER_ID });
-    }
-    return client;
-  };
-  const authentication = options.authentication ?? fakeAuthentication();
-  if (options.existingServerUrl || options.legacyPendingCode) {
-    const previous = new Store(directory);
-    try {
-      if (options.existingServerUrl)
-        previous.saveSettings({ ...previous.settings(), jellyfin_url: options.existingServerUrl });
-      if (options.legacyPendingCode)
-        previous.db.prepare('INSERT OR REPLACE INTO auth_state VALUES (1,?)').run(
-          previous.encrypt({
-            kind: 'pending',
-            generation: 'existing-generation',
-            setupCode: options.legacyPendingCode,
-            ...(options.legacyPreviousServerId
-              ? { previousServerId: options.legacyPreviousServerId }
-              : {}),
-          }),
-        );
-    } finally {
-      previous.close();
-    }
-  }
-  const app = await createApp({
-    demo: false,
-    dataDir: directory,
-    authClient: authentication.auth,
-    clientFactory,
-    secureCookie: options.secureCookie,
-  });
-  apps.add(app);
-  return { app, directory, servers, mediaCalls, ...authentication };
-}
-type Fixture = Awaited<ReturnType<typeof fixture>>;
+import { get } from 'node:http';
+import { connect as openSocket, type AddressInfo } from 'node:net';
+import type { FastifyRequest } from 'fastify';
+import type { SettingValues } from '../server/contracts.js';
+import { JellyfinAuthError } from '../server/jellyfin-auth.js';
+import { refuse } from '../server/refuse.js';
+import {
+  account,
+  API_KEY,
+  PASSWORD,
+  PRIVATE,
+  SERVER_ID,
+  SERVER_URL,
+  barrier,
+  closeAll,
+  complete,
+  connect,
+  expectRefusal,
+  fixture,
+  headers,
+  post,
+  settings,
+  signIn,
+  signedIn,
+  visit,
+  type Browser,
+} from './fixtures/web-guard.js';
 
 afterEach(async () => {
   vi.restoreAllMocks();
-  vi.unstubAllEnvs();
-  for (const app of apps) await app.close();
-  apps.clear();
-  for (const directory of directories) rmSync(directory, { recursive: true, force: true });
-  directories.clear();
+  vi.useRealTimers();
+  await closeAll();
 });
 
-function browser(response: Response, nested = false): Browser {
-  const body = nested ? response.json().session : response.json();
-  const cookie =
-    response.cookies.find((value) => value.name === 'jellyport_setup_session' && value.value) ??
-    response.cookies.find((value) => value.name === 'jellyport_session' && value.value);
-  expect(cookie).toBeDefined();
-  return { cookie: `${cookie!.name}=${cookie!.value}`, csrf: body.csrf_token as string };
-}
-function headers(value: Browser) {
-  return { cookie: value.cookie, 'x-csrf-token': value.csrf };
-}
+const CHANGED = { seen: null, account: null, is_on: null };
+const JELLYFIN = { server: 'jellyfin' };
+const replaceKey = (app: Awaited<ReturnType<typeof fixture>>['app'], browser: object) =>
+  app.inject({
+    method: 'PUT',
+    url: '/api/settings/jellyfin',
+    headers: { ...browser },
+    payload: { key: 'replacement-secret' },
+  });
 
-function barrier() {
-  let release!: () => void;
-  let entered!: () => void;
-  const waiting = new Promise<void>((resolve) => {
-    release = resolve;
+/** Sends a change over a real socket and holds back the last byte of its body. */
+async function heldBack(
+  app: Awaited<ReturnType<typeof fixture>>['app'],
+  browser: Browser,
+  { url = '/api/people/1/login/show', host = 'localhost', body = '{}' } = {},
+) {
+  await app.listen({ host: '127.0.0.1', port: 0 });
+  // The checks that need no outside answer are over one turn after the head has arrived.
+  const arrived = new Promise<void>((resolve) =>
+    app.server.once('request', () => setImmediate(resolve)),
+  );
+  const socket = openSocket((app.server.address() as AddressInfo).port, '127.0.0.1');
+  let text = '';
+  socket.setEncoding('utf8');
+  socket.on('data', (data) => (text += data));
+  const answer = new Promise<string>((resolve, reject) => {
+    socket.on('error', reject);
+    socket.on('close', () => resolve(text));
   });
-  const started = new Promise<void>((resolve) => {
-    entered = resolve;
-  });
-  return {
-    started,
-    release,
-    wait: async () => {
-      entered();
-      await waiting;
-    },
+  const head = [
+    `POST ${url} HTTP/1.1`,
+    `Host: ${host}`,
+    'Connection: close',
+    `Cookie: ${browser.cookie}`,
+    `X-CSRF-Token: ${browser['x-csrf-token']}`,
+    'Content-Type: application/json',
+    `Content-Length: ${body.length}`,
+  ];
+  socket.write(`${head.join('\r\n')}\r\n\r\n${body.slice(0, -1)}`);
+  await arrived;
+  return async () => {
+    socket.write(body.slice(-1));
+    return answer;
   };
 }
-async function anonymous(app: JellyportApp): Promise<Browser> {
-  const response = await app.inject('/api/session');
-  expect(response.statusCode).toBe(200);
-  return browser(response);
-}
-async function connect(value: Fixture, current?: Browser) {
-  const initial = current ?? (await anonymous(value.app));
-  const response = await value.app.inject({
-    method: 'POST',
-    url: '/api/setup/connect',
-    headers: headers(initial),
-    payload: {
-      jellyfin_url: `${SERVER_URL}/`,
-      api_key: API_KEY,
-    },
-  });
-  expect(response.statusCode).toBe(200);
-  return { initial, response, current: browser(response, true) };
-}
-async function complete(value: Fixture, current: Browser) {
-  return value.app.inject({
-    method: 'POST',
-    url: '/api/setup/complete',
-    headers: headers(current),
-    payload: { template_user_id: 'template', jellyfin_public_url: 'https://watch.example.test/' },
-  });
-}
-async function configured(options: Parameters<typeof fixture>[0] = {}) {
-  const value = await fixture(options);
-  const connected = await connect(value);
-  const response = await complete(value, connected.current);
-  expect(response.statusCode).toBe(200);
-  expect(response.json().authenticated).toBe(false);
-  const signedIn = await signIn(value);
-  return { ...value, current: signedIn.current, setupBrowser: connected.current };
-}
-async function signIn(value: Fixture, username = 'administrator') {
-  const initial = await anonymous(value.app);
-  const response = await value.app.inject({
-    method: 'POST',
-    url: '/api/login',
-    headers: headers(initial),
-    payload: { username, password: JELLYFIN_PASSWORD },
-  });
-  expect(response.statusCode).toBe(200);
-  return { current: browser(response), response };
-}
 
-describe('first-time Jellyfin API-key setup', () => {
-  it('completes local setup with Secure administrator cookies enabled, then requires a fresh sign-in', async () => {
+describe('first setup', () => {
+  it('completes from a local address with secure cookies switched on, then needs a sign-in', async () => {
     const value = await fixture({ secureCookie: true });
     const initial = await value.app.inject('/api/session');
-    expect(initial.statusCode).toBe(200);
-    expect(initial.json()).toMatchObject({
-      authenticated: false,
-      setup_required: true,
-      secure_cookie: true,
+    expect(initial.json()).toEqual({
+      signed_in: false,
+      token: expect.any(String),
+      demo: false,
+      setup: 'needed',
+      carried: null,
+      build_revision: null,
     });
-    const bootstrap = initial.cookies.find((cookie) => cookie.name === 'jellyport_setup_session');
-    expect(bootstrap).toMatchObject({ path: '/api', httpOnly: true, sameSite: 'Strict' });
-    expect(bootstrap?.secure).not.toBe(true);
-    expect(initial.body).not.toContain(bootstrap!.value);
-    const connected = await connect(value, browser(initial));
-    expect(connected.current.cookie).not.toBe(browser(initial).cookie);
-    const rotated = connected.response.cookies.find(
-      (cookie) => cookie.name === 'jellyport_setup_session' && cookie.value,
-    );
-    expect(rotated).toMatchObject({ path: '/api', httpOnly: true, sameSite: 'Strict' });
-    expect(rotated?.secure).not.toBe(true);
-    expect(connected.response.body).not.toContain(rotated!.value);
-    expect(
-      (await value.app.inject({ url: '/api/setup', headers: headers(connected.current) }))
-        .statusCode,
-    ).toBe(200);
+    const first = initial.cookies.find((cookie) => cookie.name === 'jellyport_setup_session')!;
+    expect(first).toMatchObject({ path: '/api', httpOnly: true, sameSite: 'Strict' });
+    expect(first.secure).not.toBe(true);
+    expect(initial.body).not.toContain(first.value);
 
+    const connected = await connect(value, headers(initial));
+    expect(connected.current.cookie).not.toBe(connected.initial.cookie);
     const completed = await complete(value, connected.current);
     expect(completed.statusCode).toBe(200);
-    expect(completed.json()).toMatchObject({
-      authenticated: false,
-      setup_required: false,
-      setup_connected: false,
-      secure_cookie: true,
-    });
+    expect(completed.json()).toMatchObject({ signed_in: false, setup: 'done' });
     expect(completed.cookies).toContainEqual(
       expect.objectContaining({ name: 'jellyport_setup_session', value: '', path: '/api' }),
     );
@@ -266,321 +111,242 @@ describe('first-time Jellyfin API-key setup', () => {
       path: '/',
     });
     expect(value.auth.authenticate).not.toHaveBeenCalled();
-    expect(value.auth.signOut).not.toHaveBeenCalled();
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe(API_KEY);
-    for (const secret of [API_KEY, JELLYFIN_PASSWORD]) expect(completed.body).not.toContain(secret);
+    expect(value.onPaired).toHaveBeenCalledTimes(1);
 
-    const signedIn = await signIn(value);
-    expect(signedIn.response.json()).toMatchObject({ authenticated: true, secure_cookie: true });
+    const { response, current } = await signIn(value);
+    expect(response.json()).toMatchObject({ signed_in: true, setup: 'done' });
     expect(
-      signedIn.response.cookies.find(
-        (cookie) => cookie.name === 'jellyport_session' && cookie.value,
-      ),
+      response.cookies.find((cookie) => cookie.name === 'jellyport_session' && cookie.value),
     ).toMatchObject({ secure: true, httpOnly: true, sameSite: 'Strict', path: '/' });
-    expect(
-      signedIn.response.cookies.some(
-        (cookie) => cookie.name === 'jellyport_setup_session' && cookie.value,
-      ),
-    ).toBe(false);
-    const loggedOut = await value.app.inject({
-      method: 'POST',
-      url: '/api/logout',
-      headers: headers(signedIn.current),
-    });
+    const loggedOut = await post(value.app, '/api/logout', current);
     expect(loggedOut.statusCode).toBe(200);
-    expect(loggedOut.cookies).toContainEqual(
-      expect.objectContaining({ name: 'jellyport_setup_session', value: '', path: '/api' }),
-    );
-    for (const cookie of loggedOut.cookies.filter((cookie) => cookie.name === 'jellyport_session'))
+    for (const cookie of loggedOut.cookies.filter((item) => item.name === 'jellyport_session'))
       expect(cookie.secure).toBe(true);
     expect(value.auth.signOut).toHaveBeenCalledWith(SERVER_URL, value.behavior.tokens[0]);
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe(API_KEY);
+    expect(value.store.setting('jellyfin').key).toBe(API_KEY);
   });
 
-  it('does not accept a setup session in the normal cookie namespace or as an administrator session', async () => {
+  it('does not take a setup session in the other cookie or as an administrator', async () => {
     const value = await fixture({ secureCookie: true });
-    const connected = await connect(value);
-    const setupId = connected.current.cookie.split('=')[1]!;
-    const copied = { ...connected.current, cookie: `jellyport_session=${setupId}` };
-    expect(
-      (await value.app.inject({ url: '/api/setup', headers: headers(copied) })).statusCode,
-    ).toBe(403);
-    expect((await complete(value, copied)).statusCode).toBe(403);
-    expect(
-      (await value.app.inject({ url: '/api/settings', headers: headers(connected.current) }))
-        .statusCode,
-    ).toBe(401);
-    expect((await complete(value, connected.current)).statusCode).toBe(200);
-    const signedIn = await signIn(value);
-    const administratorId = signedIn.current.cookie.split('=')[1]!;
-    for (const stale of [
-      connected.current,
-      copied,
-      { ...signedIn.current, cookie: `jellyport_setup_session=${administratorId}` },
-    ]) {
-      expect(
-        (await value.app.inject({ url: '/api/settings', headers: headers(stale) })).statusCode,
-      ).toBe(401);
-      const session = await value.app.inject({ url: '/api/session', headers: headers(stale) });
-      expect(session.json()).toMatchObject({
-        authenticated: false,
-        setup_required: false,
-        setup_connected: false,
-      });
-      expect(session.body).not.toContain(API_KEY);
-    }
-    expect(
-      (await value.app.inject({ url: '/api/settings', headers: headers(signedIn.current) }))
-        .statusCode,
-    ).toBe(200);
-  });
-
-  it('clears local setup credentials on logout without changing the supplied Jellyfin API key', async () => {
-    const value = await fixture({ secureCookie: true });
-    const connected = await connect(value);
-    const loggedOut = await value.app.inject({
-      method: 'POST',
-      url: '/api/logout',
-      headers: headers(connected.current),
-    });
-    expect(loggedOut.statusCode).toBe(200);
-    expect(loggedOut.json()).toMatchObject({
-      authenticated: false,
-      setup_required: true,
-      setup_connected: false,
-      secure_cookie: true,
-    });
-    // A still-unpaired installation replaces the cleared bootstrap cookie with a fresh,
-    // disconnected session. The cookie serializer keeps the replacement for this path.
-    const replacement = loggedOut.cookies.find(
-      (cookie) => cookie.name === 'jellyport_setup_session',
-    );
-    expect(replacement).toMatchObject({ path: '/api', httpOnly: true, sameSite: 'Strict' });
-    expect(replacement?.secure).not.toBe(true);
-    expect(browser(loggedOut).cookie).not.toBe(connected.current.cookie);
-    expect(
-      (await value.app.inject({ url: '/api/setup', headers: headers(browser(loggedOut)) }))
-        .statusCode,
-    ).toBe(403);
-    expect(loggedOut.cookies).toContainEqual(
-      expect.objectContaining({ name: 'jellyport_session', value: '', path: '/', secure: true }),
-    );
-    expect((await complete(value, connected.current)).statusCode).toBe(403);
-    expect(value.auth.signOut).not.toHaveBeenCalled();
-    expect(value.app.jellyport.store.authState()?.kind).toBe('pending');
-  });
-
-  it('offers direct setup while protecting private settings and rejects obsolete credentials', async () => {
-    const value = await fixture();
-    const initial = await anonymous(value.app);
-    const view = (
-      await value.app.inject({ url: '/api/session', headers: headers(initial) })
-    ).json();
-    expect(view).toMatchObject({
-      authenticated: false,
-      setup_required: true,
-      setup_connected: false,
-    });
-    expect(view).not.toHaveProperty('setup_protection');
-    expect(view).not.toHaveProperty('setup_code');
-    expect(value.app.jellyport.store.authState()).not.toHaveProperty('setupCode');
-    expect((await value.app.inject('/api/settings')).statusCode).toBe(401);
-    expect(
-      (await value.app.inject({ url: '/api/setup', headers: headers(initial) })).statusCode,
-    ).toBe(403);
-    const response = await value.app.inject({
-      method: 'POST',
-      url: '/api/setup/connect',
-      headers: headers(initial),
-      payload: {
-        jellyfin_url: SERVER_URL,
-        username: 'administrator',
-        password: JELLYFIN_PASSWORD,
-        api_key: API_KEY,
-      },
-    });
-    expect(response.statusCode).toBe(422);
-    expect(value.auth.authenticate).not.toHaveBeenCalled();
-    expect(value.auth.validateApiKey).not.toHaveBeenCalled();
-    expect(value.mediaCalls).toEqual([]);
-  });
-
-  it('protects setup, login, and completion against CSRF, including encoded route aliases', async () => {
-    const value = await fixture();
-    const initial = await anonymous(value.app);
-    for (const url of [
-      '/api/setup/connect',
-      '/%61pi/setup/connect',
-      '/api/setup/complete',
-      '/%61pi/setup/complete',
-      '/api/login',
-      '/%61pi/login',
-    ]) {
-      const response = await value.app.inject({
-        method: 'POST',
-        url,
-        headers: { cookie: initial.cookie },
-        payload: {},
-      });
-      expect(response.statusCode).toBe(403);
-    }
-    expect(value.auth.authenticate).not.toHaveBeenCalled();
-    expect(value.auth.validateApiKey).not.toHaveBeenCalled();
-  });
-
-  it('rotates the setup cookie, lists only enabled ordinary templates, and resumes without exposing the key', async () => {
-    const value = await fixture();
-    value.servers.users.jellyfin.push(
-      {
-        Id: 'admin-template',
-        Name: 'Administrator',
-        Policy: { IsAdministrator: true, IsDisabled: false },
-      },
-      {
-        Id: 'disabled-template',
-        Name: 'Disabled',
-        Policy: { IsAdministrator: false, IsDisabled: true },
-      },
-      { Id: 'unverified-template', Name: 'Unverified', Policy: {} },
-    );
-    const result = await connect(value);
-    expect(result.current.cookie).not.toBe(result.initial.cookie);
-    expect(result.current.csrf).not.toBe(result.initial.csrf);
-    expect(result.response.json().session).toMatchObject({
-      authenticated: false,
-      setup_required: true,
-      setup_connected: true,
-    });
-    expect(result.response.json().templates.map((item: { Id: string }) => item.Id)).toEqual([
-      'template',
-      'j-river',
-    ]);
-    expect(value.auth.validateApiKey).toHaveBeenCalledWith(SERVER_URL, API_KEY, undefined);
-    expect(value.auth.authenticate).not.toHaveBeenCalled();
-    expect(
-      (await value.app.inject({ url: '/api/settings', headers: headers(result.current) }))
-        .statusCode,
-    ).toBe(401);
-    const resumed = await value.app.inject({ url: '/api/setup', headers: headers(result.current) });
-    expect(resumed.statusCode).toBe(200);
-    expect(resumed.json().session.setup_connected).toBe(true);
-    expect(value.auth.validateApiKey).toHaveBeenLastCalledWith(SERVER_URL, API_KEY, SERVER_ID);
-    expect(result.response.body + resumed.body).not.toContain(API_KEY);
-    expect((await complete(value, result.initial)).statusCode).toBe(403);
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe('');
-  });
-
-  it('refuses a supplied key rejected by Jellyfin', async () => {
-    const status = 400;
-    const value = await fixture();
-    value.behavior.keyValidationError = new JellyfinAuthError(
-      'Jellyfin rejected the API key.',
-      status,
-    );
-    const initial = await anonymous(value.app);
-    const response = await value.app.inject({
-      method: 'POST',
-      url: '/api/setup/connect',
-      headers: headers(initial),
-      payload: { jellyfin_url: SERVER_URL, api_key: API_KEY },
-    });
-    expect(response.statusCode).toBe(status);
-    expect(value.app.jellyport.store.authState()?.kind).toBe('pending');
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe('');
-    expect(value.auth.authenticate).not.toHaveBeenCalled();
-    expect(value.auth.signOut).not.toHaveBeenCalled();
-    expect(value.mediaCalls).toEqual([]);
-  });
-
-  it('validates the selected template and public URL before saving the supplied key', async () => {
-    const value = await fixture();
-    value.servers.users.jellyfin.push({
-      Id: 'administrator',
-      Name: 'Admin',
-      Policy: { IsAdministrator: true, IsDisabled: false },
-    });
     const { current } = await connect(value);
-    for (const payload of [
-      { template_user_id: 'administrator', jellyfin_public_url: '' },
-      { template_user_id: 'template', jellyfin_public_url: 'javascript:alert(1)' },
-    ]) {
-      const response = await value.app.inject({
-        method: 'POST',
-        url: '/api/setup/complete',
-        headers: headers(current),
-        payload,
-      });
-      expect(response.statusCode).toBe(400);
+    const copied = { ...current, cookie: `jellyport_session=${current.cookie.split('=')[1]}` };
+    expectRefusal(await complete(value, copied), 403, 'cross_site');
+    expectRefusal(await settings(value.app, current), 401, 'signed_out');
+    expect((await complete(value, current)).statusCode).toBe(200);
+    const administrator = (await signIn(value)).current;
+    const swapped = {
+      ...administrator,
+      cookie: `jellyport_setup_session=${administrator.cookie.split('=')[1]}`,
+    };
+    for (const stale of [current, copied, swapped]) {
+      expectRefusal(await settings(value.app, stale), 401, 'signed_out');
+      const session = await value.app.inject({ url: '/api/session', headers: stale });
+      expect(session.json()).toMatchObject({ signed_in: false, setup: 'done' });
     }
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe('');
-    expect(value.app.jellyport.store.authState()?.kind).toBe('pending');
-    expect(value.auth.signOut).not.toHaveBeenCalled();
+    expect((await settings(value.app, administrator)).statusCode).toBe(200);
   });
 
-  it('commits the encrypted server binding and supplied key, then requires an administrator sign-in', async () => {
+  it('forgets the connection on logout and leaves the key alone', async () => {
+    const value = await fixture({ secureCookie: true });
+    const { current } = await connect(value);
+    const loggedOut = await post(value.app, '/api/logout', current);
+    expect(loggedOut.json()).toMatchObject({ signed_in: false, setup: 'needed' });
+    expect(headers(loggedOut).cookie).not.toBe(current.cookie);
+    expectRefusal(await complete(value, headers(loggedOut)), 403, 'setup_needed');
+    expectRefusal(await complete(value, current), 403, 'cross_site');
+    expect(value.auth.signOut).not.toHaveBeenCalled();
+    expect(value.store.setting('signin').state).toBe('pending');
+  });
+
+  it('refuses an unknown, missing or wrongly typed field before anything is asked', async () => {
+    const value = await fixture();
+    const browser = await visit(value.app);
+    for (const payload of [
+      { url: SERVER_URL, key: API_KEY, name: 'administrator', password: PASSWORD },
+      { url: SERVER_URL },
+      { url: SERVER_URL, key: 12 },
+      { url: SERVER_URL, key: '' },
+      { url: 'javascript:alert(1)', key: API_KEY },
+      { url: 'http://name:word@jellyfin.test', key: API_KEY },
+      [],
+    ])
+      expectRefusal(
+        await post(value.app, '/api/setup/connect', browser, payload),
+        400,
+        'bad_request',
+      );
+    expect(value.auth.validateApiKey).not.toHaveBeenCalled();
+    expect(value.media.asked).toBe(0);
+  });
+
+  it('needs the request token for every open change, in every spelling of the path', async () => {
+    const value = await fixture();
+    const { cookie } = await visit(value.app);
+    for (const path of ['setup/connect', 'setup/complete', 'login', 'logout'])
+      for (const url of [`/api/${path}`, `/%61pi/${path}`])
+        expectRefusal(await post(value.app, url, { cookie }, {}), 403, 'cross_site');
+    expect(value.auth.authenticate).not.toHaveBeenCalled();
+    expect(value.auth.validateApiKey).not.toHaveBeenCalled();
+  });
+
+  it('offers only accounts that can be the template, and goes on after a reload', async () => {
+    const value = await fixture();
+    value.accounts.push(account('admin', 'Administrator', false));
+    const { initial, current, response } = await connect(value);
+    expect(current['x-csrf-token']).not.toBe(initial['x-csrf-token']);
+    const templates = [
+      { id: 'template', name: 'Invented template' },
+      { id: 'river', name: 'Invented member' },
+    ];
+    expect(response.json()).toEqual({
+      session: {
+        signed_in: false,
+        token: current['x-csrf-token'],
+        demo: false,
+        setup: 'connected',
+        carried: null,
+        build_revision: null,
+      },
+      url: SERVER_URL,
+      templates,
+    });
+    expect(value.auth.validateApiKey).toHaveBeenCalledWith(SERVER_URL, API_KEY, undefined);
+    const resumed = await value.app.inject({ url: '/api/setup', headers: current });
+    expect(resumed.json()).toEqual(response.json());
+    expect(value.auth.validateApiKey).toHaveBeenLastCalledWith(SERVER_URL, API_KEY, SERVER_ID);
+    // No secret in the setup answer.
+    expect(response.body + resumed.body).not.toContain(API_KEY);
+    expectRefusal(await complete(value, initial), 403, 'cross_site');
+    expect(value.store.setting('jellyfin').key).toBeNull();
+  });
+
+  it.each([400, 401, 403])('answers media_refused for a key refused with %i', async (status) => {
+    const value = await fixture();
+    value.behavior.keyValidationError = new JellyfinAuthError('Refused key.', status);
+    const browser = await visit(value.app);
+    const response = await post(value.app, '/api/setup/connect', browser, {
+      url: SERVER_URL,
+      key: API_KEY,
+    });
+    expectRefusal(response, 502, 'media_refused', JELLYFIN);
+    expect(value.store.setting('signin').state).toBe('pending');
+    expect(value.media.asked).toBe(0);
+  });
+
+  it.each([
+    [refuse('media_refused', { server: 'jellyfin' }), 502],
+    [refuse('media_offline', { server: 'jellyfin' }), 502],
+    [refuse('wrong_server', { server: 'jellyfin' }), 409],
+  ])('passes on why the account list could not be read: $code', async (refusal, status) => {
+    const value = await fixture();
+    value.media.refusal = refusal;
+    const response = await post(value.app, '/api/setup/connect', await visit(value.app), {
+      url: SERVER_URL,
+      key: API_KEY,
+    });
+    expectRefusal(response, status, refusal.code, JELLYFIN);
+    expect(response.cookies).toEqual([]);
+  });
+
+  it('takes no account list of another server than the one that took the key', async () => {
+    const value = await fixture();
+    value.media.server_id = 'other-server';
+    const response = await post(value.app, '/api/setup/connect', await visit(value.app), {
+      url: SERVER_URL,
+      key: API_KEY,
+    });
+    expectRefusal(response, 409, 'wrong_server', JELLYFIN);
+  });
+
+  it('checks the template and the public address before it saves', async () => {
+    const value = await fixture();
+    value.accounts.push(account('admin', 'Administrator', false));
+    const { current } = await connect(value);
+    for (const template_id of ['admin', 'gone'])
+      expectRefusal(
+        await post(value.app, '/api/setup/complete', current, { template_id, public_url: null }),
+        409,
+        'template_unusable',
+      );
+    expectRefusal(
+      await post(value.app, '/api/setup/complete', current, {
+        template_id: 'template',
+        public_url: 'javascript:alert(1)',
+      }),
+      400,
+      'bad_request',
+    );
+    expect(value.store.setting('jellyfin').key).toBeNull();
+    expect(value.store.setting('signin').state).toBe('pending');
+    expect(value.store.history).toEqual([]);
+  });
+
+  it('saves the server, the key and two history lines in one commit', async () => {
     const value = await fixture();
     const pending = await connect(value);
     const response = await complete(value, pending.current);
-    expect(response.statusCode).toBe(200);
-    const current = browser(response);
-    expect(current.cookie).not.toBe(pending.current.cookie);
-    expect(current.csrf).not.toBe(pending.current.csrf);
-    expect(response.json()).toMatchObject({
-      authenticated: false,
-      setup_required: false,
-      setup_connected: false,
+    expect(headers(response).cookie).not.toBe(pending.current.cookie);
+    expect(value.store.setting('signin')).toEqual({ state: 'configured' });
+    expect(value.store.setting('jellyfin')).toEqual({
+      state: 'connected',
+      url: SERVER_URL,
+      key: API_KEY,
+      server_id: SERVER_ID,
+      key_name: 'Invented key name',
+      public_url: 'https://watch.example.test',
+      template_id: 'template',
     });
-    expect(response.json().user).toBeUndefined();
-    expect(value.auth.authenticate).not.toHaveBeenCalled();
-    expect(value.app.jellyport.store.authState()).toMatchObject({
-      kind: 'configured',
-      serverUrl: SERVER_URL,
-      serverId: SERVER_ID,
-      apiKeyName: 'Supplied key one',
-    });
-    expect(value.app.jellyport.store.settings()).toMatchObject({
-      jellyfin_url: SERVER_URL,
-      jellyfin_api_key: API_KEY,
-      template_user_id: 'template',
-      jellyfin_public_url: 'https://watch.example.test',
-    });
-    expect(
-      (await value.app.inject({ url: '/api/settings', headers: headers(current) })).statusCode,
-    ).toBe(401);
-    expect(
-      (await value.app.inject({ url: '/api/settings', headers: headers(pending.current) }))
-        .statusCode,
-    ).toBe(401);
-    expect((await complete(value, pending.current)).statusCode).toBe(403);
-    const stored = Buffer.concat(
-      readdirSync(value.directory)
-        .filter((file) => file.startsWith('jellyport.db'))
-        .map((file) => readFileSync(join(value.directory, file))),
+    expect(value.store.history).toEqual(
+      ['signin', 'jellyfin'].map((setting) => ({
+        person_id: null,
+        code: 'settings_saved',
+        facts: { setting },
+      })),
     );
-    for (const secret of [JELLYFIN_PASSWORD, SERVER_URL, API_KEY]) {
-      expect(stored.includes(Buffer.from(secret))).toBe(false);
-      expect(response.body).not.toContain(secret);
-    }
+    expect(response.body).not.toContain(API_KEY);
+    for (const browser of [headers(response), pending.current])
+      expectRefusal(await settings(value.app, browser), 401, 'signed_out');
+    expectRefusal(await complete(value, pending.current), 403, 'cross_site');
+    // Setup is closed now, and says nothing about the server.
+    const visitor = headers(response);
+    expectRefusal(
+      await value.app.inject({ url: '/api/setup', headers: visitor }),
+      409,
+      'changed',
+      CHANGED,
+    );
+    expectRefusal(await complete(value, visitor), 409, 'changed', CHANGED);
     expect(value.auth.signOut).not.toHaveBeenCalled();
-    expect((await signIn(value)).response.json().authenticated).toBe(true);
   });
 
-  it('leaves the wizard resumable if supplied-key validation temporarily fails', async () => {
+  it('works without a template, and null keeps what was carried', async () => {
+    const value = await fixture({
+      jellyfin: { url: SERVER_URL, public_url: 'https://carried.example.test' },
+    });
+    const { current } = await connect(value);
+    const response = await post(value.app, '/api/setup/complete', current, {
+      template_id: null,
+      public_url: null,
+    });
+    expect(response.statusCode).toBe(200);
+    expect(value.store.setting('jellyfin')).toMatchObject({
+      state: 'connected',
+      template_id: null,
+      public_url: 'https://carried.example.test',
+    });
+  });
+
+  it('can be finished after Jellyfin was away for a moment', async () => {
     const value = await fixture();
     const { current } = await connect(value);
-    value.behavior.keyValidationError = new JellyfinAuthError(
-      'Jellyfin is temporarily unavailable.',
-      502,
-    );
-    expect((await complete(value, current)).statusCode).toBe(502);
-    expect(value.app.jellyport.store.authState()?.kind).toBe('pending');
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe('');
-    expect(value.auth.signOut).not.toHaveBeenCalled();
+    value.behavior.keyValidationError = new JellyfinAuthError('Away.', 502);
+    expectRefusal(await complete(value, current), 502, 'media_offline', JELLYFIN);
+    expect(value.store.setting('jellyfin').key).toBeNull();
     value.behavior.keyValidationError = undefined;
     expect((await complete(value, current)).statusCode).toBe(200);
   });
 
-  it('allows only one concurrent setup completion without revoking user-owned keys', async () => {
+  it('lets only one of two browsers finish', async () => {
     const value = await fixture();
     const first = await connect(value);
     const second = await connect(value);
@@ -594,680 +360,182 @@ describe('first-time Jellyfin API-key setup', () => {
       complete(value, first.current),
       complete(value, second.current),
     ]);
-    expect(responses.map((response) => response.statusCode).sort()).toEqual([200, 403]);
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe(API_KEY);
-    expect(value.auth.signOut).not.toHaveBeenCalled();
+    expect(responses.map((response) => response.statusCode).sort()).toEqual([200, 409]);
+    expect(value.store.history).toHaveLength(2);
+    expect(value.onPaired).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['short', 'replace-with-a-long-random-password', 'previous-Jellyport-password!42'])(
-    'ignores the obsolete local admin environment password: %s',
-    async (legacyPassword) => {
-      vi.stubEnv('JELLYPORT_ADMIN_PASSWORD', legacyPassword);
-      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-      const value = await fixture();
-      const initial = await anonymous(value.app);
-      expect(
-        (await value.app.inject({ url: '/api/session', headers: headers(initial) })).json()
-          .setup_required,
-      ).toBe(true);
-      const connected = await connect(value, initial);
-      const response = await complete(value, connected.current);
-      expect(response.statusCode).toBe(200);
-      const current = browser(response);
-      expect(
-        (
-          await value.app.inject({
-            method: 'POST',
-            url: '/api/login',
-            headers: headers(current),
-            payload: { username: 'administrator', password: legacyPassword },
-          })
-        ).statusCode,
-      ).toBe(401);
-      expect(
-        (
-          await value.app.inject({
-            method: 'POST',
-            url: '/api/login',
-            headers: headers(current),
-            payload: { username: 'administrator', password: JELLYFIN_PASSWORD },
-          })
-        ).statusCode,
-      ).toBe(200);
-      expect(log.mock.calls.flat().join(' ')).not.toContain(legacyPassword);
-    },
-  );
-
-  it('pins an existing installation to its saved URL before transmitting any key', async () => {
-    const value = await fixture({ existingServerUrl: `${SERVER_URL}/` });
-    const initial = await anonymous(value.app);
-    expect(
-      (await value.app.inject({ url: '/api/session', headers: headers(initial) })).json()
-        .setup_server_url,
-    ).toBe(SERVER_URL);
-    const response = await value.app.inject({
-      method: 'POST',
-      url: '/api/setup/connect',
-      headers: headers(initial),
-      payload: { jellyfin_url: 'https://different-server.test', api_key: API_KEY },
+  it('offers the carried address and sends no key to another one', async () => {
+    const value = await fixture({ jellyfin: { url: SERVER_URL } });
+    const browser = await visit(value.app);
+    const offered = await value.app.inject({ url: '/api/setup', headers: browser });
+    expect(offered.json()).toMatchObject({
+      session: { setup: 'needed' },
+      url: SERVER_URL,
+      templates: [],
     });
-    expect([400, 403]).toContain(response.statusCode);
+    const other = await post(value.app, '/api/setup/connect', browser, {
+      url: 'https://other.example.test',
+      key: API_KEY,
+    });
+    expectRefusal(other, 409, 'wrong_server', JELLYFIN);
     expect(value.auth.validateApiKey).not.toHaveBeenCalled();
-    expect(value.mediaCalls).toEqual([]);
-    expect((await complete(value, (await connect(value, initial)).current)).statusCode).toBe(200);
+    expect((await complete(value, (await connect(value, browser)).current)).statusCode).toBe(200);
   });
 
-  it.each([undefined, SERVER_ID])(
-    'migrates pending bootstrap state without its obsolete code; existing pin: %s',
-    async (previousServerId) => {
-      const legacyCode = 'obsolete-persisted-setup-code';
-      const value = await fixture({
-        existingServerUrl: SERVER_URL,
-        legacyPendingCode: legacyCode,
-        legacyPreviousServerId: previousServerId,
-      });
-      expect(value.app.jellyport.store.authState()).toMatchObject({
-        kind: 'pending',
-        generation: 'existing-generation',
-        serverUrl: SERVER_URL,
-      });
-      expect(value.app.jellyport.store.authState()).not.toHaveProperty('setupCode');
-      expect(value.app.jellyport.store.authState()).toMatchObject(
-        previousServerId ? { previousServerId } : {},
-      );
-      const result = await connect(value);
-      expect(value.auth.validateApiKey).toHaveBeenLastCalledWith(
-        SERVER_URL,
-        API_KEY,
-        previousServerId,
-      );
-      expect(result.response.body).not.toContain(legacyCode);
-      expect((await complete(value, result.current)).statusCode).toBe(200);
-    },
-  );
-
-  it('rejects completion after logout without saving or revoking the supplied key', async () => {
+  it('saves nothing when the browser signs out while setup is being finished', async () => {
     const value = await fixture();
     const { current } = await connect(value);
     const pending = barrier();
     value.behavior.keyValidationGate = () => pending.wait();
     const finishing = complete(value, current);
     await pending.started;
-    expect(
-      (await value.app.inject({ method: 'POST', url: '/api/logout', headers: headers(current) }))
-        .statusCode,
-    ).toBe(200);
+    expect((await post(value.app, '/api/logout', current)).statusCode).toBe(200);
     pending.release();
-    expect((await finishing).statusCode).toBe(403);
-    expect(value.app.jellyport.store.authState()?.kind).toBe('pending');
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe('');
-    expect(value.auth.signOut).not.toHaveBeenCalled();
-    expect(
-      (await value.app.inject({ url: '/api/settings', headers: headers(current) })).statusCode,
-    ).toBe(401);
+    expectRefusal(await finishing, 401, 'signed_out');
+    expect(value.store.setting('signin').state).toBe('pending');
+    expect(value.store.setting('jellyfin').key).toBeNull();
+    expect(value.store.history).toEqual([]);
   });
 
-  it('does not restore a setup connection when key validation finishes after logout', async () => {
+  it('does not bring a connection back when the browser signed out meanwhile', async () => {
     const value = await fixture();
-    const initial = await anonymous(value.app);
+    const browser = await visit(value.app);
     const pending = barrier();
     value.behavior.keyValidationGate = () => pending.wait();
-    const connecting = value.app.inject({
-      method: 'POST',
-      url: '/api/setup/connect',
-      headers: headers(initial),
-      payload: { jellyfin_url: SERVER_URL, api_key: API_KEY },
+    const connecting = post(value.app, '/api/setup/connect', browser, {
+      url: SERVER_URL,
+      key: API_KEY,
     });
     await pending.started;
-    expect(
-      (await value.app.inject({ method: 'POST', url: '/api/logout', headers: headers(initial) }))
-        .statusCode,
-    ).toBe(200);
+    expect((await post(value.app, '/api/logout', browser)).statusCode).toBe(200);
     pending.release();
     const response = await connecting;
-    expect([401, 403]).toContain(response.statusCode);
+    expectRefusal(response, 401, 'signed_out');
     expect(response.cookies).toEqual([]);
-    expect(value.auth.signOut).not.toHaveBeenCalled();
-    expect(
-      (await value.app.inject({ url: '/api/setup', headers: headers(initial) })).statusCode,
-    ).toBe(403);
+  });
+
+  it('starts what waits for the pairing also when the new session is refused', async () => {
+    const value = await fixture();
+    const { current } = await connect(value);
+    let browser = await visit(value.app);
+    // The connection above and this visitor were three of the sixty.
+    for (let index = 3; index < 60; index++)
+      browser = headers(await post(value.app, '/api/logout', browser));
+    expectRefusal(await complete(value, current), 429, 'too_many_tries', {
+      retry_after_seconds: 600,
+    });
+    expect(value.store.setting('signin').state).toBe('configured');
+    expect(value.onPaired).toHaveBeenCalledTimes(1);
+  });
+
+  it('is refused from outside also when a reset opens it while the body is on its way', async () => {
+    const value = await fixture({ configured: true, allowedHosts: ['portal.example.com'] });
+    const browser = await visit(value.app);
+    const finish = await heldBack(value.app, browser, {
+      url: '/api/setup/connect',
+      host: 'portal.example.com',
+      body: JSON.stringify({ url: SERVER_URL, key: API_KEY }),
+    });
+    value.store.reset();
+    expect(await finish()).toContain('{"code":"setup_local_only","facts":{}}');
+    expect(value.auth.validateApiKey).not.toHaveBeenCalled();
+  });
+
+  it('forgets an unfinished setup after thirty minutes', async () => {
+    const value = await fixture();
+    const { current } = await connect(value);
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1_801_000);
+    expectRefusal(await complete(value, current), 403, 'cross_site');
+    const setup = await value.app.inject({ url: '/api/setup', headers: current });
+    expect(setup.json()).toMatchObject({ session: { setup: 'needed' }, templates: [] });
+    expect(value.store.setting('signin').state).toBe('pending');
   });
 });
 
-describe('configured Jellyfin administrator sessions', () => {
-  it('pins login to the configured server, rotates its cookie, and allows another verified administrator', async () => {
-    const value = await configured();
-    const { current, response } = await signIn(value, 'second-admin');
-    expect(response.json().user).toEqual({ id: 'second-admin-id', name: 'second-admin' });
-    expect(value.auth.authenticate).toHaveBeenLastCalledWith(
-      SERVER_URL,
-      'second-admin',
-      JELLYFIN_PASSWORD,
-      SERVER_ID,
-    );
-    expect(
-      (await value.app.inject({ url: '/api/settings', headers: headers(current) })).statusCode,
-    ).toBe(200);
-    expect(value.auth.validateSession).toHaveBeenLastCalledWith(
-      SERVER_URL,
-      value.behavior.tokens[1],
-      SERVER_ID,
-      'second-admin-id',
-    );
-    for (const token of value.behavior.tokens) expect(response.body).not.toContain(token);
-    expect(response.body).not.toContain(JELLYFIN_PASSWORD);
-  });
-
-  it('redacts managed keys and locks the linked server and service credential in settings', async () => {
-    const value = await configured();
-    const requestHeaders = headers(value.current);
-    const initial = await value.app.inject({ url: '/api/settings', headers: requestHeaders });
-    expect(initial.json()).toMatchObject({
-      jellyfin_api_key_set: true,
-      jellyfin_auth_managed: true,
-    });
-    expect(initial.json().jellyfin_api_key).toBeUndefined();
-    expect(initial.body).not.toContain(value.behavior.keys[0]!);
-    const revisions = initial.json().field_revisions as Record<string, string>;
-    const save = (changes: Record<string, unknown>) =>
-      value.app.inject({
-        method: 'PUT',
-        url: '/api/settings',
-        headers: requestHeaders,
-        payload: {
-          changes,
-          expected_revisions: Object.fromEntries(
-            Object.keys(changes).map((key) => [key, revisions[key] ?? '0']),
-          ),
-        },
-      });
-    const serverChange = await save({ jellyfin_url: 'https://other-server.test' });
-    expect(serverChange.statusCode).toBe(400);
-    expect(serverChange.json().detail).toMatch(/managed by administrator sign-in/);
-    const keyChange = await save({ jellyfin_api_key: 'replacement-secret' });
-    expect(keyChange.statusCode).toBe(400);
-    expect(keyChange.json().detail).toMatch(/Use Replace Jellyfin API key/);
-    const updated = await save({
-      jellyfin_url: `${SERVER_URL}/`,
-      jellyfin_api_key: '',
-      emby_api_key: 'emby-sensitive-key',
-      emby_url: 'http://emby:8096',
-    });
-    expect(updated.statusCode).toBe(200);
-    expect(updated.body).not.toContain('emby-sensitive-key');
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe(value.behavior.keys[0]);
-  });
-
-  it.each([401, 403])(
-    'invalidates Jellyport immediately on upstream HTTP %i before credentials can be revealed',
-    async (status) => {
-      const value = await configured();
-      const created = await value.app.inject({
-        method: 'POST',
-        url: '/api/accounts',
-        headers: headers(value.current),
-        payload: { username: 'new-member' },
-      });
-      expect(created.statusCode).toBe(202);
-      const jobId = created.json().id as string;
-      await value.app.jellyport.service.jobTasks.get(jobId);
-      expect(
-        value.app.jellyport.store.db
-          .prepare('SELECT COUNT(*) AS count FROM credentials WHERE job_id=?')
-          .get(jobId)?.count,
-      ).toBe(1);
-      value.behavior.validationError = new JellyfinAuthError(
-        'Administrator permission was removed.',
-        status,
-      );
-      const response = await value.app.inject({
-        method: 'POST',
-        url: `/api/jobs/${jobId}/credentials`,
-        headers: headers(value.current),
-      });
-      expect(response.statusCode).toBe(401);
-      expect(
-        value.app.jellyport.store.db
-          .prepare('SELECT COUNT(*) AS count FROM credentials WHERE job_id=?')
-          .get(jobId)?.count,
-      ).toBe(1);
-      expect(value.auth.signOut).toHaveBeenCalledWith(SERVER_URL, value.behavior.tokens[0]);
-      value.behavior.validationError = undefined;
-      expect(
-        (await value.app.inject({ url: '/api/settings', headers: headers(value.current) }))
-          .statusCode,
-      ).toBe(401);
-      const signedIn = await signIn(value);
-      const revealed = await value.app.inject({
-        method: 'POST',
-        url: `/api/jobs/${jobId}/credentials`,
-        headers: headers(signedIn.current),
-      });
-      expect(revealed.statusCode).toBe(200);
-      expect(revealed.json().credentials).toHaveLength(1);
-    },
-  );
-
-  it('refuses account mutations after upstream permission loss, including encoded aliases', async () => {
-    const value = await configured();
-    const previousUsers = value.servers.users.jellyfin.length;
-    const previousCalls = value.mediaCalls.length;
-    value.behavior.validationError = new JellyfinAuthError('The administrator was disabled.', 403);
-    const response = await value.app.inject({
-      method: 'POST',
-      url: '/%61pi/accounts',
-      headers: headers(value.current),
-      payload: { username: 'forbidden-member' },
-    });
-    expect(response.statusCode).toBe(401);
-    expect(value.servers.users.jellyfin).toHaveLength(previousUsers);
-    expect(value.mediaCalls).toHaveLength(previousCalls);
-    expect(value.app.jellyport.store.jobs()).toEqual([]);
-  });
-
-  it('preserves the local login during a transient Jellyfin outage while refusing protected requests', async () => {
-    const value = await configured();
-    value.behavior.validationError = new JellyfinAuthError(
-      'Jellyfin is temporarily unavailable.',
-      502,
-    );
-    const unavailable = await value.app.inject({
-      url: '/api/settings',
-      headers: headers(value.current),
-    });
-    expect(unavailable.statusCode).toBe(502);
-    expect(value.auth.signOut).not.toHaveBeenCalled();
-    value.behavior.validationError = undefined;
-    const recovered = await value.app.inject({
-      url: '/api/session',
-      headers: headers(value.current),
-    });
-    expect(recovered.statusCode).toBe(200);
-    expect(recovered.json()).toMatchObject({ authenticated: true, csrf_token: value.current.csrf });
-    expect(recovered.cookies).toEqual([]);
-  });
-
-  it('logs out the interactive token while preserving the service key and another administrator’s session', async () => {
-    const value = await configured();
-    const second = await signIn(value, 'second-admin');
-    const serviceKey = value.app.jellyport.store.settings().jellyfin_api_key;
-    const response = await value.app.inject({
-      method: 'POST',
-      url: '/api/logout',
-      headers: headers(value.current),
-    });
-    expect(response.statusCode).toBe(200);
-    expect(response.json().authenticated).toBe(false);
-    expect(value.auth.signOut).toHaveBeenCalledWith(SERVER_URL, value.behavior.tokens[0]);
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe(serviceKey);
-    expect(
-      (await value.app.inject({ url: '/api/settings', headers: headers(value.current) }))
-        .statusCode,
-    ).toBe(401);
-    expect(
-      (await value.app.inject({ url: '/api/settings', headers: headers(second.current) }))
-        .statusCode,
-    ).toBe(200);
-  });
-
-  it('replaces the service key through a verified admin session without exposing it', async () => {
-    const value = await configured();
-    const previousKey = value.app.jellyport.store.settings().jellyfin_api_key;
-    const response = await value.app.inject({
-      method: 'POST',
-      url: '/api/auth/service-key',
-      headers: headers(value.current),
-      payload: { api_key: 'replacement-service-secret' },
-    });
-    expect(response.statusCode).toBe(200);
-    expect(value.auth.validateApiKey).toHaveBeenLastCalledWith(
-      SERVER_URL,
-      'replacement-service-secret',
-      SERVER_ID,
-    );
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).not.toBe(previousKey);
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe(value.behavior.keys[1]);
-    expect(value.app.jellyport.store.authState()).toMatchObject({
-      apiKeyName: 'Supplied key two',
-    });
-    for (const secret of [...value.behavior.keys, ...value.behavior.tokens])
-      expect(response.body).not.toContain(secret);
-    expect(value.auth.signOut).not.toHaveBeenCalled();
-  });
-
-  it.each([400, 502])(
-    'retains the previous service key if replacement validation fails with %i',
-    async (status) => {
-      const value = await configured();
-      const previousKey = value.app.jellyport.store.settings().jellyfin_api_key;
-      const previousState = value.app.jellyport.store.authState();
-      value.behavior.keyValidationError = new JellyfinAuthError('Key validation failed.', status);
-      expect(
-        (
-          await value.app.inject({
-            method: 'POST',
-            url: '/api/auth/service-key',
-            headers: headers(value.current),
-            payload: { api_key: 'replacement-service-secret' },
-          })
-        ).statusCode,
-      ).toBe(status);
-      expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe(previousKey);
-      expect(value.app.jellyport.store.authState()).toEqual(previousState);
-    },
-  );
-
-  it('requires an explicit replacement API key and CSRF protection before validation', async () => {
-    const value = await configured();
-    const validations = value.auth.validateApiKey.mock.calls.length;
-    for (const payload of [
-      {},
-      { api_key: '' },
-      { api_key: 12 },
-      { api_key: 'replacement-service-secret', unexpected: true },
-    ]) {
-      const response = await value.app.inject({
-        method: 'POST',
-        url: '/api/auth/service-key',
-        headers: headers(value.current),
-        payload,
-      });
-      expect(response.statusCode).toBe(422);
-    }
-    const noCsrf = await value.app.inject({
-      method: 'POST',
-      url: '/api/auth/service-key',
-      headers: { cookie: value.current.cookie },
-      payload: { api_key: 'replacement-service-secret' },
-    });
-    expect(noCsrf.statusCode).toBe(403);
-    expect(value.auth.validateApiKey).toHaveBeenCalledTimes(validations);
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe(API_KEY);
-  });
-
-  it('requires administrator access rather than accepting the API key as a browser login', async () => {
-    const value = await configured();
-    const initial = await anonymous(value.app);
-    const validations = value.auth.validateApiKey.mock.calls.length;
-    const response = await value.app.inject({
-      method: 'POST',
-      url: '/api/auth/service-key',
-      headers: headers(initial),
-      payload: { api_key: 'replacement-service-secret' },
-    });
-    expect(response.statusCode).toBe(401);
-    expect(value.auth.validateApiKey).toHaveBeenCalledTimes(validations);
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe(API_KEY);
-  });
-
-  it('rejects a replacement that finishes after logout without saving or revoking either key', async () => {
-    const value = await configured();
-    const pending = barrier();
-    value.behavior.keyValidationGate = () => pending.wait();
-    const replacing = value.app.inject({
-      method: 'POST',
-      url: '/api/auth/service-key',
-      headers: headers(value.current),
-      payload: { api_key: 'replacement-service-secret' },
-    });
-    await pending.started;
-    expect(
-      (
-        await value.app.inject({
-          method: 'POST',
-          url: '/api/logout',
-          headers: headers(value.current),
-        })
-      ).statusCode,
-    ).toBe(200);
-    pending.release();
-    const response = await replacing;
-    expect([401, 403]).toContain(response.statusCode);
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe(API_KEY);
-    expect(value.auth.signOut.mock.calls).toEqual([[SERVER_URL, value.behavior.tokens[0]]]);
-    expect(response.body).not.toContain('replacement-service-secret');
-  });
-
-  it('rechecks administrator permission after validating a replacement key', async () => {
-    const value = await configured();
-    const pending = barrier();
-    value.behavior.keyValidationGate = () => pending.wait();
-    const replacing = value.app.inject({
-      method: 'POST',
-      url: '/api/auth/service-key',
-      headers: headers(value.current),
-      payload: { api_key: 'replacement-service-secret' },
-    });
-    await pending.started;
-    value.behavior.validationError = new JellyfinAuthError(
-      'Administrator permission was removed.',
-      403,
-    );
-    pending.release();
-    expect([401, 403]).toContain((await replacing).statusCode);
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe(API_KEY);
-  });
-
-  it('rejects key replacement after a local authentication reset without changing the saved key', async () => {
-    const value = await configured();
-    const pending = barrier();
-    value.behavior.keyValidationGate = () => pending.wait();
-    const replacing = value.app.inject({
-      method: 'POST',
-      url: '/api/auth/service-key',
-      headers: headers(value.current),
-      payload: { api_key: 'replacement-service-secret' },
-    });
-    await pending.started;
-    const reset = value.app.jellyport.store.resetAuth();
-    pending.release();
-    expect([401, 403]).toContain((await replacing).statusCode);
-    expect(value.app.jellyport.store.authState()).toEqual(reset);
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe(API_KEY);
-    expect(value.auth.signOut).not.toHaveBeenCalled();
-  });
-
-  it('serializes replacement attempts so an overlapping request cannot overwrite another key', async () => {
-    const value = await configured();
-    const pending = barrier();
-    value.behavior.keyValidationGate = () => pending.wait();
-    const replacing = value.app.inject({
-      method: 'POST',
-      url: '/api/auth/service-key',
-      headers: headers(value.current),
-      payload: { api_key: 'replacement-service-secret' },
-    });
-    await pending.started;
-    const overlapping = await value.app.inject({
-      method: 'POST',
-      url: '/api/auth/service-key',
-      headers: headers(value.current),
-      payload: { api_key: 'overlapping-service-secret' },
-    });
-    expect(overlapping.statusCode).toBe(400);
-    pending.release();
-    expect((await replacing).statusCode).toBe(200);
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe(
-      'replacement-service-secret',
-    );
-    expect(value.behavior.keys).not.toContain('overlapping-service-secret');
-  });
-
-  it('persists the server binding across restarts and ignores a stale or short legacy password after setup', async () => {
-    const value = await configured();
-    const previousState = value.app.jellyport.store.authState();
-    const previousKey = value.app.jellyport.store.settings().jellyfin_api_key;
-    await value.app.close();
-    apps.delete(value.app);
-    expect(existsSync(join(value.directory, 'jellyport.db'))).toBe(true);
-    vi.stubEnv('JELLYPORT_ADMIN_PASSWORD', 'short');
-    const restarted = await fixture({
-      directory: value.directory,
-      authentication: { auth: value.auth, behavior: value.behavior },
-    });
-    expect(restarted.app.jellyport.store.authState()).not.toHaveProperty('setupCode');
-    expect(restarted.app.jellyport.store.authState()).toEqual(previousState);
-    expect(restarted.app.jellyport.store.settings().jellyfin_api_key).toBe(previousKey);
-    expect(
-      (await restarted.app.inject({ url: '/api/settings', headers: headers(value.current) }))
-        .statusCode,
-    ).toBe(401);
-    const signedIn = await signIn(restarted);
-    expect(signedIn.response.json().setup_required).toBe(false);
-    expect(value.auth.authenticate).toHaveBeenLastCalledWith(
-      SERVER_URL,
-      'administrator',
-      JELLYFIN_PASSWORD,
-      SERVER_ID,
-    );
-    expect(value.auth.validateApiKey).toHaveBeenCalled();
-  });
-
-  it('keeps the original server URL and fingerprint during local authentication recovery', async () => {
-    const value = await configured();
-    const previousKey = value.app.jellyport.store.settings().jellyfin_api_key;
-    const reset = value.app.jellyport.store.resetAuth();
-    expect(reset).toMatchObject({ previousServerId: SERVER_ID, serverUrl: SERVER_URL });
-    expect(reset).not.toHaveProperty('setupCode');
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe(previousKey);
-    const initial = await anonymous(value.app);
-    const previousCalls = value.auth.validateApiKey.mock.calls.length;
-    const wrongServer = await value.app.inject({
-      method: 'POST',
-      url: '/api/setup/connect',
-      headers: headers(initial),
-      payload: {
-        jellyfin_url: 'https://different-server.test',
-        api_key: API_KEY,
-      },
-    });
-    expect([400, 403]).toContain(wrongServer.statusCode);
-    expect(value.auth.validateApiKey).toHaveBeenCalledTimes(previousCalls);
-    expect(value.app.jellyport.store.authState()).toEqual(reset);
-    value.auth.validateApiKey.mockImplementationOnce(async (_url, _apiKey, expectedServerId) => {
-      expect(expectedServerId).toBe(SERVER_ID);
-      throw new JellyfinAuthError(
-        'The connected Jellyfin server does not match this installation.',
-        502,
-      );
-    });
-    const changedServer = await value.app.inject({
-      method: 'POST',
-      url: '/api/setup/connect',
-      headers: headers(initial),
-      payload: { jellyfin_url: SERVER_URL, api_key: API_KEY },
-    });
-    expect(changedServer.statusCode).toBe(502);
-    const connected = await connect(value, initial);
+describe('after a sign-in reset', () => {
+  it('keeps the address and accepts only the same server', async () => {
+    const value = await signedIn();
+    value.store.reset();
+    expectRefusal(await settings(value.app, value.current), 401, 'signed_out');
+    const browser = await visit(value.app);
+    const attempt = () =>
+      post(value.app, '/api/setup/connect', browser, { url: SERVER_URL, key: API_KEY });
+    value.auth.validateApiKey.mockResolvedValueOnce({ serverId: 'other', apiKeyName: 'Invented' });
+    expectRefusal(await attempt(), 409, 'wrong_server', JELLYFIN);
+    const { current } = await connect(value, browser);
     expect(value.auth.validateApiKey).toHaveBeenLastCalledWith(SERVER_URL, API_KEY, SERVER_ID);
-    expect((await complete(value, connected.current)).statusCode).toBe(200);
-    expect(value.app.jellyport.store.authState()).toMatchObject({
-      kind: 'configured',
-      serverId: SERVER_ID,
-    });
+    value.auth.validateApiKey.mockResolvedValueOnce({ serverId: 'other', apiKeyName: 'Invented' });
+    expectRefusal(await complete(value, current), 409, 'wrong_server', JELLYFIN);
+    expect(value.store.setting('signin').state).toBe('pending');
+    expect((await complete(value, current)).statusCode).toBe(200);
+    expect(value.store.setting('jellyfin').server_id).toBe(SERVER_ID);
   });
 
-  it('rejects a mismatched authenticated server at both recovery boundaries without reassigning its scopes', async () => {
-    const value = await configured();
-    const store = value.app.jellyport.store;
-    const before = store.serverIdentity('jellyfin');
-    const reset = store.resetAuth();
-    const initial = await anonymous(value.app);
-    const mismatch = { serverId: 'replacement', apiKeyName: 'fixture' };
-    value.auth.validateApiKey.mockResolvedValueOnce(mismatch);
-    const rejected = await value.app.inject({
-      method: 'POST',
-      url: '/api/setup/connect',
-      headers: headers(initial),
-      payload: { jellyfin_url: SERVER_URL, api_key: API_KEY },
+  const save = (value: Awaited<ReturnType<typeof fixture>>, jellyfin: object) =>
+    value.store.records.change((records) => {
+      const saved = records.setting('jellyfin');
+      records.saveSetting('jellyfin', { ...saved, ...jellyfin } as SettingValues['jellyfin']);
     });
-    expect(rejected.statusCode).toBe(403);
-    const connection = await connect(value, initial);
-    value.auth.validateApiKey.mockResolvedValueOnce(mismatch);
-    expect((await complete(value, connection.current)).statusCode).toBe(403);
-    expect(store.authState()).toEqual(reset);
-    expect(store.serverIdentity('jellyfin')).toEqual(before);
+
+  it.each([
+    ['another server is known now', { server_id: 'other-server' }],
+    ['the address has moved', { url: 'http://moved.example.test:8096' }],
+  ])('does not finish a setup begun before it when %s', async (_what, jellyfin) => {
+    const value = await fixture({ jellyfin: { url: SERVER_URL } });
+    const { current } = await connect(value);
+    save(value, jellyfin);
+    const kept = value.store.setting('jellyfin');
+    expectRefusal(await complete(value, current), 409, 'wrong_server', JELLYFIN);
+    expect(value.store.setting('jellyfin')).toEqual(kept);
+    expect(value.store.setting('signin').state).toBe('pending');
+    expect(value.store.history).toEqual([]);
+    expect(value.onPaired).not.toHaveBeenCalled();
   });
 
-  it('allows a local server-address recovery while retaining the original Jellyfin fingerprint', async () => {
-    const value = await configured();
-    const relocatedUrl = 'http://relocated-jellyfin:8096';
-    const reset = value.app.jellyport.store.resetAuth(relocatedUrl);
-    expect(reset).toMatchObject({ serverUrl: relocatedUrl, previousServerId: SERVER_ID });
-    const initial = await anonymous(value.app);
-    expect(
-      (await value.app.inject({ url: '/api/session', headers: headers(initial) })).json()
-        .setup_server_url,
-    ).toBe(relocatedUrl);
-    const connection = await value.app.inject({
-      method: 'POST',
-      url: '/api/setup/connect',
-      headers: headers(initial),
-      payload: {
-        jellyfin_url: relocatedUrl,
-        api_key: API_KEY,
-      },
-    });
-    expect(connection.statusCode).toBe(200);
-    expect(value.auth.validateApiKey).toHaveBeenLastCalledWith(relocatedUrl, API_KEY, SERVER_ID);
-    expect((await complete(value, browser(connection, true))).statusCode).toBe(200);
-    expect(value.app.jellyport.store.authState()).toMatchObject({
-      kind: 'configured',
-      serverUrl: relocatedUrl,
-      serverId: SERVER_ID,
-    });
-    expect(value.app.jellyport.store.settings().jellyfin_url).toBe(relocatedUrl);
-  });
+  it.each(['/api/logout', '/api/people'])(
+    'sends the token to no address that nobody has checked (%s)',
+    async (url) => {
+      const value = await signedIn();
+      value.store.reset('http://moved.example.test:8096');
+      await post(value.app, url, value.current, {});
+      expectRefusal(await settings(value.app, value.current), 401, 'signed_out');
+      expect(value.auth.signOut).not.toHaveBeenCalled();
+    },
+  );
 
-  it('does not reveal credentials when remote authorization finishes after local logout', async () => {
-    const value = await configured();
-    const created = await value.app.inject({
-      method: 'POST',
-      url: '/api/accounts',
-      headers: headers(value.current),
-      payload: { username: 'race-member' },
-    });
-    expect(created.statusCode).toBe(202);
-    const jobId = created.json().id as string;
-    await value.app.jellyport.service.jobTasks.get(jobId);
+  it.each(['/api/logout', '/api/people'])(
+    'sends the token to no other server that is paired now (%s)',
+    async (url) => {
+      const value = await signedIn();
+      save(value, { url: 'http://other.example.test:8096', server_id: 'other-server' });
+      value.auth.validateSession.mockClear();
+      await post(value.app, url, value.current, {});
+      expectRefusal(await settings(value.app, value.current), 401, 'signed_out');
+      expect(value.auth.validateSession).not.toHaveBeenCalled();
+      expect(value.auth.signOut).not.toHaveBeenCalled();
+    },
+  );
+
+  it('refuses a request whose check ends after the pairing has changed', async () => {
+    const value = await signedIn();
     const pending = barrier();
-    // This result was valid when the upstream request started; do not let the fake independently
-    // detect logout, so the test specifically exercises Jellyport's stale-session guard.
     value.auth.validateSession.mockImplementationOnce(
       async (_url, accessToken, serverId, userId) => {
         await pending.wait();
         return { serverId, userId, username: 'administrator', accessToken };
       },
     );
-    const revealing = value.app.inject({
-      method: 'POST',
-      url: `/api/jobs/${jobId}/credentials`,
-      headers: headers(value.current),
-    });
+    const response = Promise.resolve(settings(value.app, value.current));
     await pending.started;
-    expect(
-      (
-        await value.app.inject({
-          method: 'POST',
-          url: '/api/logout',
-          headers: headers(value.current),
-        })
-      ).statusCode,
-    ).toBe(200);
+    save(value, { url: 'http://moved.example.test:8096' });
     pending.release();
-    const response = await revealing;
-    expect(response.statusCode).toBe(401);
-    expect(response.json().credentials).toBeUndefined();
-    expect(
-      value.app.jellyport.store.db
-        .prepare('SELECT COUNT(*) AS count FROM credentials WHERE job_id=?')
-        .get(jobId)?.count,
-    ).toBe(1);
+    expectRefusal(await response, 401, 'signed_out');
+    expect(value.reached).toEqual([]);
   });
 
-  it('revokes a login result that arrives after its original browser session was logged out', async () => {
-    const value = await configured();
-    const initial = await anonymous(value.app);
+  it('signs nobody in whose sign-in was overtaken by it', async () => {
+    const value = await fixture({ configured: true });
     const pending = barrier();
     const authenticate = value.auth.authenticate.getMockImplementation()!;
     value.auth.authenticate.mockImplementationOnce(async (...args) => {
@@ -1275,47 +543,338 @@ describe('configured Jellyfin administrator sessions', () => {
       await pending.wait();
       return identity;
     });
-    const signingIn = value.app.inject({
-      method: 'POST',
-      url: '/api/login',
-      headers: headers(initial),
-      payload: { username: 'administrator', password: JELLYFIN_PASSWORD },
+    const response = post(value.app, '/api/login', await visit(value.app), {
+      name: 'administrator',
+      password: PASSWORD,
     });
     await pending.started;
-    expect(
-      (await value.app.inject({ method: 'POST', url: '/api/logout', headers: headers(initial) }))
-        .statusCode,
-    ).toBe(200);
+    value.store.reset('http://moved.example.test:8096');
+    pending.release();
+    expectRefusal(await response, 401, 'signed_out');
+    expect((await response).cookies).toEqual([]);
+    // Back to the server that made it, and nowhere else.
+    expect(value.auth.signOut.mock.calls).toEqual([[SERVER_URL, value.behavior.tokens[0]]]);
+  });
+
+  it('takes the new address that the reset was given, with the same server', async () => {
+    const moved = 'http://moved.example.test:8096';
+    const value = await signedIn();
+    value.store.reset(moved);
+    const { current } = await connect(value, undefined, moved);
+    expect(value.auth.validateApiKey).toHaveBeenLastCalledWith(moved, API_KEY, SERVER_ID);
+    expect((await complete(value, current)).statusCode).toBe(200);
+    expect(value.store.setting('jellyfin').url).toBe(moved);
+  });
+});
+
+describe('administrator sessions', () => {
+  it('signs in on the paired server with a new cookie, and lets a second administrator in', async () => {
+    const value = await signedIn({ carried: true });
+    const visitor = await visit(value.app);
+    const response = await post(value.app, '/api/login', visitor, {
+      name: 'second',
+      password: PASSWORD,
+    });
+    const second = headers(response);
+    expect(second.cookie).not.toBe(visitor.cookie);
+    expect(second['x-csrf-token']).not.toBe(visitor['x-csrf-token']);
+    expect(response.json()).toMatchObject({
+      signed_in: true,
+      carried: { code: 'connections_carried', parts: { folders: 'unreadable' } },
+    });
+    expect(value.auth.authenticate).toHaveBeenLastCalledWith(
+      SERVER_URL,
+      'second',
+      PASSWORD,
+      SERVER_ID,
+    );
+    expect((await settings(value.app, second)).statusCode).toBe(200);
+    expect(value.auth.validateSession).toHaveBeenLastCalledWith(
+      SERVER_URL,
+      value.behavior.tokens[1],
+      SERVER_ID,
+      'second-id',
+      expect.any(AbortSignal),
+    );
+    for (const secret of [...value.behavior.tokens, PASSWORD, second.cookie.split('=')[1]!])
+      expect(response.body).not.toContain(secret);
+    expectRefusal(await settings(value.app, visitor), 401, 'signed_out');
+  });
+
+  it('ends the session that a browser had when it signs in again', async () => {
+    const value = await signedIn();
+    const again = await post(value.app, '/api/login', value.current, {
+      name: 'second',
+      password: PASSWORD,
+    });
+    expect(again.statusCode).toBe(200);
+    expectRefusal(await settings(value.app, value.current), 401, 'signed_out');
+    expect(value.auth.signOut.mock.calls).toEqual([[SERVER_URL, value.behavior.tokens[0]]]);
+    expect((await settings(value.app, headers(again))).statusCode).toBe(200);
+  });
+
+  it('carries out a change whose body comes late, after one question to Jellyfin', async () => {
+    const value = await signedIn();
+    value.auth.validateSession.mockClear();
+    const finish = await heldBack(value.app, value.current);
+    expect(await finish()).toMatch(/^HTTP\/1\.1 200 /);
+    expect(value.reached).toEqual(['POST /api/people/:id/login/show']);
+    expect(value.auth.validateSession).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['the sign-out', 401, 'signed_out'],
+    ['the loss of the rights', 403, 'not_admin'],
+    ['the end of the session after that loss', 401, 'signed_out'],
+  ])('refuses a change whose body was held back past %s', async (what, status, code) => {
+    const value = await signedIn();
+    const finish = await heldBack(value.app, value.current);
+    if (what === 'the sign-out') await post(value.app, '/api/logout', value.current);
+    else value.behavior.validationError = new JellyfinAuthError('Rights are gone.', 403);
+    if (what.startsWith('the end'))
+      expectRefusal(await settings(value.app, value.current), 403, 'not_admin');
+    const answer = await finish();
+    expect(answer).toMatch(new RegExp(`^HTTP/1\\.1 ${status} `));
+    expect(answer).toContain(`{"code":"${code}","facts":{}}`);
+    expect(value.reached).toEqual([]);
+  });
+
+  it('refuses a wrong password, somebody who is no administrator, and an unpaired app', async () => {
+    const value = await fixture({ configured: true });
+    const browser = await visit(value.app);
+    const login = (name: string, password: string) =>
+      post(value.app, '/api/login', browser, { name, password });
+    expectRefusal(await login('administrator', 'wrong'), 401, 'wrong_login');
+    expectRefusal(await login('member', PASSWORD), 403, 'not_admin');
+    expectRefusal(await settings(value.app, browser), 401, 'signed_out');
+    value.auth.authenticate.mockRejectedValueOnce(new JellyfinAuthError('Away.', 502));
+    expectRefusal(await login('administrator', PASSWORD), 502, 'media_offline', JELLYFIN);
+    value.store.reset();
+    expectRefusal(await login('administrator', PASSWORD), 403, 'setup_needed');
+  });
+
+  it('asks Jellyfin again on every request', async () => {
+    const value = await signedIn();
+    value.auth.validateSession.mockClear();
+    for (let index = 0; index < 3; index++)
+      expect((await settings(value.app, value.current)).statusCode).toBe(200);
+    expect(value.auth.validateSession).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    [401, 401, 'signed_out'],
+    [403, 403, 'not_admin'],
+  ])(
+    'ends the session at the next request after Jellyfin answers %i',
+    async (upstream, status, code) => {
+      const value = await signedIn();
+      value.behavior.validationError = new JellyfinAuthError('Rights are gone.', upstream);
+      const response = await post(value.app, '/%61pi/people/1/login/show', value.current, {});
+      expectRefusal(response, status, code);
+      expect(value.reached).toEqual([]);
+      expect(value.auth.signOut).toHaveBeenCalledWith(SERVER_URL, value.behavior.tokens[0]);
+      value.behavior.validationError = undefined;
+      expectRefusal(await settings(value.app, value.current), 401, 'signed_out');
+      const session = await value.app.inject({ url: '/api/session', headers: value.current });
+      expect(session.json()).toMatchObject({ signed_in: false, carried: null });
+    },
+  );
+
+  it('keeps the owner signed in while Jellyfin does not answer, and lets nothing through', async () => {
+    const value = await signedIn();
+    value.behavior.validationError = new JellyfinAuthError('Away.', 502);
+    expectRefusal(await settings(value.app, value.current), 502, 'media_offline', JELLYFIN);
+    expect(value.reached).toEqual([]);
+    expect(value.auth.signOut).not.toHaveBeenCalled();
+    value.behavior.validationError = undefined;
+    const recovered = await value.app.inject({ url: '/api/session', headers: value.current });
+    expect(recovered.json()).toMatchObject({
+      signed_in: true,
+      token: value.current['x-csrf-token'],
+    });
+    expect(recovered.cookies).toEqual([]);
+  });
+
+  /** Jellyfin does not answer the next check until it is stopped. */
+  function stall(value: Awaited<ReturnType<typeof signedIn>>) {
+    return new Promise<AbortSignal>((started) => {
+      value.auth.validateSession.mockImplementationOnce(
+        (_url, _token, _server, _user, signal) =>
+          new Promise((_resolve, reject) => {
+            signal!.addEventListener('abort', () => reject(new JellyfinAuthError('Stopped.', 502)));
+            started(signal!);
+          }),
+      );
+    });
+  }
+
+  it('stops waiting for Jellyfin after 7.5 seconds', async () => {
+    const value = await signedIn();
+    const stalled = stall(value);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const response = Promise.resolve(settings(value.app, value.current));
+    const signal = await stalled;
+    await vi.advanceTimersByTimeAsync(7_499);
+    expect(signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expectRefusal(await response, 502, 'media_offline', JELLYFIN);
+    vi.useRealTimers();
+    expect(value.auth.signOut).not.toHaveBeenCalled();
+    expect((await settings(value.app, value.current)).statusCode).toBe(200);
+  });
+
+  it('stops only the check of a browser that has gone', async () => {
+    const value = await signedIn();
+    const origin = await value.app.listen({ host: '127.0.0.1', port: 0 });
+    const stalled = stall(value);
+    const request = get(`${origin}/api/state`, { headers: value.current, agent: false });
+    request.on('error', () => {});
+    const signal = await stalled;
+    expect((await settings(value.app, value.current)).statusCode).toBe(200);
+    expect(signal.aborted).toBe(false);
+    request.destroy();
+    await vi.waitFor(() => expect(signal.aborted).toBe(true));
+    expect(value.auth.signOut).not.toHaveBeenCalled();
+    expect((await settings(value.app, value.current)).statusCode).toBe(200);
+  });
+
+  it('signs out one administrator at Jellyfin and leaves the other and the key alone', async () => {
+    const value = await signedIn();
+    const second = await signIn(value, 'second');
+    const response = await post(value.app, '/api/logout', value.current);
+    expect(response.json()).toMatchObject({ signed_in: false });
+    expect(value.auth.signOut.mock.calls).toEqual([[SERVER_URL, value.behavior.tokens[0]]]);
+    expectRefusal(await settings(value.app, value.current), 401, 'signed_out');
+    expect((await settings(value.app, second.current)).statusCode).toBe(200);
+    expect(value.store.setting('jellyfin').key).toBe(API_KEY);
+  });
+
+  it('signs out here also when Jellyfin does not answer', async () => {
+    const value = await signedIn();
+    value.auth.signOut.mockRejectedValueOnce(new JellyfinAuthError('Away.', 502));
+    expect((await post(value.app, '/api/logout', value.current)).statusCode).toBe(200);
+    expectRefusal(await settings(value.app, value.current), 401, 'signed_out');
+  });
+
+  it('gives nothing to a request whose check ends after the sign-out', async () => {
+    const value = await signedIn();
+    const pending = barrier();
+    // The answer was true when Jellyfin gave it, so only our own check can see the sign-out.
+    value.auth.validateSession.mockImplementationOnce(
+      async (_url, accessToken, serverId, userId) => {
+        await pending.wait();
+        return { serverId, userId, username: 'administrator', accessToken };
+      },
+    );
+    const showing = post(value.app, '/api/people/1/login/show', value.current, {});
+    await pending.started;
+    expect((await post(value.app, '/api/logout', value.current)).statusCode).toBe(200);
+    pending.release();
+    const response = await showing;
+    expectRefusal(response, 401, 'signed_out');
+    expect(response.body).not.toContain(PRIVATE);
+    expect(value.reached).toEqual([]);
+  });
+
+  it('gives back a sign-in that arrives after the browser has left', async () => {
+    const value = await fixture({ configured: true });
+    const browser = await visit(value.app);
+    const pending = barrier();
+    const authenticate = value.auth.authenticate.getMockImplementation()!;
+    value.auth.authenticate.mockImplementationOnce(async (...args) => {
+      const identity = await authenticate(...args);
+      await pending.wait();
+      return identity;
+    });
+    const signingIn = post(value.app, '/api/login', browser, {
+      name: 'administrator',
+      password: PASSWORD,
+    });
+    await pending.started;
+    expect((await post(value.app, '/api/logout', browser)).statusCode).toBe(200);
     pending.release();
     const response = await signingIn;
-    expect([401, 403]).toContain(response.statusCode);
+    expectRefusal(response, 401, 'signed_out');
     expect(response.cookies).toEqual([]);
-    expect(value.auth.signOut).toHaveBeenCalledWith(SERVER_URL, value.behavior.tokens[1]);
-    expect(
-      (await value.app.inject({ url: '/api/settings', headers: headers(initial) })).statusCode,
-    ).toBe(401);
-  });
-
-  it('expires setup sessions after thirty minutes without revoking the supplied API key', async () => {
-    const value = await fixture();
-    const { current } = await connect(value);
-    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1_801_000);
-    expect(
-      (await value.app.inject({ url: '/api/setup', headers: headers(current) })).statusCode,
-    ).toBe(403);
-    expect(value.auth.signOut).not.toHaveBeenCalled();
-    expect(value.app.jellyport.store.authState()?.kind).toBe('pending');
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe('');
-  });
-
-  it('expires authenticated sessions after eight hours and revokes only their interactive token', async () => {
-    const value = await configured();
-    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 28_801_000);
-    expect(
-      (await value.app.inject({ url: '/api/settings', headers: headers(value.current) }))
-        .statusCode,
-    ).toBe(401);
     expect(value.auth.signOut).toHaveBeenCalledWith(SERVER_URL, value.behavior.tokens[0]);
-    expect(value.app.jellyport.store.settings().jellyfin_api_key).toBe(value.behavior.keys[0]);
+  });
+
+  it('ends after eight hours and signs out at Jellyfin', async () => {
+    const value = await signedIn();
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 28_700_000);
+    expect((await settings(value.app, value.current)).statusCode).toBe(200);
+    clock.mockReturnValue(now + 28_801_000);
+    expectRefusal(await settings(value.app, value.current), 401, 'signed_out');
+    expect(value.auth.signOut).toHaveBeenCalledWith(SERVER_URL, value.behavior.tokens[0]);
+  });
+});
+
+describe('a route that waits on an outside server', () => {
+  async function waiting() {
+    const value = await signedIn();
+    const pending = barrier();
+    value.behavior.keyValidationGate = () => pending.wait();
+    const response = Promise.resolve(replaceKey(value.app, value.current));
+    await pending.started;
+    return { value, pending, response };
+  }
+
+  it('saves when the session is still good', async () => {
+    const { value, pending, response } = await waiting();
+    pending.release();
+    expect((await response).json()).toEqual({ saved: true });
+    expect(value.store.setting('jellyfin').key).toBe('replacement-secret');
+  });
+
+  it('saves nothing after a sign-out meanwhile', async () => {
+    const { value, pending, response } = await waiting();
+    expect((await post(value.app, '/api/logout', value.current)).statusCode).toBe(200);
+    pending.release();
+    expectRefusal(await response, 401, 'signed_out');
+    expect(value.store.setting('jellyfin').key).toBe(API_KEY);
+    expect(value.auth.signOut).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [403, 403, 'not_admin', {}],
+    [502, 502, 'media_offline', JELLYFIN],
+    ['another server', 409, 'wrong_server', JELLYFIN],
+  ])(
+    'saves nothing when Jellyfin answers the second check with %s',
+    async (up, status, code, facts) => {
+      const { value, pending, response } = await waiting();
+      value.behavior.validationError =
+        typeof up === 'number'
+          ? new JellyfinAuthError('Invented text.', up)
+          : new JellyfinAuthError('Invented text.', 502, true);
+      pending.release();
+      expectRefusal(await response, status, code, facts);
+      expect(value.store.setting('jellyfin').key).toBe(API_KEY);
+    },
+  );
+
+  it('saves nothing after a sign-in reset meanwhile', async () => {
+    const { value, pending, response } = await waiting();
+    value.store.reset();
+    pending.release();
+    expectRefusal(await response, 401, 'signed_out');
+    expect(value.store.setting('signin').state).toBe('pending');
+    expect(value.store.setting('jellyfin').key).toBeNull();
+  });
+
+  it('is told signed_out for a request that the guard has not let in', async () => {
+    let open: FastifyRequest | undefined;
+    const value = await signedIn({
+      routes: (app) => {
+        app.addHook('preHandler', async (request) => void (open = request));
+      },
+    });
+    await value.app.inject({ url: '/health', headers: value.current });
+    expect(open!.url).toBe('/health');
+    expect(await value.guard.stillGood(open!)()).toEqual({
+      ok: false,
+      refusal: { code: 'signed_out', facts: {} },
+    });
   });
 });

@@ -1,0 +1,188 @@
+{
+  "variant": "emby-never-verified",
+  "holds": "Upgraded from 0.35.0 while Emby was unreachable: the Emby address and key are saved, and no server ID is known. There is no identity row of any kind, so no unverified_emby row either.",
+  "written_by": { "version": "0.45.0", "commit": "647d4bc" },
+  "upgraded_from": { "version": "0.35.0", "commit": "07f714d" },
+  "runtime": {
+    "node": "22.23.2",
+    "sqlite": "3.53.4",
+    "packages": {
+      "fastify": "5.12.7",
+      "discord.js": "14.27.0",
+      "@discordjs/rest": "2.6.3",
+      "@discordjs/ws": "1.2.3",
+      "ws": "8.23.4",
+      "undici": "6.29.1"
+    }
+  },
+  "user_version": 0,
+  "files": {
+    "jellyport.db": {
+      "bytes": 454656,
+      "sha256": "d5920a8497f6832b46a24ea108e3f784697cf8bb5c7b68c0713cfa2b395db192"
+    },
+    "jellyport.db-shm": {
+      "bytes": 32768,
+      "sha256": "b04bf019caf966f3c882ce635394e3a81dc02b6edd1d82851bca63b0260ce329"
+    },
+    "jellyport.db-wal": {
+      "bytes": 28872,
+      "sha256": "e3eb2deece137b3d053940bda62d3d16824a08c9b5e74ca6b15093d7f132939e"
+    },
+    "secret.key": {
+      "bytes": 44,
+      "sha256": "e525390574c3bdb6d1ef2ee6b81c3d52c7ad7f6c0a810bf5e40a8ccd84b88f42"
+    }
+  },
+  "carried": {
+    "sign_in": "configured",
+    "jellyfin": {
+      "settings_address": "http://jellyfin.old-volume.test:8096",
+      "sign_in_address": "http://jellyfin.old-volume.test:8096",
+      "api_key": "synthetic-jellyfin-key-second",
+      "api_key_name": "Jellyport replacement key",
+      "server_id": "0000000000000000000000000001e11f",
+      "public_address": "https://members.old-volume.test/watch",
+      "template_account_id": "0000000000000000000000000000da7a"
+    },
+    "emby": {
+      "address": "http://emby.old-volume.test:8096",
+      "api_key": "synthetic-emby-key",
+      "server_id": null
+    },
+    "path_mappings": [{ "source": "/mnt/emby/movies", "target": "/media/movies" }],
+    "discord_enabled": false,
+    "discord": null,
+    "roles": null
+  },
+  "auth_state": {
+    "kind": "configured",
+    "serverUrl": "http://jellyfin.old-volume.test:8096",
+    "serverId": "0000000000000000000000000001e11f",
+    "apiKeyName": "Jellyport replacement key"
+  },
+  "identity_rows": {},
+  "without_wal": {
+    "differs": ["jellyfin.api_key", "jellyfin.api_key_name", "jellyfin.public_address"],
+    "carried": {
+      "sign_in": "configured",
+      "jellyfin": {
+        "settings_address": "http://jellyfin.old-volume.test:8096",
+        "sign_in_address": "http://jellyfin.old-volume.test:8096",
+        "api_key": "synthetic-jellyfin-key-first",
+        "api_key_name": "Jellyport first key",
+        "server_id": "0000000000000000000000000001e11f",
+        "public_address": "https://watch.old-volume.test",
+        "template_account_id": "0000000000000000000000000000da7a"
+      },
+      "emby": {
+        "address": "http://emby.old-volume.test:8096",
+        "api_key": "synthetic-emby-key",
+        "server_id": null
+      },
+      "path_mappings": [{ "source": "/mnt/emby/movies", "target": "/media/movies" }],
+      "discord_enabled": false,
+      "discord": null,
+      "roles": null
+    },
+    "tables": {
+      "account_identity_bindings": 0,
+      "account_job_submissions": 0,
+      "account_profiles": 0,
+      "account_renames": 0,
+      "account_role_assignments": 0,
+      "account_roles": 0,
+      "accounts": 0,
+      "admin_alert_config": 0,
+      "admin_alert_receipts": 0,
+      "auth_state": 1,
+      "bot_message_history": 0,
+      "credentials": 0,
+      "destination_catalog_state": 0,
+      "household_access_history": 0,
+      "household_accounts": 0,
+      "household_cutovers": 0,
+      "household_migrations": 0,
+      "household_upgrades": 1,
+      "identity_review_exceptions": 0,
+      "identity_role_sync_tasks": 0,
+      "job_queue": 0,
+      "job_retention": 0,
+      "job_retention_config": 0,
+      "job_summaries": 0,
+      "jobs": 0,
+      "links": 0,
+      "media_ownership": 0,
+      "media_server_identities": 0,
+      "memberships": 0,
+      "migration_drafts": 0,
+      "migration_playlists": 0,
+      "migration_source_bindings": 0,
+      "migration_submissions": 0,
+      "new_subscriber_policy": 0,
+      "pending_migration_creations": 0,
+      "role_reconciliation": 0,
+      "setting_revisions": 7,
+      "settings": 1,
+      "source_snapshot_state": 0,
+      "stripe_entitlement_policy": 0,
+      "stripe_integration_state": 1,
+      "stripe_role_cleanup_policy": 0,
+      "subscriptions": 0,
+      "user_mappings": 0
+    }
+  },
+  "not_carried": {
+    "automatic_switches": {
+      "auto_create_new_subscribers": false,
+      "auto_provision": false,
+      "auto_disable": false
+    }
+  },
+  "tables": {
+    "account_identity_bindings": 0,
+    "account_job_submissions": 0,
+    "account_profiles": 0,
+    "account_renames": 0,
+    "account_role_assignments": 0,
+    "account_roles": 0,
+    "accounts": 0,
+    "admin_alert_config": 0,
+    "admin_alert_receipts": 0,
+    "auth_state": 1,
+    "bot_message_history": 0,
+    "credentials": 0,
+    "destination_catalog_state": 0,
+    "household_access_history": 0,
+    "household_accounts": 0,
+    "household_cutovers": 0,
+    "household_migrations": 0,
+    "household_upgrades": 1,
+    "identity_review_exceptions": 0,
+    "identity_role_sync_tasks": 0,
+    "job_queue": 0,
+    "job_retention": 0,
+    "job_retention_config": 0,
+    "job_summaries": 0,
+    "jobs": 0,
+    "links": 0,
+    "media_ownership": 0,
+    "media_server_identities": 0,
+    "memberships": 0,
+    "migration_drafts": 0,
+    "migration_playlists": 0,
+    "migration_source_bindings": 0,
+    "migration_submissions": 0,
+    "new_subscriber_policy": 0,
+    "pending_migration_creations": 0,
+    "role_reconciliation": 0,
+    "setting_revisions": 7,
+    "settings": 1,
+    "source_snapshot_state": 0,
+    "stripe_entitlement_policy": 0,
+    "stripe_integration_state": 1,
+    "stripe_role_cleanup_policy": 0,
+    "subscriptions": 0,
+    "user_mappings": 0
+  }
+}

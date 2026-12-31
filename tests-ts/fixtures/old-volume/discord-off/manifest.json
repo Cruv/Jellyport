@@ -1,0 +1,210 @@
+{
+  "variant": "discord-off",
+  "holds": "Discord switched off: the token, the IDs and the roles are all still saved.",
+  "written_by": { "version": "0.45.0", "commit": "647d4bc" },
+  "runtime": {
+    "node": "22.23.2",
+    "sqlite": "3.53.4",
+    "packages": {
+      "fastify": "5.12.7",
+      "discord.js": "14.27.0",
+      "@discordjs/rest": "2.6.3",
+      "@discordjs/ws": "1.2.3",
+      "ws": "8.23.4",
+      "undici": "6.29.1"
+    }
+  },
+  "user_version": 0,
+  "files": {
+    "jellyport.db": {
+      "bytes": 454656,
+      "sha256": "e5c4539e0707c26a4e82359256c8202b64658a9cdab033f466ca23921830159c"
+    },
+    "jellyport.db-shm": {
+      "bytes": 32768,
+      "sha256": "9a2123cbc28f84842ddd18f4d6b9949540eba9cf02f780225eb19ee12d00fb1b"
+    },
+    "jellyport.db-wal": {
+      "bytes": 16512,
+      "sha256": "50d2975efbd7149e76b59ee7e6a6d176211b3bb4c78503596232bf1c20c28901"
+    },
+    "secret.key": {
+      "bytes": 44,
+      "sha256": "d59aa432c507fcf4779f02f431a4916e35b35660975e087222eb9e90b6de0230"
+    }
+  },
+  "carried": {
+    "sign_in": "configured",
+    "jellyfin": {
+      "settings_address": "http://jellyfin.old-volume.test:8096",
+      "sign_in_address": "http://jellyfin.old-volume.test:8096",
+      "api_key": "synthetic-jellyfin-key-first",
+      "api_key_name": "Jellyport first key",
+      "server_id": "0000000000000000000000000001e11f",
+      "public_address": "https://watch.old-volume.test",
+      "template_account_id": "0000000000000000000000000000da7a"
+    },
+    "emby": null,
+    "path_mappings": [],
+    "discord_enabled": false,
+    "discord": {
+      "token": "NOT_A_REAL_DISCORD_TOKEN_JELLYPORT_OLD_VOLUME_FIXTURE_00",
+      "application_id": "1200000000000000002",
+      "server_id": "1200000000000000001"
+    },
+    "roles": {
+      "plans": [
+        { "name": "Sloop", "role_id": "1200000000000000005", "accounts": 1 },
+        { "name": "Brigantine", "role_id": "1200000000000000006", "accounts": 2 },
+        { "name": "Galleon", "role_id": "1200000000000000007", "accounts": 3 }
+      ],
+      "verified_role_id": "1200000000000000008",
+      "tos_role_id": "1200000000000000009"
+    }
+  },
+  "auth_state": {
+    "kind": "configured",
+    "serverUrl": "http://jellyfin.old-volume.test:8096",
+    "serverId": "0000000000000000000000000001e11f",
+    "apiKeyName": "Jellyport first key"
+  },
+  "identity_rows": {
+    "jellyfin": {
+      "kind": "jellyfin",
+      "id": "0000000000000000000000000001e11f",
+      "address": "http://jellyfin.old-volume.test:8096",
+      "storage": "http://jellyfin.old-volume.test:8096"
+    }
+  },
+  "without_wal": {
+    "differs": ["discord_enabled"],
+    "carried": {
+      "sign_in": "configured",
+      "jellyfin": {
+        "settings_address": "http://jellyfin.old-volume.test:8096",
+        "sign_in_address": "http://jellyfin.old-volume.test:8096",
+        "api_key": "synthetic-jellyfin-key-first",
+        "api_key_name": "Jellyport first key",
+        "server_id": "0000000000000000000000000001e11f",
+        "public_address": "https://watch.old-volume.test",
+        "template_account_id": "0000000000000000000000000000da7a"
+      },
+      "emby": null,
+      "path_mappings": [],
+      "discord_enabled": true,
+      "discord": {
+        "token": "NOT_A_REAL_DISCORD_TOKEN_JELLYPORT_OLD_VOLUME_FIXTURE_00",
+        "application_id": "1200000000000000002",
+        "server_id": "1200000000000000001"
+      },
+      "roles": {
+        "plans": [
+          { "name": "Sloop", "role_id": "1200000000000000005", "accounts": 1 },
+          { "name": "Brigantine", "role_id": "1200000000000000006", "accounts": 2 },
+          { "name": "Galleon", "role_id": "1200000000000000007", "accounts": 3 }
+        ],
+        "verified_role_id": "1200000000000000008",
+        "tos_role_id": "1200000000000000009"
+      }
+    },
+    "tables": {
+      "account_identity_bindings": 0,
+      "account_job_submissions": 0,
+      "account_profiles": 0,
+      "account_renames": 0,
+      "account_role_assignments": 0,
+      "account_roles": 0,
+      "accounts": 0,
+      "admin_alert_config": 0,
+      "admin_alert_receipts": 0,
+      "auth_state": 1,
+      "bot_message_history": 0,
+      "credentials": 0,
+      "destination_catalog_state": 0,
+      "household_access_history": 0,
+      "household_accounts": 0,
+      "household_cutovers": 0,
+      "household_migrations": 0,
+      "household_upgrades": 1,
+      "identity_review_exceptions": 0,
+      "identity_role_sync_tasks": 0,
+      "job_queue": 0,
+      "job_retention": 0,
+      "job_retention_config": 0,
+      "job_summaries": 0,
+      "jobs": 0,
+      "links": 0,
+      "media_ownership": 0,
+      "media_server_identities": 1,
+      "memberships": 0,
+      "migration_drafts": 0,
+      "migration_playlists": 0,
+      "migration_source_bindings": 0,
+      "migration_submissions": 0,
+      "new_subscriber_policy": 0,
+      "pending_migration_creations": 0,
+      "role_reconciliation": 0,
+      "setting_revisions": 11,
+      "settings": 1,
+      "source_snapshot_state": 0,
+      "stripe_entitlement_policy": 0,
+      "stripe_integration_state": 1,
+      "stripe_role_cleanup_policy": 0,
+      "subscriptions": 0,
+      "user_mappings": 0
+    }
+  },
+  "not_carried": {
+    "automatic_switches": {
+      "auto_create_new_subscribers": false,
+      "auto_provision": false,
+      "auto_disable": false
+    }
+  },
+  "tables": {
+    "account_identity_bindings": 0,
+    "account_job_submissions": 0,
+    "account_profiles": 0,
+    "account_renames": 0,
+    "account_role_assignments": 0,
+    "account_roles": 0,
+    "accounts": 0,
+    "admin_alert_config": 0,
+    "admin_alert_receipts": 0,
+    "auth_state": 1,
+    "bot_message_history": 0,
+    "credentials": 0,
+    "destination_catalog_state": 0,
+    "household_access_history": 0,
+    "household_accounts": 0,
+    "household_cutovers": 0,
+    "household_migrations": 0,
+    "household_upgrades": 1,
+    "identity_review_exceptions": 0,
+    "identity_role_sync_tasks": 0,
+    "job_queue": 0,
+    "job_retention": 0,
+    "job_retention_config": 0,
+    "job_summaries": 0,
+    "jobs": 0,
+    "links": 0,
+    "media_ownership": 0,
+    "media_server_identities": 1,
+    "memberships": 0,
+    "migration_drafts": 0,
+    "migration_playlists": 0,
+    "migration_source_bindings": 0,
+    "migration_submissions": 0,
+    "new_subscriber_policy": 0,
+    "pending_migration_creations": 0,
+    "role_reconciliation": 0,
+    "setting_revisions": 11,
+    "settings": 1,
+    "source_snapshot_state": 0,
+    "stripe_entitlement_policy": 0,
+    "stripe_integration_state": 1,
+    "stripe_role_cleanup_policy": 0,
+    "subscriptions": 0,
+    "user_mappings": 0
+  }
+}

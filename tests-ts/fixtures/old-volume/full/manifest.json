@@ -1,0 +1,233 @@
+{
+  "variant": "full",
+  "holds": "Everything configured and used, with the automatic switches on, one finished, one running and one waiting job.",
+  "written_by": { "version": "0.45.0", "commit": "647d4bc" },
+  "runtime": {
+    "node": "22.23.2",
+    "sqlite": "3.53.4",
+    "packages": {
+      "fastify": "5.12.7",
+      "discord.js": "14.27.0",
+      "@discordjs/rest": "2.6.3",
+      "@discordjs/ws": "1.2.3",
+      "ws": "8.23.4",
+      "undici": "6.29.1"
+    }
+  },
+  "user_version": 0,
+  "files": {
+    "jellyport.db": {
+      "bytes": 454656,
+      "sha256": "0ea0da6ddfe33874cc0778c18e0b698816d9531abdd17f4837f48d8e08026a1b"
+    },
+    "jellyport.db-shm": {
+      "bytes": 32768,
+      "sha256": "7fe0a6fc57795bb090ea4ba123e612b7f0d2dbf7a11acd99273f50842f2ab443"
+    },
+    "jellyport.db-wal": {
+      "bytes": 288432,
+      "sha256": "aa6ac87f9116f45e29e63677b6c4bf7fc7114e8da97a8e8272131532313b1761"
+    },
+    "secret.key": {
+      "bytes": 44,
+      "sha256": "a9c53ccc048321a8f47cff7a9b35492c23e4d331190098771f6fafc771b2c10f"
+    }
+  },
+  "carried": {
+    "sign_in": "configured",
+    "jellyfin": {
+      "settings_address": "http://jellyfin.old-volume.test:8096",
+      "sign_in_address": "http://jellyfin.old-volume.test:8096",
+      "api_key": "synthetic-jellyfin-key-second",
+      "api_key_name": "Jellyport replacement key",
+      "server_id": "0000000000000000000000000001e11f",
+      "public_address": "https://members.old-volume.test/watch",
+      "template_account_id": "0000000000000000000000000000da7a"
+    },
+    "emby": {
+      "address": "http://emby-moved.old-volume.test:8096",
+      "api_key": "synthetic-emby-key",
+      "server_id": "00000000000000000000000000000eb1"
+    },
+    "path_mappings": [
+      { "source": "/mnt/emby/movies", "target": "/media/movies" },
+      { "source": "/mnt/emby/shows", "target": "/media/shows" }
+    ],
+    "discord_enabled": true,
+    "discord": {
+      "token": "NOT_A_REAL_DISCORD_TOKEN_JELLYPORT_OLD_VOLUME_FIXTURE_00",
+      "application_id": "1200000000000000002",
+      "server_id": "1200000000000000001"
+    },
+    "roles": {
+      "plans": [
+        { "name": "Sloop", "role_id": "1200000000000000005", "accounts": 1 },
+        { "name": "Brigantine", "role_id": "1200000000000000006", "accounts": 2 },
+        { "name": "Galleon", "role_id": "1200000000000000007", "accounts": 3 }
+      ],
+      "verified_role_id": "1200000000000000008",
+      "tos_role_id": "1200000000000000009"
+    }
+  },
+  "auth_state": {
+    "kind": "configured",
+    "serverUrl": "http://jellyfin.old-volume.test:8096",
+    "serverId": "0000000000000000000000000001e11f",
+    "apiKeyName": "Jellyport replacement key"
+  },
+  "identity_rows": {
+    "emby": {
+      "kind": "emby",
+      "id": "00000000000000000000000000000eb1",
+      "address": "http://emby-moved.old-volume.test:8096",
+      "storage": "http://emby.old-volume.test:8096"
+    },
+    "jellyfin": {
+      "kind": "jellyfin",
+      "id": "0000000000000000000000000001e11f",
+      "address": "http://jellyfin.old-volume.test:8096",
+      "storage": "http://jellyfin.old-volume.test:8096"
+    }
+  },
+  "without_wal": {
+    "differs": [
+      "jellyfin.api_key",
+      "jellyfin.api_key_name",
+      "jellyfin.public_address",
+      "emby.address",
+      "path_mappings"
+    ],
+    "carried": {
+      "sign_in": "configured",
+      "jellyfin": {
+        "settings_address": "http://jellyfin.old-volume.test:8096",
+        "sign_in_address": "http://jellyfin.old-volume.test:8096",
+        "api_key": "synthetic-jellyfin-key-first",
+        "api_key_name": "Jellyport first key",
+        "server_id": "0000000000000000000000000001e11f",
+        "public_address": "https://watch.old-volume.test",
+        "template_account_id": "0000000000000000000000000000da7a"
+      },
+      "emby": {
+        "address": "http://emby.old-volume.test:8096",
+        "api_key": "synthetic-emby-key",
+        "server_id": "00000000000000000000000000000eb1"
+      },
+      "path_mappings": [{ "source": "/mnt/emby/movies", "target": "/media/movies" }],
+      "discord_enabled": true,
+      "discord": {
+        "token": "NOT_A_REAL_DISCORD_TOKEN_JELLYPORT_OLD_VOLUME_FIXTURE_00",
+        "application_id": "1200000000000000002",
+        "server_id": "1200000000000000001"
+      },
+      "roles": {
+        "plans": [
+          { "name": "Sloop", "role_id": "1200000000000000005", "accounts": 1 },
+          { "name": "Brigantine", "role_id": "1200000000000000006", "accounts": 2 },
+          { "name": "Galleon", "role_id": "1200000000000000007", "accounts": 3 }
+        ],
+        "verified_role_id": "1200000000000000008",
+        "tos_role_id": "1200000000000000009"
+      }
+    },
+    "tables": {
+      "account_identity_bindings": 2,
+      "account_job_submissions": 0,
+      "account_profiles": 0,
+      "account_renames": 0,
+      "account_role_assignments": 0,
+      "account_roles": 0,
+      "accounts": 1,
+      "admin_alert_config": 0,
+      "admin_alert_receipts": 0,
+      "auth_state": 1,
+      "bot_message_history": 1,
+      "credentials": 0,
+      "destination_catalog_state": 0,
+      "household_access_history": 0,
+      "household_accounts": 0,
+      "household_cutovers": 0,
+      "household_migrations": 0,
+      "household_upgrades": 1,
+      "identity_review_exceptions": 0,
+      "identity_role_sync_tasks": 0,
+      "job_queue": 0,
+      "job_retention": 1,
+      "job_retention_config": 0,
+      "job_summaries": 1,
+      "jobs": 1,
+      "links": 1,
+      "media_ownership": 0,
+      "media_server_identities": 2,
+      "memberships": 1,
+      "migration_drafts": 0,
+      "migration_playlists": 0,
+      "migration_source_bindings": 0,
+      "migration_submissions": 0,
+      "new_subscriber_policy": 1,
+      "pending_migration_creations": 0,
+      "role_reconciliation": 1,
+      "setting_revisions": 17,
+      "settings": 1,
+      "source_snapshot_state": 0,
+      "stripe_entitlement_policy": 0,
+      "stripe_integration_state": 1,
+      "stripe_role_cleanup_policy": 0,
+      "subscriptions": 1,
+      "user_mappings": 1
+    }
+  },
+  "not_carried": {
+    "automatic_switches": {
+      "auto_create_new_subscribers": true,
+      "auto_provision": true,
+      "auto_disable": true
+    }
+  },
+  "tables": {
+    "account_identity_bindings": 2,
+    "account_job_submissions": 0,
+    "account_profiles": 0,
+    "account_renames": 0,
+    "account_role_assignments": 0,
+    "account_roles": 0,
+    "accounts": 1,
+    "admin_alert_config": 0,
+    "admin_alert_receipts": 0,
+    "auth_state": 1,
+    "bot_message_history": 1,
+    "credentials": 0,
+    "destination_catalog_state": 0,
+    "household_access_history": 0,
+    "household_accounts": 0,
+    "household_cutovers": 0,
+    "household_migrations": 0,
+    "household_upgrades": 1,
+    "identity_review_exceptions": 0,
+    "identity_role_sync_tasks": 0,
+    "job_queue": 1,
+    "job_retention": 3,
+    "job_retention_config": 0,
+    "job_summaries": 3,
+    "jobs": 3,
+    "links": 1,
+    "media_ownership": 0,
+    "media_server_identities": 2,
+    "memberships": 1,
+    "migration_drafts": 0,
+    "migration_playlists": 0,
+    "migration_source_bindings": 0,
+    "migration_submissions": 0,
+    "new_subscriber_policy": 1,
+    "pending_migration_creations": 0,
+    "role_reconciliation": 1,
+    "setting_revisions": 17,
+    "settings": 1,
+    "source_snapshot_state": 0,
+    "stripe_entitlement_policy": 0,
+    "stripe_integration_state": 1,
+    "stripe_role_cleanup_policy": 0,
+    "subscriptions": 1,
+    "user_mappings": 1
+  }
+}

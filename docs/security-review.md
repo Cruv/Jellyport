@@ -322,7 +322,7 @@ An authenticated administrator can replace the background key by submitting a pr
 
 An encrypted record separates each server's authenticated identity and current transport address from the original keys used by the relationship stores. An approved move preserves those keys only for the same server. Pairing checks the original Jellyfin server ID. Emby uses stored server evidence or an authenticated comparison with the old address. A changed or unverified identity cannot authorize a move. In-flight operations continue to check the transport and account details they approved.
 
-Households assemble each slot from existing confirmed ownership, exact mappings, lifecycle links, roles, Family flags and current billing evidence. Conflicting IDs do not create an inferred pair. Per-source migration state is encrypted and keyed by the source server and user IDs. Clearing an Activity report leaves the last verified sync available. Older jobs lacking source bindings cannot establish one. The upgrade regression uses a [reproducible synthetic database](../tests-ts/fixtures/generate-household-bdc7d6b.mjs) exported from the audited revision.
+Households assemble each slot from existing confirmed ownership, exact mappings, lifecycle links, roles, Family flags and current billing evidence. Conflicting IDs do not create an inferred pair. Per-source migration state is encrypted and keyed by the source server and user IDs. Clearing an Activity report leaves the last verified sync available. Older jobs lacking source bindings cannot establish one. The upgrade regression uses a reproducible synthetic database exported from the audited revision.
 
 ## Passive check results and residual findings
 

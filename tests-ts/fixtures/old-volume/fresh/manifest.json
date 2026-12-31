@@ -1,0 +1,107 @@
+{
+  "variant": "fresh",
+  "holds": "The first start, with nothing configured and no settings row.",
+  "written_by": { "version": "0.45.0", "commit": "647d4bc" },
+  "runtime": {
+    "node": "22.23.2",
+    "sqlite": "3.53.4",
+    "packages": {
+      "fastify": "5.12.7",
+      "discord.js": "14.27.0",
+      "@discordjs/rest": "2.6.3",
+      "@discordjs/ws": "1.2.3",
+      "ws": "8.23.4",
+      "undici": "6.29.1"
+    }
+  },
+  "user_version": 0,
+  "files": {
+    "jellyport.db": {
+      "bytes": 4096,
+      "sha256": "2e96884c16791c7d4bde90a6db2c9da33c2a2aab3e52088adc148c368552a423"
+    },
+    "jellyport.db-shm": {
+      "bytes": 32768,
+      "sha256": "e878b98dab4a2c1e1a89871dc2fa0430cc6659e35ae560e619103d9915fb2be4"
+    },
+    "jellyport.db-wal": {
+      "bytes": 1108312,
+      "sha256": "001308f9ba96e3dc36a128203a52ec91bce3772e28d7275cd8b113479e07bb60"
+    },
+    "secret.key": {
+      "bytes": 44,
+      "sha256": "c3a67aad6c6c626c799675e1e221e58fbcadece4fc02bd83e39bdc3c25172393"
+    }
+  },
+  "carried": {
+    "sign_in": "pending",
+    "jellyfin": null,
+    "emby": null,
+    "path_mappings": [],
+    "discord_enabled": false,
+    "discord": null,
+    "roles": null
+  },
+  "auth_state": { "kind": "pending" },
+  "identity_rows": {},
+  "without_wal": {
+    "differs": [
+      "sign_in",
+      "jellyfin",
+      "emby",
+      "path_mappings",
+      "discord_enabled",
+      "discord",
+      "roles"
+    ],
+    "carried": null,
+    "tables": {}
+  },
+  "not_carried": { "automatic_switches": null },
+  "tables": {
+    "account_identity_bindings": 0,
+    "account_job_submissions": 0,
+    "account_profiles": 0,
+    "account_renames": 0,
+    "account_role_assignments": 0,
+    "account_roles": 0,
+    "accounts": 0,
+    "admin_alert_config": 0,
+    "admin_alert_receipts": 0,
+    "auth_state": 1,
+    "bot_message_history": 0,
+    "credentials": 0,
+    "destination_catalog_state": 0,
+    "household_access_history": 0,
+    "household_accounts": 0,
+    "household_cutovers": 0,
+    "household_migrations": 0,
+    "household_upgrades": 1,
+    "identity_review_exceptions": 0,
+    "identity_role_sync_tasks": 0,
+    "job_queue": 0,
+    "job_retention": 0,
+    "job_retention_config": 0,
+    "job_summaries": 0,
+    "jobs": 0,
+    "links": 0,
+    "media_ownership": 0,
+    "media_server_identities": 0,
+    "memberships": 0,
+    "migration_drafts": 0,
+    "migration_playlists": 0,
+    "migration_source_bindings": 0,
+    "migration_submissions": 0,
+    "new_subscriber_policy": 0,
+    "pending_migration_creations": 0,
+    "role_reconciliation": 0,
+    "setting_revisions": 0,
+    "settings": 0,
+    "source_snapshot_state": 0,
+    "stripe_entitlement_policy": 0,
+    "stripe_integration_state": 1,
+    "stripe_role_cleanup_policy": 0,
+    "subscriptions": 0,
+    "user_mappings": 0
+  }
+}

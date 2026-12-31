@@ -21,12 +21,13 @@ export interface DataFiles {
   /**
    * Whoever walks through it and opens what is there passes `lock` over: opening and closing that
    * file frees the lock without a word. A test keeps the name and the property out of all other
-   * files, but it cannot see a walk that opens whatever it finds.
+   * files, but it cannot see a walk that opens whatever it finds, nor `cpSync` or `rmSync` of the
+   * whole folder.
    */
   readonly folder: string;
   readonly database: string;
   readonly key: string;
-  /** Only `lock.ts` may open it. */
+  /** Always empty. Only `lock.ts` may open it, and nothing may write into it. */
   readonly lock: string;
   /** The new database until it is complete. */
   readonly unfinished: string;

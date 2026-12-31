@@ -3,24 +3,28 @@
  * the operating system decides.
  */
 import { execFileSync } from 'node:child_process';
-import {
+import fs, {
   chmodSync,
   copyFileSync,
   cpSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { parseSync } from 'vite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Records } from '../server/contracts.js';
 import { openRecords } from '../server/db/index.js';
@@ -40,6 +44,7 @@ vi.setConfig({ testTimeout: 60_000 });
 
 const LOCK = 'jellyport-1.lock';
 const REFUSED = 'already_running';
+const UNUSABLE = 'lock_unusable';
 /** What lies in the folder while the app runs on it, and once it is closed. */
 const CLOSED = ['jellyport-1.db', 'jellyport-1.key', LOCK];
 const OPEN = ['jellyport-1.db', 'jellyport-1.db-shm', 'jellyport-1.db-wal', ...CLOSED.slice(1)];
@@ -72,21 +77,97 @@ async function tryHere(data_dir = folder): Promise<string> {
     return String((error as { code?: unknown }).code);
   }
 }
+interface Node {
+  readonly type: string;
+  readonly start: number;
+  readonly end: number;
+  readonly [key: string]: unknown;
+}
+/**
+ * Where code takes what `dataFiles` gives as a whole, and so the lock file with it. Allowed is to
+ * read one property by its name, to take some apart by name, and to keep it under a name, which is
+ * then followed in the same file.
+ */
+function takenWhole({ text, program }: { text: string; program: unknown }): string[] {
+  const nodes: { node: Node; parent: Node | null }[] = [];
+  const walk = (value: unknown, parent: Node | null): void => {
+    if (Array.isArray(value)) for (const one of value) walk(one, parent);
+    else if (value && typeof value === 'object') {
+      const node = typeof (value as Node).type === 'string' ? (value as Node) : null;
+      if (node) nodes.push({ node, parent });
+      for (const inner of Object.values(value)) walk(inner, node ?? parent);
+    }
+  };
+  walk(program, null);
+  const nameOf = (value: unknown) => String((value as Node | null)?.name);
+  const given = (node: Node) =>
+    node.type === 'CallExpression' && nameOf(node.callee) === 'dataFiles';
+  /** Variables and properties that hold it: by what they are given, or by their type. */
+  const variables = new Set<string>();
+  const properties = new Set<string>();
+  const typed = (node: Node) =>
+    /^:\s*(?:Readonly<)?DataFiles\b/.test(
+      node.typeAnnotation ? text.slice((node.typeAnnotation as Node).start) : '',
+    );
+  for (const { node, parent } of nodes) {
+    if (node.type === 'Identifier' && typed(node)) variables.add(nameOf(node));
+    if (node.type === 'PropertyDefinition' && typed(node)) properties.add(nameOf(node.key));
+    if (!given(node)) continue;
+    if (parent?.type === 'VariableDeclarator') variables.add(nameOf(parent.id));
+    if (parent?.type === 'AssignmentExpression') {
+      const to = parent.left as Node;
+      if (to.type === 'MemberExpression') properties.add(nameOf(to.property));
+      else variables.add(nameOf(to));
+    }
+    if (parent?.type === 'PropertyDefinition') properties.add(nameOf(parent.key));
+  }
+  const held = (node: Node) =>
+    given(node) ||
+    (node.type === 'Identifier' && variables.has(nameOf(node))) ||
+    (node.type === 'MemberExpression' && properties.has(nameOf(node.property)));
+  const allowed = (node: Node, parent: Node | null) => {
+    switch (parent?.type) {
+      case 'MemberExpression':
+        // Also the name of a property that is only called the same.
+        return !parent.computed || (parent.property !== node && parent.object !== node);
+      case 'VariableDeclarator': {
+        const { id, init } = parent as unknown as { id: Node; init: Node };
+        if (init !== node || id.type === 'Identifier') return true;
+        return !(id.properties as Node[] | undefined)?.some(({ type }) => type === 'RestElement');
+      }
+      case 'AssignmentExpression':
+        return parent.left === node || given(node);
+      case 'PropertyDefinition':
+      case 'Property':
+        return parent.key === node && parent.value !== node;
+      // A parameter of that name. As an argument it is handed on whole.
+      case 'ArrowFunctionExpression':
+      case 'FunctionExpression':
+      case 'FunctionDeclaration':
+        return parent.body !== node;
+      default:
+        return false;
+    }
+  };
+  return nodes
+    .filter(({ node, parent }) => held(node) && !allowed(node, parent))
+    .map(({ node, parent }) => text.slice((parent ?? node).start, (parent ?? node).end));
+}
 /** As a person does it. A write in this process would itself free the lock that it holds. */
-const writeFileByAnother = (path: string, line: string) =>
-  execFileSync('/bin/sh', ['-c', 'echo "$1" > "$2"', 'sh', line, path]);
+const writeByAnother = (path: string, text: string) =>
+  execFileSync('/bin/sh', ['-c', 'printf %s "$1" > "$2"', 'sh', text, path]);
 const names = (path = folder) => readdirSync(path).sort();
 /**
  * Every file with its times and content. The lock is only looked at from outside, because reading
- * it here would free it if this process holds it.
+ * it here would free it if this process holds it. `unheld` reads it too.
  */
-const all = (path = folder) =>
+const all = (path = folder, unheld = false) =>
   readdirSync(path, { recursive: true, encoding: 'utf8' })
     .sort()
     .map((name) => {
       const file = join(path, name);
       const { ino, mode, size, mtimeMs } = lstatSync(file);
-      const whole = lstatSync(file).isFile() && name !== LOCK;
+      const whole = lstatSync(file).isFile() && (unheld || name !== LOCK);
       return [name, ino, mode, size, mtimeMs, whole && readFileSync(file, 'latin1')];
     });
 
@@ -232,77 +313,143 @@ describe('the lock file', () => {
     expect(names()).toEqual([]);
   });
 
-  it('with a text in it does not stop the start, and holds the folder all the same', async () => {
-    mkdirSync(folder);
-    writeFileSync(lock(), 'Somebody wrote a line in here.\n');
+  it.each([
+    ['an app', {}],
+    ['an observe-only start', { observeOnly: true }],
+    ['a demo', { demo: true }],
+  ])('never has a byte in it, and no file beside it: %s', async (_title, options) => {
+    const seen: Record<string, unknown> = {};
+    const look = (when: string) => {
+      seen[when] = [statSync(lock()).size, ...names().filter((name) => name.startsWith(LOCK))];
+    };
+    const [second, killed] = await Promise.all([startProcess(), startProcess()]);
+    for (const start of ['first', 'later']) {
+      const app = await createApp({ dataDir: folder, log: () => {}, ...options });
+      look(`${start} start, held`);
+      expect(await second.open(folder)).toBe(REFUSED);
+      look(`${start} start, a second one refused`);
+      await app.close();
+      look(`${start} start, stopped`);
+    }
+    runCommand('reset-auth.ts', [], folder);
+    look('reset-auth');
+    const { demo = false, observeOnly: observe_only = false } = options as AppOptions;
+    const holds = demo ? killed.app(folder, true) : killed.open(folder, { observe_only });
+    expect(await holds).toBe('open');
+    look('held by another');
+    await killed.kill();
+    look('killed');
+    expect(Object.keys(seen)).toHaveLength(9);
+    for (const [when, found] of Object.entries(seen))
+      expect({ when, found }).toEqual({ when, found: [0, LOCK] });
+  });
+
+  /** A database of SQLite as bytes, with some of them replaced. */
+  const database = (mode: string, change: Readonly<Record<number, number>> = {}) => {
+    const path = join(root, 'other.db');
+    const db = new DatabaseSync(path);
+    db.exec(`PRAGMA journal_mode = ${mode}; CREATE TABLE a (b); INSERT INTO a VALUES (1)`);
+    db.close();
+    const bytes = readFileSync(path);
+    rmSync(path);
+    for (const [at, value] of Object.entries(change)) bytes[Number(at)] = value;
+    return bytes;
+  };
+  const KEY = 'jellyport-1.key';
+
+  it.each<[string, () => unknown]>([
+    ['a text', () => writeFileSync(lock(), 'Somebody wrote a line in here.\n')],
+    ['half a database', () => writeFileSync(lock(), database('DELETE').subarray(0, 4_096))],
+    ['a whole database', () => writeFileSync(lock(), database('DELETE'))],
+    ['a whole database in WAL mode', () => writeFileSync(lock(), database('WAL'))],
+    [
+      'a database that a newer SQLite writes',
+      () => writeFileSync(lock(), database('DELETE', { 18: 9 })),
+    ],
+    [
+      'a database of a newer schema format',
+      () => writeFileSync(lock(), database('DELETE', { 47: 9 })),
+    ],
+    ['the key under a second name', () => linkSync(join(folder, KEY), lock())],
+    ['a link to the key', () => symlinkSync(KEY, lock())],
+    ['a link to nothing', () => symlinkSync(join(root, 'nothing'), lock())],
+    ['a folder', () => mkdirSync(lock())],
+    ['a pipe', () => execFileSync('mkfifo', [lock()])],
+  ])('that is %s is refused by its name, and nothing is touched', async (_title, make) => {
+    expect(await tryHere()).toBe('open');
+    rmSync(lock());
+    make();
+    const before = [all(folder, true), all(root).map(([name]) => name)];
+    const refused = {
+      code: 1,
+      said: `Jellyport could not start. ${startupFailureDetail(new StartError(UNUSABLE))}\n`,
+    };
+    expect(refused.said).toContain(LOCK);
+    const unchanged = () =>
+      expect([all(folder, true), all(root).map(([name]) => name)]).toEqual(before);
+    expect(await startWholeApp(folder)).toMatchObject(refused);
+    unchanged();
+    // Neither of two is told that the other one runs.
+    const both = await Promise.all([startWholeApp(folder), startWholeApp(folder)]);
+    expect(both).toMatchObject([refused, refused]);
+    unchanged();
+    // As the sentence tells the owner.
+    renameSync(lock(), join(root, 'moved'));
+    expect(await tryHere()).toBe('open');
+  });
+
+  it('with a second name, as a backup of hard links gives it, starts and holds', async () => {
+    expect(await tryHere()).toBe('open');
+    linkSync(lock(), join(root, 'second name'));
     await open();
-    expect(statSync(lock()).size).toBe(0);
+    expect(lstatSync(lock())).toMatchObject({ nlink: 2, size: 0 });
     expect(await (await startProcess()).open(folder)).toBe(REFUSED);
   });
 
-  it.each([
-    ['another text', Buffer.from('x')],
-    ['zeros', Buffer.alloc(5_000)],
-    ['the beginning of a database', Buffer.from('SQLite format 3\0')],
-    ['half a database', 'half'],
-    ['a database', 'whole'],
-  ])('with %s in it does not stop the start either', async (_title, content) => {
-    mkdirSync(folder);
-    const other = join(root, 'other.db');
-    const db = new DatabaseSync(other);
-    db.exec('CREATE TABLE a (b)');
-    db.close();
-    const whole = readFileSync(other);
-    const bytes = content === 'half' ? whole.subarray(0, whole.length / 2) : whole;
-    writeFileSync(lock(), typeof content === 'string' ? bytes : content);
+  it.each<[string, () => unknown]>([
+    ['a text', () => writeFileSync(lock(), 'Somebody wrote a line in here.\n')],
+    ['half a database', () => writeFileSync(lock(), database('DELETE').subarray(0, 4_096))],
+    ['a link to the key', () => (rmSync(lock()), symlinkSync(KEY, lock()))],
+  ])('that becomes %s after it was looked at is refused too, untouched', async (_title, change) => {
     expect(await tryHere()).toBe('open');
+    const look = fs.lstatSync;
+    let before: unknown;
+    fs.lstatSync = ((path: string) => {
+      const found = look(path);
+      fs.lstatSync = look;
+      syncBuiltinESMExports();
+      change();
+      before = all(folder, true);
+      return found;
+    }) as typeof look;
+    syncBuiltinESMExports();
+    try {
+      expect(await tryHere()).toBe(UNUSABLE);
+    } finally {
+      fs.lstatSync = look;
+      syncBuiltinESMExports();
+    }
+    expect(before).toBeDefined();
+    expect(all(folder, true)).toEqual(before);
   });
 
   it('is still held after this process tried again, whatever somebody wrote in it', async () => {
     const second = await startProcess();
-    await open();
-    for (let round = 0; round < 20; round++) {
-      writeFileByAnother(lock(), 'Somebody wrote a line in here.');
+    const records = await open();
+    const text = 'Somebody wrote a line in here.\n';
+    for (let round = 0; round < 10; round++) {
+      writeByAnother(lock(), text);
+      expect(await Promise.all([second.open(folder), tryHere()])).toEqual([UNUSABLE, UNUSABLE]);
+      writeByAnother(lock(), '');
       // Both at once: the second would get in as soon as the try here had freed the lock.
       expect(await Promise.all([second.open(folder), tryHere()])).toEqual([REFUSED, REFUSED]);
     }
     expect(await second.open(folder)).toBe(REFUSED);
+    // Not even the end of the holder writes into it.
+    writeByAnother(lock(), text);
+    records.close();
+    expect(readFileSync(lock(), 'utf8')).toBe(text);
   });
-
-  it('with a text in it lets exactly one of two starts at the same moment in', async () => {
-    const both = await Promise.all([startProcess(), startProcess()]);
-    for (let round = 0; round < 4; round++) {
-      folder = join(root, `round-${round}`);
-      mkdirSync(folder);
-      writeFileSync(lock(), 'Somebody wrote a line in here.\n');
-      const answers = await Promise.all(both.map((one) => one.open(folder)));
-      expect(answers.toSorted()).toEqual([REFUSED, 'open']);
-      await both[answers.indexOf('open')]!.close();
-    }
-  });
-
-  it.each(['a link to the key', 'a link to nothing', 'a folder'])(
-    'that is %s is refused by its name, and nothing is touched',
-    async (what) => {
-      expect(await tryHere()).toBe('open');
-      const nothing = join(root, 'nothing');
-      rmSync(lock());
-      if (what === 'a folder') mkdirSync(lock());
-      else symlinkSync(what === 'a link to nothing' ? nothing : 'jellyport-1.key', lock());
-      const before = all();
-      const { code, said } = await startWholeApp(folder);
-      expect(code).toBe(1);
-      expect(said).toBe(
-        `Jellyport could not start. ${startupFailureDetail(new StartError('lock_not_a_file'))}\n`,
-      );
-      expect(said).toContain(LOCK);
-      // The key and all else, to the byte.
-      expect(all()).toEqual(before);
-      expect(existsSync(nothing)).toBe(false);
-      rmSync(lock(), { recursive: true });
-      expect(await tryHere()).toBe('open');
-    },
-  );
 
   it('is held by nothing that only looks like a lock', () => {
     // @ts-expect-error Only `takeLock` makes one.
@@ -534,7 +681,7 @@ describe('a second whole app', () => {
   it('cannot come from anywhere in the product but the one place that takes the lock', () => {
     const server = join(import.meta.dirname, '../server');
     const files = readdirSync(server, { recursive: true, encoding: 'utf8' }).filter((name) =>
-      name.endsWith('.ts'),
+      /\.[cm]?ts$/.test(name),
     );
     const having = (what: RegExp) =>
       files.filter((name) => what.test(readFileSync(join(server, name), 'utf8'))).sort();
@@ -546,15 +693,55 @@ describe('a second whole app', () => {
     expect(having(/\btakeLock\(/)).toEqual(['db/lock.ts', 'db/open.ts']);
 
     // Nor does anything else name the lock file, because reading it frees it. Comments may.
-    const code = (name: string) =>
-      readFileSync(join(server, name), 'utf8')
-        .replace(/^\s*\/\*.*?\*\//gm, '')
-        .replace(/^\s*(?:\/\*|\*|\/\/).*$/gm, '')
-        .replace(/\s\/\/\s.*$/gm, '');
+    const parsed = (name: string) => {
+      const text = readFileSync(join(server, name), 'utf8');
+      const { program, comments, errors } = parseSync(name, text);
+      expect(errors).toEqual([]);
+      return { text, program, comments };
+    };
+    const code = (name: string) => {
+      const { text, comments } = parsed(name);
+      let end = 0;
+      const kept = comments.map((comment) => {
+        const before = text.slice(end, comment.start);
+        end = comment.end;
+        return before;
+      });
+      return [...kept, text.slice(end)].join(' ');
+    };
     const naming = (what: RegExp) => files.filter((name) => what.test(code(name))).sort();
     expect(naming(/jellyport-1\.lock/i)).toEqual(['db/files.ts', 'startup.ts']);
     // The property of `DataFiles`, however it is reached: `.lock`, `{ lock }` or `['lock']`.
     expect(naming(/(?<!jellyport-1\.)\block\b/)).toEqual(['db/files.ts', 'db/open.ts']);
+    // Nor does it get there without the name: `Object.values`, `entries` or `keys`, or a spread.
+    const outside = files.filter((name) => !name.startsWith('db/'));
+    expect(outside.flatMap((name) => takenWhole(parsed(name)))).toEqual([]);
+  });
+
+  it.each([
+    'Object.values(dataFiles(dir))',
+    'Object.entries(dataFiles(dir))',
+    'Object.keys(dataFiles(dir))',
+    '({ ...dataFiles(dir) })',
+    'const files = dataFiles(dir); Object.values(files)',
+    'const files = dataFiles(dir); read({ ...files })',
+    'const { key, ...others } = dataFiles(dir)',
+    'const files = dataFiles(dir); const { key, ...others } = files',
+    'const files = dataFiles(dir); for (const name in files) read(files[name])',
+    'class A { constructor() { this.files = dataFiles(dir) } all() { return Object.values(this.files) } }',
+    'const all = (files: DataFiles) => Object.values(files)',
+  ])('is not reached through all files at once: %s', (text) => {
+    expect(takenWhole({ text, program: parseSync('a.ts', text).program })).not.toEqual([]);
+  });
+
+  it.each([
+    'read(dataFiles(dir).key)',
+    'const files = dataFiles(dir); read(files.key)',
+    'const { key, database } = dataFiles(dir)',
+    'class A { private readonly files: DataFiles; constructor() { this.files = dataFiles(dir) } b() { return this.files.key } }',
+    'const files = list(); Object.values(files)',
+  ])('may be passed by: %s', (text) => {
+    expect(takenWhole({ text, program: parseSync('a.ts', text).program })).toEqual([]);
   });
 });
 

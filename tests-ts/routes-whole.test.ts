@@ -172,12 +172,7 @@ it('copies again exactly the pairs of a copy that was not clean', async () => {
   });
   await t.signIn();
   await t.everybody();
-  for (const file of ['jellyfin', 'emby_history'] as const)
-    await t.until(async () => {
-      const status = (await t.ask('GET /api/settings')).body.backups.status[file];
-      if (!status.last_good_at && !status.running) await t.ask('POST /api/backups/run', { file });
-      return status.last_good_at !== null;
-    }, 20_000);
+  await t.files();
   const fault = t.world.inject({
     service: 'jellyfin',
     call: 'set_marks',
@@ -189,7 +184,7 @@ it('copies again exactly the pairs of a copy that was not clean', async () => {
     jellyfin: t.account('jellyfin', 'juniper').id,
   };
   const first = await t.onceOffered('POST /api/people/:id/move', 'juniper', { pairs: [pair] });
-  await t.until(() => t.work(first.body.id).state === 'stopped', 20_000);
+  await t.workIs(first.body.id, ({ state }) => state === 'stopped');
   fault.remove();
   const [need] = (await t.page('juniper')).needs;
   if (need?.code !== 'work_stopped') throw new Error('It does not ask: ' + need?.code);
@@ -211,12 +206,7 @@ it('copies by the answer of a question exactly the pairs that it names, not fewe
   });
   await t.signIn();
   await t.everybody();
-  for (const file of ['jellyfin', 'emby_history'] as const)
-    await t.until(async () => {
-      const status = (await t.ask('GET /api/settings')).body.backups.status[file];
-      if (!status.last_good_at && !status.running) await t.ask('POST /api/backups/run', { file });
-      return status.last_good_at !== null;
-    }, 20_000);
+  await t.files();
   const fault = t.world.inject({
     service: 'jellyfin',
     call: 'set_marks',
@@ -233,7 +223,7 @@ it('copies by the answer of a question exactly the pairs that it names, not fewe
     ],
   });
   expect(first.status).toBe(202);
-  await t.until(() => t.work(first.body.id).state === 'stopped', 20_000);
+  await t.workIs(first.body.id, ({ state }) => state === 'stopped');
   fault.remove();
   const page = await t.page('fenwick');
   const need = page.needs.find((each) => each.code === 'work_stopped');

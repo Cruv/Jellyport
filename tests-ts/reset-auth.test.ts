@@ -649,6 +649,7 @@ describe('the data folder', () => {
     const files = () =>
       readdirSync(directory)
         .filter((name) => name !== 'jellyport-1.lock')
+        .sort()
         .map((name) => [
           name,
           lstatSync(join(directory, name)).mtimeMs,
@@ -696,7 +697,9 @@ describe('the data folder', () => {
       materializeOldVolume('full', directory);
       rmSync(join(directory, 'secret.key'));
       const files = () =>
-        readdirSync(directory).map((name) => [name, readFileSync(join(directory, name))]);
+        readdirSync(directory)
+          .sort()
+          .map((name) => [name, readFileSync(join(directory, name))]);
       const before = files();
       const result = reset(directory, ...args);
       expect(result.status).toBe(1);

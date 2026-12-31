@@ -15,12 +15,7 @@ beforeAll(async () => {
   await t.signIn();
   await t.open();
   await t.everybody();
-  for (const file of ['jellyfin', 'emby_history'] as const)
-    await t.until(async () => {
-      const status = (await t.ask('GET /api/settings')).body.backups.status[file];
-      if (!status.last_good_at && !status.running) await t.ask('POST /api/backups/run', { file });
-      return status.last_good_at !== null;
-    }, 20_000);
+  await t.files();
   // Somebody who lost their plan, somebody whose plan is smaller, and a login that never arrived.
   await t.losesPlan('juniper');
   await t.roles('fenwick', 'sloop', 'verified', 'tos');
@@ -165,10 +160,10 @@ it('takes exactly what the page shows, and refuses every other step without savi
     const { status, body } = await t.tap(step.route, name, step.body);
     expect([name, step.what, status]).toEqual([name, step.what, 202]);
     kinds.add(kind(step));
-    await t.until(() => {
-      const work = t.work(body.id);
-      return work.finished_at !== null || work.waits_for === 'next_emby_file';
-    });
+    await t.workIs(
+      body.id,
+      ({ finished_at, waits_for }) => finished_at !== null || waits_for === 'next_emby_file',
+    );
     expect([name, step.what, repeatedWrites(t.writes())]).toEqual([name, step.what, []]);
   }
   expect(refused).toBeGreaterThan(50);

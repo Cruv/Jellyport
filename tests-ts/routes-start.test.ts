@@ -276,12 +276,7 @@ describe('what is joined to what', () => {
       prepare: (_change, world) => world.files.makeEmby(),
     });
     await t.everybody();
-    for (const file of ['jellyfin', 'emby_history'] as const)
-      await t.until(async () => {
-        const status = (await t.ask('GET /api/settings')).body.backups.status[file];
-        if (!status.last_good_at && !status.running) await t.ask('POST /api/backups/run', { file });
-        return status.last_good_at !== null;
-      }, 20_000);
+    await t.files();
     t.writes();
     const pairs = ['fenwick_2', 'fenwick_3'].map((name, n) => ({
       emby: t.account('emby', name).id,
@@ -297,7 +292,7 @@ describe('what is joined to what', () => {
     await hold.met;
     t.later(60 * 60 * MINUTE);
     hold.release();
-    await t.until(() => ['stopped', 'waiting'].includes(t.work(move.body.id).state));
+    await t.workIs(move.body.id, ({ state }) => ['stopped', 'waiting'].includes(state));
     const made = t.writes().filter(({ call }) => call === 'make_account');
     expect(made.map(({ target }) => target)).toEqual(['fenwick_2']);
   }, 40_000);

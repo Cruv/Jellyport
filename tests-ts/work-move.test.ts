@@ -538,11 +538,9 @@ describe('work for two pairs whose second one comes days later', () => {
     household(0);
     // It closes after the first copy, before anything of the second pair.
     const id = m.move(HOME, ['fenwick', [1, 'first']], ['fenwick_2', [2, 'second']]);
-    let closing: Promise<void> | null = null;
-    afterFirst(() => void (closing = m.work.engine.close()));
+    const closed = new Promise<void>((done) => afterFirst(() => done(m.work.engine.close())));
     m.work.engine.run();
-    await expect.poll(() => closing).not.toBeNull();
-    await closing;
+    await closed;
     await m.work.later(72 * HOUR);
     await m.work.restart();
     expect(await run(id)).toMatchObject({ state: 'stopped', code: 'history_not_ready' });
@@ -1313,12 +1311,12 @@ describe('a copy', () => {
   });
 
   it('that was clean when the app began to close is kept', async () => {
-    let closing: Promise<void> | null = null;
-    m.hooks.copied = () => void (closing = m.work.engine.close());
+    const closed = new Promise<void>((done) => {
+      m.hooks.copied = () => done(m.work.engine.close());
+    });
     const id = m.copy(COPIER, [COPIER, COPIER]);
     m.work.engine.run();
-    await expect.poll(() => closing).not.toBeNull();
-    await closing;
+    await closed;
     m.hooks.copied = null;
     expect(m.work.records.steps(id)).toMatchObject([
       { state: 'done', facts: { copy: { end: 'clean' } } },

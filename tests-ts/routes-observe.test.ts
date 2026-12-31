@@ -113,14 +113,17 @@ it('writes nothing outside, though work waits, Discord connects anew and a night
   }, 12_000);
   const night = (file: 'jellyfin_backup' | 'emby_history') =>
     t.records().savedState<{ last_scheduled_date?: string; active?: object }>(file).load();
-  await t.until(
-    () =>
-      (['jellyfin_backup', 'emby_history'] as const).every((file) => {
-        const state = night(file);
-        return state?.last_scheduled_date !== undefined && !state.active;
-      }),
-    20_000,
-  );
+  // A night is claimed before anything is asked for, and nothing is `active` yet right after that.
+  const over = () =>
+    (['jellyfin_backup', 'emby_history'] as const).every((file) => {
+      const state = night(file);
+      return state?.last_scheduled_date !== undefined && !state.active;
+    });
+  await t.until(async () => {
+    if (!over()) return false;
+    const { jellyfin, emby_history } = await status();
+    return !jellyfin.running && !emby_history.running && over();
+  }, 20_000);
 
   expect(t.world.takeWrites().filter(({ session }) => !session)).toEqual([]);
   expect({ work: t.work(id), steps: t.records().steps(id) }).toEqual(before);

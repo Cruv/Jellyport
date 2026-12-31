@@ -353,6 +353,11 @@ export interface Loss {
   readonly confirmed: boolean;
 }
 
+/** What a loss and "leave it" go by: records alone, no file and no list of matching. */
+type AboutLoss = Pick<Situation, 'person' | 'accounts'> & {
+  readonly world: Pick<World, 'records'>;
+};
+
 /**
  * What this person lost, or null. Never for free access, nor for somebody never seen to qualify.
  *
@@ -362,7 +367,7 @@ export interface Loss {
  * DECISION: `roles_changed` also takes in somebody who had lost their plan before the new baseline,
  * because `ever_qualified` is all that the records hold.
  */
-export function lossOf(it: Situation): Loss | null {
+export function lossOf(it: AboutLoss): Loss | null {
   const { person, world } = it;
   const { discord } = world.records.readings;
   if (person.keep !== 'plan') return null;
@@ -395,7 +400,7 @@ export function lossOf(it: Situation): Loss | null {
  * plan, as `paid_but_off` does.
  */
 export function leaveFact(
-  it: Situation,
+  it: AboutLoss & Pick<Situation, 'by_plan'>,
   question: Exclude<LeavableQuestion, 'work_stopped'>,
 ): PlainText | null {
   const { person } = it;
@@ -415,6 +420,19 @@ export function leaveFact(
       );
     }
   }
+}
+
+/** The same from the records, for a question that may no longer be asked. */
+export function leaveFactIn(
+  records: RecordsView,
+  person: Person,
+  question: LeavableQuestion,
+  work_id: WorkId | null,
+): PlainText | null {
+  if (question === 'work_stopped') return work_id === null ? null : String(work_id);
+  const accounts = accountsOf(records, person.id);
+  const by_plan = slotsCovered({ ...person, keep: 'plan' }, accounts, records.settings.plans);
+  return leaveFact({ person, accounts, by_plan, world: { records } }, question);
 }
 
 /** Whether the owner's "leave it" holds now. For `work_stopped` the fact is the ID of the work. */
@@ -441,6 +459,8 @@ export function lastAttempts(world: World, work: Work): readonly Step[] {
 const isMessage = (step: Step) => step.action === 'send_login' || step.action === 'send_emby_off';
 const hasNoResult = (step: Step) =>
   !isMessage(step) && (step.state === 'unknown' || step.state === 'sent');
+
+const isMakeWithoutResult = (step: Step) => step.action === 'make_account' && hasNoResult(step);
 
 /** The Jellyfin accounts that a make or a move asks for. The place in the list is `item`. */
 const asksToMake = (work: Work): readonly (NewAccount | null)[] => {
@@ -636,14 +656,15 @@ function unfinished(it: Situation, work: Work): Unfinished {
  * the owner leaves it, whatever became of the person's plan.
  */
 const isUnexplained = (work: Work, steps: readonly Step[]) =>
-  work.code === 'name_appeared' ||
-  steps.some((step) => step.action === 'make_account' && hasNoResult(step));
+  work.code === 'name_appeared' || steps.some(isMakeWithoutResult);
 
 type StoppedNeed = Extract<Need, { code: 'work_stopped' }>;
 interface Stopped {
   readonly need: StoppedNeed;
   /** The slots it asks about: an account for them was to be made, and may even be there. */
   readonly slots: readonly Slot[];
+  /** A make, and whether it made the account is not known. */
+  readonly made_unknown: boolean;
 }
 
 /** The slots a make may have filled without a known result. */
@@ -652,9 +673,7 @@ const unexplainedSlots = (work: Work, steps: readonly Step[]): readonly Slot[] =
   const stopped = work.facts.stopped;
   return [
     ...(stopped?.code === 'name_appeared' ? [stopped.facts.slot] : []),
-    ...steps
-      .filter((step) => step.action === 'make_account' && hasNoResult(step))
-      .flatMap((step) => asked[step.facts.item]?.slot ?? []),
+    ...steps.filter(isMakeWithoutResult).flatMap((step) => asked[step.facts.item]?.slot ?? []),
   ];
 };
 
@@ -820,7 +839,11 @@ function stoppedWork(it: Situation, work: Work): Stopped | null {
     },
     answers,
   };
-  return { need, slots: [...makes, ...unexplainedSlots(work, steps)] };
+  return {
+    need,
+    slots: [...makes, ...unexplainedSlots(work, steps)],
+    made_unknown: work.kind === 'make' && steps.some(isMakeWithoutResult),
+  };
 }
 
 function refusedNames(
@@ -992,7 +1015,14 @@ export function needsOf(it: Situation): readonly Need[] {
     });
   }
 
-  if (world.unanswered && (owed || hasGuess(it)))
+  /**
+   * Not for a free slot alone while it is not known whether their account was made (7, "Sketch
+   * check"): an account is linked only once it is known, so the free slot may be that very one.
+   * DECISION: `name_appeared` does not count. That make has a result: the account is not the one that
+   * was sent, so it may be anybody's, and whose it is is the question.
+   */
+  const may_be_made = doing === 'make' || stopped.some(({ made_unknown }) => made_unknown);
+  if (world.unanswered && ((owed && !may_be_made) || hasGuess(it)))
     needs.push({
       code: 'whose_account',
       about,

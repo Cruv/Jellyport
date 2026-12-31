@@ -20,7 +20,6 @@ import type { Links } from '../../people/links.js';
 import { matches } from '../../people/matches.js';
 import {
   leftFor,
-  needsOf,
   situationOf,
   worldOf,
   type Situation,
@@ -29,6 +28,7 @@ import {
 import { offers, type Offers } from '../../people/offers.js';
 import { seenOfPerson } from '../../people/seen.js';
 import { refuse } from '../../refuse.js';
+import type { RoleNameOf } from '../../role-names.js';
 import type { SettingsService } from '../../settings-service.js';
 import type { Engine } from '../../work/engine.js';
 import type {
@@ -76,6 +76,8 @@ export interface Look {
   readonly matches: MatchesAnswer;
   readonly input: PeopleInput;
   readonly world: World;
+  /** What the chosen roles are called. In no record, so it is here beside them. */
+  readonly role_name: RoleNameOf;
   /** The same after something was saved: the records as they are now, with the same files. */
   after(): Look;
 }
@@ -89,9 +91,10 @@ export interface Looks {
 export function createLooks(options: {
   readonly records: Pick<Records, 'view'>;
   readonly backups: Pick<Backups, 'ready' | 'status'>;
+  readonly role_name: RoleNameOf;
   readonly now: () => Time;
 }): Looks {
-  const { records, backups, now } = options;
+  const { records, backups, role_name, now } = options;
   type Outside = readonly [FilesReady, BackupStatus];
   let latest: Outside | null = null;
   const inputOf = (view: RecordsView, list: MatchesAnswer, [files, status]: Outside, at: Time) =>
@@ -110,6 +113,7 @@ export function createLooks(options: {
       get world() {
         return (world ??= worldOf(...input));
       },
+      role_name,
       after: () => present(outside),
     };
   }
@@ -156,9 +160,6 @@ export function askedAbout(look: Look, id: PersonId): Asked {
     },
   };
 }
-
-/** For a list, where making the whole page of each person would take long. */
-export const needsAbout = (look: Look, person: Person) => needsOf(situationOf(look.world, person));
 
 /** Refuses a page that is out of date (E). */
 export function refuseOld(asked: Pick<Asked, 'seen'>, seen: Seen): void {

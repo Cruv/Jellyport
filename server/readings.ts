@@ -33,6 +33,7 @@ import type {
 import type {
   DiscordId,
   MediaServer,
+  Named,
   PersonId,
   PlanId,
   Refusal,
@@ -40,8 +41,9 @@ import type {
   Time,
 } from './http/answers.js';
 import type { ReadingCode } from './http/codes.js';
-import { notCoveredBy, stillUncovered, whoQualifies } from './people/facts.js';
+import { notCoveredBy, requiredRoles, stillUncovered, whoQualifies } from './people/facts.js';
 import { refuse } from './refuse.js';
+import type { RoleNames } from './role-names.js';
 
 /** From the first event on, so that a stream of events cannot put the reading off for ever. */
 const AFTER_EVENT_MS = 5_000;
@@ -52,6 +54,8 @@ export interface ReadingsOptions {
   readonly records: Records;
   readonly gate: Pick<MediaGate, 'accounts'>;
   readonly discord: Pick<Discord, 'readMembers' | 'onChange'>;
+  /** Gets the names of the chosen roles, from every whole reading that was saved. */
+  readonly role_names: Pick<RoleNames, 'keep'>;
   /**
    * After each complete reading that began here, by an event or the clock. Not after one that was
    * asked for with `run`: whoever asked knows, and automation that asks would go round in circles.
@@ -74,8 +78,14 @@ export interface Readings {
 type Outcome = Awaited<ReturnType<RunReading>>;
 /** What was read, to be saved in one transaction. */
 type Save = (records: RecordsChange) => Outcome;
+interface Read {
+  readonly save: Save;
+  /** The names of the chosen roles, once this was saved as a whole reading. Never in the records. */
+  readonly roles?: readonly Named[];
+}
 
-export function createReadings({ records, gate, discord, on_read }: ReadingsOptions): Readings {
+export function createReadings(options: ReadingsOptions): Readings {
+  const { records, gate, discord, role_names, on_read } = options;
   let started = false;
   let closed = false;
   const running = new Map<Service, Promise<Outcome>>();
@@ -106,7 +116,7 @@ export function createReadings({ records, gate, discord, on_read }: ReadingsOpti
       // A mistake in our own code, here or while saving: it stands in the records like any reason.
       const broken: Save = (change) => failed(change, service, refuse('unexpected'));
       const asked = service === 'discord' ? readDiscord(setup) : readMedia(service, setup);
-      const save = await asked.catch(() => broken);
+      const { save, roles } = await asked.catch((): Read => ({ save: broken }));
       if (closed) return no(offline(service));
       const commit = (what: Save) =>
         records.change((change) =>
@@ -118,29 +128,33 @@ export function createReadings({ records, gate, discord, on_read }: ReadingsOpti
       } catch {
         outcome = commit(broken);
       }
+      if (outcome?.ok && roles) role_names.keep(roles);
       if (outcome) return outcome;
       // Read with a connection or roles that are no longer the chosen ones: dropped, and read again.
     }
   }
 
-  async function readDiscord(setup: Setup): Promise<Save> {
+  async function readDiscord(setup: Setup): Promise<Read> {
     const reading = await discord.readMembers(setup.roles);
-    return (change) => {
+    const save: Save = (change) => {
       if (reading.state !== 'whole') return failed(change, 'discord', reading.refusal);
       // Saved already, but the connection is still the one to the server before.
       if (reading.server_id !== setup.server_id)
         return failed(change, 'discord', refuse('discord_offline'));
       return saveMembers(change, setup.scope, reading);
     };
+    return reading.state === 'whole' ? { save, roles: reading.roles } : { save };
   }
 
-  async function readMedia(server: MediaServer, setup: Setup): Promise<Save> {
+  async function readMedia(server: MediaServer, setup: Setup): Promise<Read> {
     const before = records.view();
     const list = await gate.accounts(server);
-    return (change) =>
-      list.whole
-        ? saveAccounts(change, setup.scope, list, before)
-        : failed(change, server, list.refusal);
+    return {
+      save: (change) =>
+        list.whole
+          ? saveAccounts(change, setup.scope, list, before)
+          : failed(change, server, list.refusal),
+    };
   }
 
   /**
@@ -272,6 +286,7 @@ function saveMembers(
   // while it ran is then later, and does not act on it.
   // The one place where this proof of a change that was seen is made (section 5).
   const seen_at = baseline_at === null ? null : (at as Occasion);
+  const role_names = new Map(reading.roles.map(({ id, name }) => [id, name]));
 
   /** `known_id` is null for somebody new, who has no accounts. */
   const save = (known: PersonRead, member: DiscordMember | null, known_id: PersonId | null) => {
@@ -294,7 +309,15 @@ function saveMembers(
     if (seen_at && (now.qualifies !== known.qualifies || now.plan !== known.plan)) {
       const named = (id: PlanId | null) =>
         settings.plans.plans.find((plan) => plan.id === id)?.name ?? null;
-      const facts = { qualifies: now.qualifies, was: named(known.plan), plan: named(now.plan) };
+      const lacks = now.in_server
+        ? requiredRoles(now, settings.plans).filter(({ has }) => !has)
+        : [];
+      const facts = {
+        qualifies: now.qualifies,
+        was: named(known.plan),
+        plan: named(now.plan),
+        missing: lacks.map(({ id }) => role_names.get(id) ?? null),
+      };
       lines.push({ person_id, code: 'plan_changed', facts });
     }
     lines.forEach((line) => change.addHistory(line));

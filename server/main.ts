@@ -64,6 +64,7 @@ import { createLinks } from './people/links.js';
 import { matches, unansweredAccounts } from './people/matches.js';
 import { createReadings } from './readings.js';
 import { refuse } from './refuse.js';
+import { createRoleNames, type RoleNames } from './role-names.js';
 import { SettingsService } from './settings-service.js';
 import {
   fileId,
@@ -218,7 +219,14 @@ export async function createApp(options: AppOptions = {}): Promise<JellyportApp>
     const discord = (parts.discord = (
       options.makeDiscord ?? (pretend ? demoDiscord(records, pretend) : makeDiscord)
     )({ observe_only }));
-    if (pretend) await connectDemo(records, gate, pretend, options.makeDiscord ? null : discord);
+    // Before the first reading, which in a new demo is the one below.
+    const role_names = createRoleNames();
+    if (pretend)
+      await connectDemo(
+        { records, gate, role_names },
+        pretend,
+        options.makeDiscord ? null : discord,
+      );
 
     // --- the two nightly files ---
     const schedule = (at: 'jellyfin' | 'emby_history') => () => {
@@ -277,13 +285,14 @@ export async function createApp(options: AppOptions = {}): Promise<JellyportApp>
       records,
       gate,
       discord,
+      role_names,
       on_read: async () => {
         engine.run(); // What waited for this service, or for somebody to come back.
         await decide();
       },
     }));
     const read = readings.run;
-    const looks = createLooks({ records, backups, now });
+    const looks = createLooks({ records, backups, role_name: role_names.nameOf, now });
     const links = createLinks({ records, now, leftHolds: looks.left_holds, observe_only });
     const unanswered = () => unansweredAccounts(links.list());
     const engine: Engine = (parts.engine = createEngine({
@@ -304,6 +313,7 @@ export async function createApp(options: AppOptions = {}): Promise<JellyportApp>
       },
       unanswered,
       backup_status: backups.status,
+      role_name: role_names.nameOf,
       demo,
     }));
 
@@ -544,16 +554,22 @@ const demoDiscord = (records: Records, servers: DemoServers): MakeDiscord =>
     night: () => servers.nextNight(),
   });
 
+interface DemoParts {
+  readonly records: Records;
+  readonly gate: MediaGate;
+  readonly role_names: RoleNames;
+}
+
 /**
  * Connects a new demo to its two pretend servers and reads its people from the pretend Discord, null
  * if it has another one. A demo that is started again gets its servers back as they were.
  */
 async function connectDemo(
-  records: Records,
-  gate: MediaGate,
+  parts: DemoParts,
   servers: DemoServers,
   discord: Discord | null,
 ): Promise<void> {
+  const { records, gate } = parts;
   addMoreAccounts(servers);
   if (records.setting('jellyfin').state === 'connected') return bringBack(servers, records.view());
   const { emby, jellyfin, template_id, folders } = servers;
@@ -562,7 +578,7 @@ async function connectDemo(
   const emby_is = await gate.identify('emby', emby.url, emby_key);
   const jellyfin_is = await gate.identify('jellyfin', jellyfin.url, jellyfin_key);
   if (!emby_is.ok || !jellyfin_is.ok) throw new Error('The demo has no servers.');
-  if (discord) await readDemoPeople(records, gate, discord);
+  if (discord) await readDemoPeople(parts, discord);
   const connected = {
     state: 'connected',
     url: jellyfin.url,
@@ -597,7 +613,8 @@ async function connectDemo(
  * qualified once and does not now, and the question about it is worked out and not written. Both
  * switches stay off, as on a real first day (7, "3.3 review").
  */
-async function readDemoPeople(records: Records, gate: MediaGate, discord: Discord): Promise<void> {
+async function readDemoPeople(parts: DemoParts, discord: Discord): Promise<void> {
+  const { records } = parts;
   const { application_id, server_id, token } = DEMO_DISCORD;
   const connection = { on: true, token: secret(100)(token), application_id, server_id };
   const plans = (['sloop', 'brigantine', 'galleon'] as const).map((role, n) => ({
@@ -607,7 +624,7 @@ async function readDemoPeople(records: Records, gate: MediaGate, discord: Discor
     slots: ([1, 2, 3] as const)[n]!,
   }));
   await discord.apply(connection);
-  const readings = createReadings({ records, gate, discord });
+  const readings = createReadings({ ...parts, discord });
   for (const required of [['verified'], ['verified', 'tos']] as const) {
     records.change((change) => {
       change.saveSetting('discord', connection);

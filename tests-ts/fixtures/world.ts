@@ -1013,10 +1013,11 @@ function forward(
   });
 }
 
-/** What the gateway fixture cannot say itself: display names, and roles that were deleted. */
+/** What the gateway fixture cannot say itself: display names, and roles deleted or renamed. */
 class DiscordFacts {
   readonly displayNames = new Map<string, string>();
   readonly deletedRoles = new Set<string>();
+  readonly roleNames = new Map<string, string>();
 
   seen(value: unknown): unknown {
     if (Array.isArray(value))
@@ -1028,6 +1029,7 @@ class DiscordFacts {
       Object.entries(value).map(([key, entry]) => [key, this.seen(entry)]),
     );
     if ('global_name' in copy) copy.global_name = this.displayNames.get(String(copy.id)) ?? null;
+    if ('name' in copy) copy.name = this.roleNames.get(String(copy.id)) ?? copy.name;
     return copy;
   }
 }
@@ -1508,6 +1510,9 @@ export async function startWorld(options: WorldOptions = {}) {
     rest.api = door.url + '/api';
 
     const roleId = (role: PretendRole) => stand.ids[role];
+    // Without a space, or `structure.test.ts` takes the name of a role in an answer for a sentence.
+    for (const [role, name] of Object.entries(PRETEND_ROLES))
+      facts.roleNames.set(roleId(role as PretendRole), name.replaceAll(' ', '_'));
     const memberIds = new Map<string, string>();
     for (const member of servers.people.filter((one) => one.in_server)) {
       const id = stand.join(member.username, member.roles.map(roleId), {
@@ -1566,6 +1571,10 @@ export async function startWorld(options: WorldOptions = {}) {
             guild_id: stand.ids.guild,
             user: { id: member.id, username, discriminator: '0', avatar: null, global_name: null },
           });
+        },
+        /** The next reading finds it with this name. */
+        renameRole(role: PretendRole, name: string): void {
+          facts.roleNames.set(roleId(role), name);
         },
         deleteRole(role: PretendRole): void {
           facts.deletedRoles.add(roleId(role));

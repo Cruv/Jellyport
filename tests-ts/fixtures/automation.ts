@@ -29,6 +29,7 @@ import { matches, unansweredAccounts } from '../../server/people/matches.js';
 import { leftFor, questions } from '../../server/people/questions.js';
 import { seenOfPerson, seenOfSetting } from '../../server/people/seen.js';
 import { createReadings, type Readings } from '../../server/readings.js';
+import { createRoleNames } from '../../server/role-names.js';
 import { SettingsService } from '../../server/settings-service.js';
 import { accessRules } from '../../server/work/access.js';
 import { makeRules } from '../../server/work/make.js';
@@ -66,6 +67,7 @@ export async function startAutomation({ crew = 0, automation = {} }: AutomationW
         records,
         gate,
         discord,
+        role_names: createRoleNames(),
         on_read: () => parts.automation(),
       });
       const make = makeRules({ gate, discord, read: readings.run, unanswered });
@@ -96,6 +98,7 @@ export async function startAutomation({ crew = 0, automation = {} }: AutomationW
           run_reading: readings.run,
           unanswered,
           backup_status: async () => backups(),
+          role_name: () => null,
           demo: false,
         }),
       };

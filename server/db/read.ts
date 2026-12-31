@@ -194,7 +194,7 @@ export class RecordsReader implements RecordsRead {
   }
 }
 
-/** The names of people and accounts in a line. `plan_changed` has names of plans, not of anybody. */
+/** The names of people and accounts in a line. `plan_changed` names plans and roles only. */
 function namesIn(line: HistoryLine): readonly string[] {
   switch (line.code) {
     case 'plan_changed':

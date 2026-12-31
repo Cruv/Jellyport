@@ -8,8 +8,22 @@
  * only time changes is not in it either: an action still checks that its question exists.
  */
 import { createHash } from 'node:crypto';
-import type { Account, Person, RecordsView, SettingValues, Work } from '../contracts.js';
-import type { AccountFact, MatchesAnswer, PersonId, Seen, StateAnswer } from '../http/answers.js';
+import type {
+  Account,
+  LeftAnswer,
+  Person,
+  RecordsView,
+  SettingValues,
+  Work,
+} from '../contracts.js';
+import type {
+  AccountFact,
+  MatchesAnswer,
+  PersonId,
+  Seen,
+  StateAnswer,
+  WorkId,
+} from '../http/answers.js';
 import { whoQualifies } from './facts.js';
 
 /** The rows of `settings` that a route changes with `seen`. */
@@ -39,14 +53,34 @@ const inOrder = (facts: readonly unknown[]) => facts.map(canonical).sort();
  * DECISION: the two nightly files are not in it. Otherwise every night would make every open page
  * out of date, and each copy checks the files itself.
  */
-export function seenOfPerson(records: RecordsView, person: Person): Seen {
+export const seenOfPerson = (records: RecordsView, person: Person): Seen =>
+  personSeen(records, person, null);
+
+/** What one "leave it" wrote that `seenOfPerson` holds. */
+export interface Leaving {
+  readonly answer: LeftAnswer;
+  /** The work that it ended, with the state that work had until then. Null if it ended none. */
+  readonly ended: { readonly id: WorkId; readonly was: 'held' | 'checking' } | null;
+}
+
+/**
+ * The value of this person as it was before this "leave it", if nothing else changed since. If
+ * anything did, it is a value that no page ever had, or that of a page that showed just this.
+ */
+export const seenBeforeLeaving = (records: RecordsView, person: Person, leaving: Leaving): Seen =>
+  personSeen(records, person, leaving);
+
+function personSeen(records: RecordsView, person: Person, without: Leaving | null): Seen {
   const { plans, jellyfin, emby, discord } = records.settings;
   const slotsOf = (id: Person['plan']) => plans.plans.find((plan) => plan.id === id)?.slots ?? null;
   const now = whoQualifies(person, plans);
   const accounts = records.accounts.filter((account) => account.person_id === person.id);
   const ids = new Set<number>(accounts.map((account) => account.id));
   // Finished work shows in the accounts. All other work can be stopped, checked, tried or left.
-  const work = records.work.filter((w) => w.person_id === person.id && w.state !== 'done');
+  const ended = without?.ended;
+  const work = records.work.filter(
+    (w) => w.person_id === person.id && (w.state !== 'done' || w.id === ended?.id),
+  );
   return hash('person', {
     id: person.id,
     discord_id: person.discord_id,
@@ -72,11 +106,16 @@ export function seenOfPerson(records: RecordsView, person: Person): Seen {
         .filter((login) => ids.has(login.account_id))
         .map((login) => [login.account_id, login.state, login.changed_at]),
     ),
-    work: inOrder(work.map((item) => workRelied(item, records.steps))),
+    work: inOrder(
+      work.map((item) => ({
+        ...workRelied(item, records.steps),
+        ...(item.id === ended?.id ? { state: ended.was, stopped: null } : {}),
+      })),
+    ),
     // Without the time: the same answer saved again is the same answer.
     left: inOrder(
       records.answers
-        .filter((answer) => answer.person_id === person.id)
+        .filter((answer) => answer.person_id === person.id && answer !== without?.answer)
         .map((answer) => [answer.question, answer.fact]),
     ),
     connected: [jellyfin.connected, emby.connected, discord.on, discord.server_id],
@@ -153,7 +192,8 @@ export function seenOfMatches(
   });
 }
 
-const accountShown = ({ missing_since, ...account }: AccountFact) => ({
+/** Without `off_since`, which decides nothing here: whether it is off, and by whom, is in it. */
+const accountShown = ({ missing_since, off_since: _since, ...account }: AccountFact) => ({
   ...account,
   missing: missing_since !== null,
 });

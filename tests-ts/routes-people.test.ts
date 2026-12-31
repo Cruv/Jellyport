@@ -293,7 +293,12 @@ it('leaves a question, and refuses one that is not asked', async () => {
     code: 'question_left',
     facts: { question: 'accounts_owed' },
   });
-  expect(await leave('accounts_owed')).toMatchObject({ status: 409, body: { code: 'changed' } });
+  // It is left already, so the same answer is done and is not written twice.
+  const lines = t.records().history({ before: null, person_id: null, find: null, limit: 9 });
+  expect(await leave('accounts_owed')).toMatchObject({ status: 200, body: { needs: [] } });
+  expect(t.records().history({ before: null, person_id: null, find: null, limit: 9 })).toEqual(
+    lines,
+  );
 });
 
 it('unlinks an account, and never offers it to them again', async () => {

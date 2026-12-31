@@ -14,7 +14,9 @@
  */
 import type {
   Account,
+  LeftAnswer,
   LeftHolds,
+  Person,
   Records,
   RecordsRead,
   RecordsChange,
@@ -38,12 +40,13 @@ import type {
   WorkKind,
 } from '../http/answers.js';
 import type { RouteCode } from '../http/codes.js';
+import { nameKey } from '../identity.js';
 import { validName } from '../names.js';
 import { refuse } from '../refuse.js';
-import { accountFact, isProtected, whoQualifies } from './facts.js';
+import { accountFact, isMember, isProtected, whoQualifies } from './facts.js';
 import { isLastCopy, isOpen, makeOf, matches, newcomer, unfinishedMakes } from './matches.js';
-import { turnsOff, turnsOn } from './questions.js';
-import { seenOfPerson } from './seen.js';
+import { leaveFactIn, turnsOff, turnsOn } from './questions.js';
+import { seenBeforeLeaving, seenOfPerson, type Leaving } from './seen.js';
 
 /** The body of a route about one person, with the person from its address. */
 type AboutPerson<R extends keyof RouteBodies> = RouteBodies[R] & { readonly person_id: PersonId };
@@ -78,8 +81,9 @@ export interface Links {
   /** Gives or ends free access. Null means that there was nothing to turn on or off. */
   keep(answer: AboutPerson<'POST /api/people/:id/keep'>): Answered<Work | null>;
   /**
-   * "Leave it" for one person. `many_new` leaves this person's `accounts_owed` (F). For a group the
-   * caller asks once for each person and so has a result for each.
+   * "Leave it" for one person. `many_new` leaves this person's `accounts_owed` (F), and only while
+   * work of theirs is held for it. For a group the caller asks once for each person and so has a
+   * result for each. The same answer sent again is done, like the first one, and saves nothing.
    */
   leave(answer: {
     readonly person_id: PersonId;
@@ -87,7 +91,10 @@ export interface Links {
     readonly question: LeavableQuestion | 'many_new';
     readonly work_id: WorkId | null;
   }): Answered<null>;
-  /** Adds somebody who is not in Discord, with the work that makes their account. */
+  /**
+   * Adds somebody who is not in Discord, with the work that makes their account. A name that the
+   * records show to be in use is refused before anything is saved.
+   */
   addSomeone(
     answer: RouteBodies['POST /api/people'],
   ): Answered<{ readonly person_id: PersonId; readonly work: Work }>;
@@ -282,12 +289,21 @@ export function createLinks(options: {
     leave({ person_id, seen, question: asked, work_id }) {
       const refusal = records.change((change) => {
         const view = change.view();
-        const why = whyNotAsked(view, person_id, seen);
-        if (why) return why;
+        const person = personIn(view, person_id);
+        if (!person) return refuse('not_found');
         const question = asked === 'many_new' ? 'accounts_owed' : asked;
-        if ((question === 'work_stopped') !== (work_id !== null)) return refuse('bad_request');
+        const is_whole = (question === 'work_stopped') === (work_id !== null);
+        const left = is_whole && leftAlready(view, person, question, work_id);
+        const present = seenOfPerson(view, person);
+        if (present !== seen)
+          return left && wasSeen(view, person, left, seen) ? null : changed(present);
+        if (!is_whole) return refuse('bad_request');
         const work = view.work.find((w) => w.id === work_id && w.person_id === person_id);
         if (work_id !== null && !work) return refuse('not_found');
+        if (left) return null;
+        // "Many new people" is about held work. Somebody without it is asked about on their own.
+        if (asked === 'many_new' && !heldWork(view, person_id).some(({ kind }) => kind === 'make'))
+          return changed(seen);
         const fact = leftHolds(view, { person_id, question, work_id });
         if (fact === null) return changed(seen);
         // Only work that has stopped, or whose result is being looked for, can be left.
@@ -319,6 +335,8 @@ export function createLinks(options: {
           : no(refuse('different_request', { work_id: work?.id ?? null }));
       }
       if (!validName(name)) return no(refuse('name_not_valid', { slot: 1 }));
+      const in_use = whyNotNamed(view, name);
+      if (in_use) return no(in_use);
       return yes(
         records.change((change) => {
           const { person: person_id } = change.addPerson(name, request_id);
@@ -359,6 +377,59 @@ function whyNotAsked(view: RecordsView, person_id: PersonId, seen: Seen): No | n
   if (!person) return refuse('not_found');
   const present = seenOfPerson(view, person);
   return present === seen ? null : changed(present);
+}
+
+/** The row that leaves this question for the very occasion it is about now, if there is one. */
+function leftAlready(
+  view: RecordsView,
+  person: Person,
+  question: LeavableQuestion,
+  work_id: WorkId | null,
+): LeftAnswer | undefined {
+  const fact = leaveFactIn(view, person, question, work_id);
+  return view.answers.find(
+    (one) => one.person_id === person.id && one.question === question && one.fact === fact,
+  );
+}
+
+/**
+ * Whether a page showed this person just as they were before this answer (E). "Leave it" writes its
+ * row, and it may end the work that the question is about. Without these the person is as that page
+ * showed them only if nothing else changed since.
+ */
+function wasSeen(view: RecordsView, person: Person, answer: LeftAnswer, seen: Seen): boolean {
+  const ended = view.work.findLast((work) =>
+    answer.question === 'work_stopped'
+      ? String(work.id) === answer.fact && work.code === 'result_unknown'
+      : work.person_id === person.id &&
+        HELD_FOR[work.kind] === answer.question &&
+        work.code === 'left_alone',
+  );
+  const was = answer.question === 'work_stopped' ? 'checking' : 'held';
+  const before = (work: Leaving['ended']) =>
+    seenBeforeLeaving(view, person, { answer, ended: work }) === seen;
+  // The answer may have ended nothing, so both are looked at.
+  return before(null) || (ended !== undefined && before({ id: ended.id, was }));
+}
+
+/**
+ * Why nobody new can be added by this name, with the code that their make would stop with (D). It
+ * compares as the make does, and like the make for the owner it does not look at Emby.
+ *
+ * DECISION: an account that was gone from Jellyfin at the last reading is not in the way, because the
+ * make would find the name free.
+ */
+function whyNotNamed({ people, accounts }: RecordsView, name: PlainText): No | null {
+  const is_it = (one: { readonly name: PlainText }) => nameKey(one.name) === nameKey(name);
+  if (people.some((person) => isMember(person) && is_it(person)))
+    return refuse('name_is_member', { slot: 1, name });
+  const taken =
+    people.some((person) => person.discord_id === null && is_it(person)) ||
+    accounts.some(
+      (account) =>
+        account.server === 'jellyfin' && account.missing_since === null && is_it(account),
+    );
+  return taken ? refuse('name_taken', { slot: 1, name, server: 'jellyfin' }) : null;
 }
 
 /** No account twice, no place twice, and only the three slots. Whether they fit is asked later. */

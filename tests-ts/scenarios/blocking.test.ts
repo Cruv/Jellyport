@@ -428,7 +428,7 @@ describe('B8. Readings that overlap, and accounts that changed', () => {
     const { history } = await s.t.page('juniper');
     const changes = history.filter(({ code }) => code === 'plan_changed');
     expect(changes.map(({ facts }) => facts)).toEqual([
-      { qualifies: true, was: 'sloop', plan: 'galleon' },
+      { qualifies: true, was: 'sloop', plan: 'galleon', missing: [] },
     ]);
   }, 30_000);
 

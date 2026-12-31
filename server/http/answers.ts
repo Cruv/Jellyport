@@ -521,6 +521,11 @@ interface HistoryFactShapes {
     readonly qualifies: boolean;
     readonly was: PlainText | null;
     readonly plan: PlainText | null;
+    /**
+     * Every required role they did not have then, by its name then, null if that was not known.
+     * Empty when they were not in the server, and in a line from before S1. From S1. For the screens.
+     */
+    readonly missing: readonly (PlainText | null)[];
   };
   account_renamed: AccountLine & { readonly was: PlainText };
   account_gone: AccountLine;
@@ -617,6 +622,20 @@ export type HistoryLine = {
 export interface Named {
   readonly id: DiscordId;
   readonly name: PlainText;
+}
+
+/**
+ * A chosen role (E, F). `name` is null when no whole reading was made since the app started, or when
+ * the role is gone from Discord. From S1. For the screens.
+ */
+export interface RoleName {
+  readonly id: DiscordId;
+  readonly name: PlainText | null;
+}
+
+/** A required role, and whether somebody has it (F, H). From S1. For the screens. */
+export interface RequiredRole extends RoleName {
+  readonly has: boolean;
 }
 
 /**
@@ -727,6 +746,11 @@ export type AccountFact<S extends MediaServer = MediaServer> = S extends MediaSe
       readonly is_on: boolean;
       /** Null while it is on. */
       readonly off: WhyOff | null;
+      /**
+       * Null while it is on, and when it is `somebody_else`: nobody knows since when (H). From S1. For
+       * the screens.
+       */
+      readonly off_since: Time | null;
       /**
        * As the last reading of the server marked it. A template chosen a moment ago is protected
        * at once by its ID and gets this mark with the reading that follows the save.
@@ -942,6 +966,11 @@ export interface PersonSummary {
   /** The plan's name. */
   readonly plan: PlainText | null;
   readonly qualifies: boolean;
+  /**
+   * Every required role, in the order of the settings. While they are not in the server they have
+   * none. Empty for somebody who was never in Discord (F, H). From S1. For the screens.
+   */
+  readonly required_roles: readonly RequiredRole[];
   readonly accounts: readonly AccountFact[];
   readonly notices: readonly Notice[];
   readonly seen: Seen;
@@ -1058,6 +1087,8 @@ export interface SettingsAnswer {
     readonly seen: Seen;
     /** How many people have more accounts than their plan allows (F). */
     readonly people_above: number;
+    /** In the order of `required_role_ids` (E). From S1. For the screens. */
+    readonly required_roles: readonly RoleName[];
   };
   readonly switches: Readonly<Record<Switch, SwitchState>> & {
     readonly seen: Seen;

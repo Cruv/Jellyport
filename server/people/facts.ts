@@ -21,6 +21,7 @@ import type {
 import type {
   AccountFact,
   AccountId,
+  DiscordId,
   PersonId,
   PlanId,
   PlanSettings,
@@ -34,6 +35,26 @@ import { refuse } from '../refuse.js';
 
 const SLOTS: readonly Slot[] = [1, 2, 3];
 
+/** The record of somebody who left may still hold the roles of that time. */
+const rolesNow = ({ in_server, roles }: Pick<Person, 'in_server' | 'roles'>) =>
+  new Set(in_server ? roles : []);
+
+/**
+ * Every required role, in the order of the settings, and whether this person has it. `whoQualifies`
+ * asks this, so what a screen shows of the roles is what decided.
+ */
+export function requiredRoles(
+  person: Pick<Person, 'in_server' | 'roles'>,
+  settings: Pick<PlanSettings, 'required_role_ids'>,
+): readonly { readonly id: DiscordId; readonly has: boolean }[] {
+  const roles = rolesNow(person);
+  return settings.required_role_ids.map((id) => ({ id, has: roles.has(id) }));
+}
+
+/** In the Discord server now. A make may not use their username for anybody else (D). */
+export const isMember = ({ discord_id, in_server }: Pick<Person, 'discord_id' | 'in_server'>) =>
+  in_server && discord_id !== null;
+
 /**
  * Who qualifies: in the server, with exactly one plan role and every required role (F). For a
  * member just read, pass `{ in_server: true, roles: member.roles }`.
@@ -45,12 +66,13 @@ export function whoQualifies(
   person: Pick<Person, 'in_server' | 'roles'>,
   settings: PlanSettings,
 ): Qualifying {
-  // The record of somebody who left may still hold the roles of that time.
-  const roles = new Set(person.in_server ? person.roles : []);
+  const roles = rolesNow(person);
   const plans = settings.plans.filter((plan) => plan.role_id !== null && roles.has(plan.role_id));
   if (plans.length > 1) return { state: 'not_known', plans: plans.map((plan) => plan.id) };
   const plan = plans[0]?.id ?? null;
-  const missing_role_ids = settings.required_role_ids.filter((id) => !roles.has(id));
+  const missing_role_ids = requiredRoles(person, settings)
+    .filter(({ has }) => !has)
+    .map(({ id }) => id);
   if (plan !== null && missing_role_ids.length === 0) return { state: 'yes', plan };
   return { state: 'no', plan, in_server: person.in_server, missing_role_ids };
 }
@@ -303,6 +325,7 @@ export function accountFact(account: Account): AccountFact {
     slot: account.slot,
     is_on: account.is_on,
     off: account.is_on ? null : (account.off_by ?? 'somebody_else'),
+    off_since: account.is_on || account.off_by === null ? null : account.off_at,
     protected: account.protected,
     missing_since: account.missing_since,
     set_up: account.set_up_at !== null,

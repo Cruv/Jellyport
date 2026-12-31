@@ -21,6 +21,7 @@ import { createLinks } from '../server/people/links.js';
 import { questions } from '../server/people/questions.js';
 import { seenOfPerson } from '../server/people/seen.js';
 import { createReadings } from '../server/readings.js';
+import { createRoleNames } from '../server/role-names.js';
 import { accessRules } from '../server/work/access.js';
 import { backups, CURRENT, NO_MATCHES } from './fixtures/people-input.js';
 import { MINUTE, startWork, type WorkWorld } from './fixtures/work.js';
@@ -38,7 +39,7 @@ beforeEach(async () => {
   again = [];
   work = await startWork({
     more: ({ records, gate, discord }) => {
-      readings = createReadings({ records, gate, discord }).run;
+      readings = createReadings({ records, gate, discord, role_names: createRoleNames() }).run;
       const now = () => work?.now() ?? Date.now();
       return accessRules({ gate, discord, read: readings, now });
     },

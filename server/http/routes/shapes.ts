@@ -22,7 +22,7 @@ import type {
   WorkFact,
 } from '../answers.js';
 import type { ReadingCode, WorkCode } from '../codes.js';
-import { accountFact, slotsCovered } from '../../people/facts.js';
+import { accountFact, requiredRoles, slotsCovered } from '../../people/facts.js';
 import {
   lastAttempts,
   noticesOf,
@@ -148,9 +148,10 @@ const newestFirst = (work: readonly Work[]) => [...work].sort((a, b) => b.id - a
 
 // --- people --------------------------------------------------------------------------------------
 
-function summary(world: World, person: Person): PersonSummary {
+function summary({ world, role_name }: Look, person: Person): PersonSummary {
   const it = situationOf(world, person);
-  const plan = world.records.settings.plans.plans.find(({ id }) => id === person.plan);
+  const { plans } = world.records.settings;
+  const plan = plans.plans.find(({ id }) => id === person.plan);
   return {
     id: person.id,
     name: person.name,
@@ -161,6 +162,10 @@ function summary(world: World, person: Person): PersonSummary {
     keep: person.keep,
     plan: plan?.name ?? null,
     qualifies: person.qualifies,
+    required_roles:
+      person.discord_id === null
+        ? []
+        : requiredRoles(person, plans).map(({ id, has }) => ({ id, name: role_name(id), has })),
     accounts: it.accounts.map((account) => accountFact(account)),
     notices: noticesOf(it),
     seen: seenOfPerson(world.records, person),
@@ -194,7 +199,7 @@ export function personAnswer(records: Records, look: Look, id: PersonId): Person
   const { accounts, settings } = look.view;
   const work = newestFirst(it.work);
   return {
-    person: summary(look.world, person),
+    person: summary(look, person),
     slots: slotsCovered(person, accounts, settings.plans),
     history: historyPage(records, { before: null, person_id: id, find: null }).history,
     work: [
@@ -264,7 +269,7 @@ export function stateAnswer(
     ({ id, discord_id }) => discord_id !== null || world.accounts.has(id) || asked.has(id),
   );
   const state = {
-    people: shown.map((person) => summary(world, person)),
+    people: shown.map((person) => summary(look, person)),
     needs,
     // DECISION: all unfinished work, held work and a last copy that waits included. Finished work
     // is on the person's page, and what stopped is a question.

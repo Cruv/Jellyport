@@ -389,8 +389,9 @@ export class SettingsService {
   /** Nothing waits in here, so what was checked is what is saved. */
   setSwitch({ switch: which, on, ...body }: Body<'PUT /api/settings/switches'>): Saved {
     const { records } = this.options;
-    const refused = this.refused('switches', body);
-    if (refused) return refused;
+    // The one setting that a demo saves too, by the same rules (7, "3.3 review").
+    if (body.seen !== seenOfSetting('switches', records.setting('switches')))
+      return this.changed('switches');
     // Already as wanted: the time it was turned on is not moved, and nothing happened.
     if ((records.setting('switches')[which].on_since !== null) === on) return DONE;
     if (on) {
@@ -597,7 +598,7 @@ export class SettingsService {
     return no(refuse('changed', { seen: now, account: null, is_on: null }));
   }
 
-  /** Demo mode saves nothing, and a page that is out of date changes nothing (E). */
+  /** Demo mode saves nothing but the two switches, and a page that is out of date changes nothing (E). */
   private refused(name: SeenSetting, body: { readonly seen: string }) {
     if (this.options.demo) return no(refuse('demo'));
     const now = seenOfSetting(name, this.options.records.setting(name));

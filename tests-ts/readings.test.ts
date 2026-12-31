@@ -39,6 +39,7 @@ import { lossOf, needsOf, situationOf, worldOf } from '../server/people/question
 import { seenOfPerson } from '../server/people/seen.js';
 import { createReadings, type Readings, type ReadingsOptions } from '../server/readings.js';
 import { refuse } from '../server/refuse.js';
+import { createRoleNames } from '../server/role-names.js';
 import { backups, CURRENT } from './fixtures/people-input.js';
 import { startWorld, type Joined, type World } from './fixtures/world.js';
 
@@ -116,7 +117,8 @@ function connect(change: Parameters<Parameters<Records['change']>[0]>[0], server
     });
 }
 function create(options: Partial<ReadingsOptions> = {}): Readings {
-  const made = createReadings({ records, gate: gate.now, discord: discord.now, ...options });
+  const parts = { records, gate: gate.now, discord: discord.now, role_names: createRoleNames() };
+  const made = createReadings({ ...parts, ...options });
   opened.push(made);
   return made;
 }
@@ -401,6 +403,7 @@ describe('Discord: the first reading', () => {
       server_id,
       started_at: new Date().toISOString(),
       finished_at: new Date().toISOString(),
+      roles: [],
       members: [
         {
           discord_id: '2' as DiscordId,
@@ -557,6 +560,7 @@ describe('Discord: nothing crosses a baseline', () => {
           server_id: '1' as DiscordId,
           started_at: new Date().toISOString(),
           finished_at: new Date().toISOString(),
+          roles: [],
           members: there
             ? [
                 {
@@ -582,6 +586,7 @@ describe('Discord: nothing crosses a baseline', () => {
 });
 
 describe('Discord: a change that was seen', () => {
+  const FACTS = { qualifies: true, was: 'Sloop', plan: 'Sloop', missing: [] };
   beforeEach(async () => {
     await read('discord');
   });
@@ -639,14 +644,17 @@ describe('Discord: a change that was seen', () => {
         ]),
       ),
     ).toEqual({
-      old_tide: { code: 'plan_changed', facts: { qualifies: true, was: null, plan: 'Sloop' } },
-      fenwick: { code: 'plan_changed', facts: { qualifies: true, was: 'Galleon', plan: 'Sloop' } },
-      juniper: { code: 'plan_changed', facts: { qualifies: true, was: 'Sloop', plan: 'Galleon' } },
+      old_tide: { code: 'plan_changed', facts: { ...FACTS, was: null } },
+      fenwick: { code: 'plan_changed', facts: { ...FACTS, was: 'Galleon' } },
+      juniper: { code: 'plan_changed', facts: { ...FACTS, plan: 'Galleon' } },
       pepper_moth: {
         code: 'plan_changed',
-        facts: { qualifies: false, was: 'Brigantine', plan: null },
+        facts: { ...FACTS, qualifies: false, was: 'Brigantine', plan: null },
       },
-      cobalt: { code: 'plan_changed', facts: { qualifies: false, was: 'Sloop', plan: 'Sloop' } },
+      cobalt: {
+        code: 'plan_changed',
+        facts: { ...FACTS, qualifies: false, missing: ['Blackbeard ToS'] },
+      },
     });
     history();
 
@@ -1119,7 +1127,8 @@ it('writes nothing to Discord but the empty command list of a new connection', a
   const connecting = world.takeWrites();
   expect(connecting).toMatchObject(cleared);
   expect(connecting).toHaveLength(1);
-  readings = createReadings({ records, gate: gate.now, discord: real.now });
+  const role_names = createRoleNames();
+  readings = createReadings({ records, gate: gate.now, discord: real.now, role_names });
   opened.push(readings);
   await read('discord');
   await read('discord');

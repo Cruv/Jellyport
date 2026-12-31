@@ -783,6 +783,8 @@ describe('3. No sentence for people outside their homes', () => {
         nick ?? username,
       ]),
       ...(await s.settings()).plans.plans.map(({ name }) => name),
+      // What Discord calls the required roles (7, "Sketch check").
+      ...(await s.settings()).plans.required_roles.flatMap(({ name }) => name ?? []),
       // The display name of somebody in Discord, by whom an account is found (`demo.ts`).
       'Sable Finch',
     ]);

@@ -64,4 +64,10 @@ export const LOGINS = 'SELECT account_id, state, changed_at FROM logins';
 export const loginFrom = (row: Row) => record<KeptLogin>(row, {});
 
 export const HISTORY = 'SELECT id, at, person_id, code, facts FROM history';
-export const historyFrom = (row: Row) => record<HistoryLine>(row, { json: ['facts'] });
+export function historyFrom(row: Row): HistoryLine {
+  const line = record<HistoryLine>(row, { json: ['facts'] });
+  if (line.code !== 'plan_changed') return line;
+  // A line from before S1 does not say which required roles were missing.
+  const { missing = [] }: Partial<typeof line.facts> = line.facts;
+  return { ...line, facts: { ...line.facts, missing } };
+}

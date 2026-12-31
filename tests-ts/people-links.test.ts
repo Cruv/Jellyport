@@ -20,16 +20,19 @@ import type {
   DiscordId,
   LeavableQuestion,
   MediaServer,
+  Need,
   PersonId,
   Secret,
   Seen,
   Slot,
+  Time,
   WorkId,
 } from '../server/http/answers.js';
 import { smallerPlan } from '../server/people/facts.js';
-import { createLinks, type Links } from '../server/people/links.js';
+import { createLinks, type Listed, type Links } from '../server/people/links.js';
+import { matches } from '../server/people/matches.js';
 import { offers } from '../server/people/offers.js';
-import { turnsOff, turnsOn } from '../server/people/questions.js';
+import { listed, questions, turnsOff, turnsOn, worldOf } from '../server/people/questions.js';
 import { seenOfPerson } from '../server/people/seen.js';
 import { refuse } from '../server/refuse.js';
 import { backups, CURRENT } from './fixtures/people-input.js';
@@ -47,6 +50,7 @@ const JOINED = '2030-01-01T00:00:00.000Z';
 const FIRST = '2030-01-10T00:00:00.000Z';
 const AFTER_FIRST = '2030-01-20T00:00:00.000Z';
 const NOW = '2030-02-01T00:00:00.000Z';
+const LATER = '2030-02-01T00:05:00.000Z';
 const OLD = 'an-old-value' as Seen;
 
 let folder: string;
@@ -55,13 +59,24 @@ let links: Links;
 /** The questions that are open in a test, with what "leave it" holds. */
 let open: Partial<Record<LeavableQuestion, string>>;
 const leftHolds: LeftHolds = (_, { question }) => open[question] ?? null;
+/** Questions that a test hands in beside those of the records. */
+let asked_too: readonly Need[];
+/** Whom the People list shows, by its own rule. */
+const onTheList: Listed = (view) => {
+  const input = [view, matches(view, NOW), CURRENT, backups(), NOW] as const;
+  return listed(worldOf(...input), [...questions(...input), ...asked_too]);
+};
+/** The time of an answer. */
+let clock: Time;
 
 async function start(observe_only = false) {
   records = await openRecords({ data_dir: folder, observe_only });
-  links = createLinks({ records, now: () => NOW, leftHolds, observe_only });
+  links = createLinks({ records, now: () => clock, leftHolds, listed: onTheList, observe_only });
 }
 beforeEach(async () => {
   open = {};
+  asked_too = [];
+  clock = NOW;
   folder = mkdtempSync(join(tmpdir(), 'jellyport-links-'));
   await start();
   records.change((change) => {
@@ -1428,6 +1443,204 @@ describe('leave it', () => {
   });
 });
 
+describe('"leave it" sent again', () => {
+  const LOST = {
+    plan: null,
+    plan_was: plan('brigantine'),
+    roles: [role('verified'), role('tos')],
+    qualifies: false,
+    qualifies_changed_at: AFTER_FIRST as Occasion,
+    plan_changed_at: AFTER_FIRST as Occasion,
+  };
+  type Asked = LeavableQuestion | 'many_new';
+  const leave = (person_id: PersonId, question: Asked, seen: Seen, work_id: WorkId | null = null) =>
+    links.leave({ person_id, seen, question, work_id });
+  /** Refused with the present version, which is not the one of the page. */
+  const changedNow = (person_id: PersonId, question: Asked, seen: Seen, id?: WorkId) => {
+    const refusal = refused(() => leave(person_id, question, seen, id ?? null));
+    expect(refusal).toEqual(
+      refuse('changed', { seen: seenOf(person_id), account: null, is_on: null }),
+    );
+  };
+  /** Left, then the same again from the old page and from the page as it is now. */
+  const twice = (person_id: PersonId, question: Asked, work_id: WorkId | null = null) => {
+    const shown = seenOf(person_id);
+    done(leave(person_id, question, shown, work_id));
+    const after = everything();
+    // The time of the first answer stays: `isAnswered` goes by it.
+    clock = LATER;
+    expect(seenOf(person_id)).not.toBe(shown);
+    done(leave(person_id, question, shown, work_id));
+    done(leave(person_id, question, seenOf(person_id), work_id));
+    expect(everything()).toEqual(after);
+    return shown;
+  };
+
+  it.each<[Asked, boolean, () => PersonId]>([
+    ['lost_plan', false, () => member('river', LOST)],
+    ['lost_plan', true, () => member('river', LOST)],
+    ['accounts_owed', false, () => member('river')],
+    ['accounts_owed', true, () => member('river')],
+    ['many_new', true, () => member('river')],
+    ['qualifies_again', false, () => member('river')],
+    ['paid_but_off', false, () => member('river')],
+  ])('is done and writes nothing: %s, with held work: %s', (question, isHeld, who) => {
+    const river = who();
+    open =
+      question === 'lost_plan'
+        ? { lost_plan: AFTER_FIRST }
+        : { accounts_owed: '2', qualifies_again: 'brigantine', paid_but_off: 'brigantine' };
+    if (isHeld) held(river, question === 'lost_plan' ? 'turn_off' : 'make');
+    twice(river, question);
+  });
+
+  it('is done for work that stopped, and for a check that the first one ended', () => {
+    const river = member('river');
+    const stopped = made(river).id;
+    open = { work_stopped: String(stopped) };
+    const refusal = refuse('no_template');
+    records.change((change) => change.endWork(stopped, { state: 'stopped', refusal }));
+    twice(river, 'work_stopped', stopped);
+
+    const lake = member('lake');
+    const checked = made(lake).id;
+    open = { work_stopped: String(checked) };
+    const progress = { waits_for: null, code: null, finished_at: null } as const;
+    records.change((change) => change.moveWork(checked, { ...progress, state: 'checking' }));
+    const shown = twice(lake, 'work_stopped', checked);
+    expect(records.work(checked)).toMatchObject({ state: 'stopped', code: 'result_unknown' });
+    // Not by naming the work of somebody else, and never without naming one.
+    expect(refused(() => leave(lake, 'work_stopped', seenOf(lake), stopped))).toEqual(
+      code('not_found'),
+    );
+    changedNow(lake, 'work_stopped', shown, stopped);
+    expect(refused(() => leave(lake, 'work_stopped', shown))).toEqual(code('changed'));
+    expect(refused(() => leave(lake, 'work_stopped', seenOf(lake)))).toEqual(code('bad_request'));
+  });
+
+  it.each<[string, (river: PersonId) => void]>([
+    ['another account of theirs', (river) => void linked(account('emby', 'new'), river, 2)],
+    ['the name', () => void member('river', { ...LOST, nickname: null, name: 'river_two' })],
+    ['free access', (river) => records.change((change) => change.setKeep(river, 'free'))],
+    ['new work', (river) => void made(river)],
+    [
+      'another question that was left',
+      (river) =>
+        records.change((change) =>
+          change.saveAnswer({ person_id: river, question: 'paid_but_off', fact: 'x', at: NOW }),
+        ),
+    ],
+    [
+      'the occasion',
+      () => void member('river', { ...LOST, qualifies_changed_at: NOW as Occasion }),
+    ],
+  ])('is `changed` when this changed in between: %s', (_what, change) => {
+    const river = member('river', LOST);
+    linked(account('jellyfin', 'river'), river);
+    open = { lost_plan: AFTER_FIRST };
+    held(river, 'turn_off');
+    const shown = twice(river, 'lost_plan');
+    change(river);
+    changedNow(river, 'lost_plan', shown);
+  });
+
+  it('is `changed` for a page from before a change that the first answer had seen', () => {
+    const river = member('river', LOST);
+    const older = seenOf(river);
+    linked(account('jellyfin', 'river'), river);
+    open = { lost_plan: AFTER_FIRST };
+    twice(river, 'lost_plan');
+    changedNow(river, 'lost_plan', older);
+  });
+
+  it('is `changed` for another question, and for the same one about another number', () => {
+    const river = member('river');
+    open = { accounts_owed: '2' };
+    const shown = twice(river, 'accounts_owed');
+    changedNow(river, 'paid_but_off', shown);
+    const number = (slots: Slot) =>
+      records.change((change) => {
+        const plans = PLANS.plans.map((one) => (one.id === 'brigantine' ? { ...one, slots } : one));
+        change.saveSetting('plans', { ...PLANS, plans });
+      });
+    number(3);
+    changedNow(river, 'accounts_owed', shown);
+    // It is asked anew, about three, and that is not what was left.
+    open = {};
+    changedNow(river, 'accounts_owed', seenOf(river));
+  });
+
+  it('leaves `many_new` only for somebody whose work is held', () => {
+    const river = member('river');
+    open = { accounts_owed: '2' };
+    expect(refused(() => leave(river, 'many_new', seenOf(river)))).toEqual(code('changed'));
+    // Held for another question is not held for this one.
+    held(river, 'turn_off');
+    expect(refused(() => leave(river, 'many_new', seenOf(river)))).toEqual(code('changed'));
+    const lake = member('lake');
+    held(lake, 'make');
+    done(leave(lake, 'many_new', seenOf(lake)));
+  });
+
+  it('is `changed` for `many_new` from a page that showed no held work', () => {
+    const river = member('river');
+    open = { accounts_owed: '2' };
+    const shown = seenOf(river);
+    expect(refused(() => leave(river, 'many_new', shown))).toEqual(code('changed'));
+    // The same page leaves the question of its own. That is no answer to "many new people".
+    done(leave(river, 'accounts_owed', shown));
+    changedNow(river, 'many_new', shown);
+    done(leave(river, 'accounts_owed', shown));
+  });
+
+  it('is `changed` for a page that showed a check, when the work stopped by itself since', () => {
+    const river = member('river');
+    const { id } = made(river);
+    open = { work_stopped: String(id) };
+    const progress = { waits_for: null, code: null, finished_at: null } as const;
+    records.change((change) => change.moveWork(id, { ...progress, state: 'checking' }));
+    const checking = seenOf(river);
+    const refusal = refuse('no_template');
+    records.change((change) => change.endWork(id, { state: 'stopped', refusal }));
+    changedNow(river, 'work_stopped', checking, id);
+    done(leave(river, 'work_stopped', seenOf(river), id));
+    changedNow(river, 'work_stopped', checking, id);
+  });
+
+  // Not the page that gave the answer, and done all the same: the question is left now, and the page
+  // showed them as they are now without that answer. A `seen` cannot tell these pages apart.
+  it('is done for a page from before the work was held', () => {
+    const river = member('river');
+    open = { accounts_owed: '2' };
+    const early = seenOf(river);
+    held(river, 'make');
+    const shown = seenOf(river);
+    changedNow(river, 'accounts_owed', early);
+    done(leave(river, 'accounts_owed', shown));
+    const after = everything();
+    done(leave(river, 'accounts_owed', early));
+    expect(everything()).toEqual(after);
+    // It showed no held work, so it was not asked about "many new people".
+    changedNow(river, 'many_new', early);
+    done(leave(river, 'many_new', shown));
+  });
+
+  it('is done for a page to which the person has come back', () => {
+    const river = member('river');
+    open = { accounts_owed: '2' };
+    const keep = (value: 'free' | 'plan') =>
+      records.change((change) => change.setKeep(river, value));
+    const early = seenOf(river);
+    keep('free');
+    done(leave(river, 'accounts_owed', seenOf(river)));
+    changedNow(river, 'accounts_owed', early);
+    keep('plan');
+    const after = everything();
+    done(leave(river, 'accounts_owed', early));
+    expect(everything()).toEqual(after);
+  });
+});
+
 describe('adding somebody by name', () => {
   it('adds a person with free access and the work for one account', () => {
     const { person_id, work } = done(links.addSomeone({ request_id: 'tap', name: 'aunt' }));
@@ -1453,9 +1666,104 @@ describe('adding somebody by name', () => {
     expect(refused(() => links.addSomeone({ request_id: 'tap', name: 'uncle' }))).toEqual(
       refuse('different_request', { work_id: first.work.id }),
     );
-    // The same name on purpose is another person.
-    done(links.addSomeone({ request_id: 'another tap', name: 'aunt' }));
-    expect(records.view().people).toHaveLength(2);
+    // The same name typed again is no second person, however it is written.
+    for (const name of ['aunt', 'AUNT'])
+      expect(refused(() => links.addSomeone({ request_id: 'another tap', name }))).toEqual(
+        refuse('name_taken', { slot: 1, name, server: 'jellyfin' }),
+      );
+    expect(everything()).toEqual(before);
+  });
+
+  describe('a name in use', () => {
+    const add = (name: string) => links.addSomeone({ request_id: 'another tap', name });
+    const taken = (name: string) => refuse('name_taken', { slot: 1, name, server: 'jellyfin' });
+
+    it('is refused for an account of Jellyfin, unanswered, linked or protected', () => {
+      account('jellyfin', 'aunt');
+      linked(account('jellyfin', 'uncle'), member('river'));
+      account('jellyfin', 'template', { protected: true });
+      for (const name of ['aunt', 'Aunt', 'uncle', 'template'])
+        expect(refused(() => add(name))).toEqual(taken(name));
+    });
+
+    it('is refused for somebody who is not in Discord, and for a member by their username', () => {
+      const old = account('emby', 'aunt');
+      done(links.notInDiscord({ seen: seen(), accounts: [old] }));
+      expect(refused(() => add('AUNT'))).toEqual(taken('AUNT'));
+      member('river', { nickname: 'lake' });
+      expect(refused(() => add('River'))).toEqual(
+        refuse('name_is_member', { slot: 1, name: 'River' }),
+      );
+      // Only a username is unique in Discord, and only that is what their account gets.
+      done(add('lake'));
+    });
+
+    it('is refused only while the People list shows whoever has it', () => {
+      const added = done(add('aunt'));
+      const { person_id } = added;
+      const shows = () => onTheList(records.view()).some(({ id }) => id === person_id);
+      const again = () => links.addSomeone({ request_id: 'yet another tap', name: 'aunt' });
+      // Work under way, then stopped work that is asked about, then an account.
+      expect(shows()).toBe(true);
+      expect(refused(again)).toEqual(taken('aunt'));
+      const refusal = refuse('no_template');
+      records.change((change) => change.endWork(added.work.id, { state: 'stopped', refusal }));
+      expect(shows()).toBe(true);
+      expect(refused(again)).toEqual(taken('aunt'));
+      const stopped = String(added.work.id);
+      records.change((change) =>
+        change.saveAnswer({ person_id, question: 'work_stopped', fact: stopped, at: NOW }),
+      );
+      const theirs = linked(account('emby', 'other'), person_id);
+      expect(shows()).toBe(true);
+      expect(refused(again)).toEqual(taken('aunt'));
+      records.change((change) => change.unlinkAccount(theirs));
+      expect(shows()).toBe(false);
+      expect(done(again()).person_id).not.toBe(person_id);
+    });
+
+    it('is refused while only a question about several people names whoever has it', () => {
+      const { person_id, work } = done(add('aunt'));
+      const refusal = refuse('no_template');
+      records.change((change) => {
+        change.endWork(work.id, { state: 'stopped', refusal });
+        const fact = String(work.id);
+        change.saveAnswer({ person_id, question: 'work_stopped', fact, at: NOW });
+      });
+      const shows = () => onTheList(records.view()).some(({ id }) => id === person_id);
+      const again = () => links.addSomeone({ request_id: 'yet another tap', name: 'aunt' });
+      expect(shows()).toBe(false);
+      // Handed in here, so that the test does not depend on which shared question can name them: the
+      // list goes by the questions, whoever they are about.
+      asked_too = [
+        {
+          code: 'whose_account',
+          about: { kind: 'people', people: [member('river'), person_id] },
+          facts: { unanswered: 1, guesses: [], making_paused: false },
+          answers: ['go_to_matches'],
+        },
+      ];
+      expect(shows()).toBe(true);
+      expect(refused(again)).toEqual(taken('aunt'));
+      asked_too = [];
+      expect(shows()).toBe(false);
+      expect(done(again()).person_id).not.toBe(person_id);
+    });
+
+    it('is free where the make would find it free', () => {
+      account('emby', 'aunt'); // The make for the owner does not look at Emby.
+      account('jellyfin', 'uncle', { missing_since: FIRST });
+      member('river', { in_server: false });
+      for (const name of ['aunt', 'uncle', 'river'])
+        done(links.addSomeone({ request_id: name, name }));
+    });
+
+    it('is still answered with the first result when the same request comes again', () => {
+      const first = done(add('aunt'));
+      account('jellyfin', 'aunt');
+      member('aunt');
+      expect(done(add('aunt'))).toEqual(first);
+    });
   });
 
   it.each(['', ' aunt', 'a/b', 'a\\b', '<a>', 'a\nb', 'x'.repeat(65)])(

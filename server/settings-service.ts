@@ -64,6 +64,7 @@ import { plainId } from './names.js';
 import { notCoveredBy, slotsCovered, stillUncovered } from './people/facts.js';
 import { seenOfSetting, type SeenSetting } from './people/seen.js';
 import { refuse } from './refuse.js';
+import type { RoleNameOf } from './role-names.js';
 import { proposePaths } from './setup-paths.js';
 
 /** A switch is turned on only with a complete reading younger than this (F). */
@@ -133,6 +134,8 @@ export interface SettingsOptions {
   /** How many accounts in "Whose account?" have no answer now, from the matching (F). */
   readonly unanswered: () => number;
   readonly backup_status: () => Promise<BackupStatus>;
+  /** What a chosen role was called at the last whole reading. */
+  readonly role_name: RoleNameOf;
   readonly demo: boolean;
   /** For tests. */
   readonly now?: () => number;
@@ -570,7 +573,15 @@ export class SettingsService {
         application_id: discord.application_id,
         server_id: discord.server_id,
       },
-      plans: { ...plans, seen: seenOfSetting('plans', plans), people_above: peopleAbove(view) },
+      plans: {
+        ...plans,
+        seen: seenOfSetting('plans', plans),
+        people_above: peopleAbove(view),
+        required_roles: plans.required_role_ids.map((id) => ({
+          id,
+          name: this.options.role_name(id),
+        })),
+      },
       switches: {
         ...switches,
         seen: seenOfSetting('switches', switches),

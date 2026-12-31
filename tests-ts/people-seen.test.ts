@@ -599,11 +599,12 @@ describe('`seen` of the matching list', () => {
     slot: [3, true],
     is_on: [false, true],
     off: ['somebody_else', true],
+    off_since: [T1, false],
     protected: [true, true],
     missing_since: [T1, true],
     set_up: [false, true],
   });
-  it.each(fields)('%s with an account in any of the four lists: %s', (_verb, name, value) => {
+  it.each(fields)('%s with an account in any of the four lists: %s', (_, name, value, relied) => {
     const change = (account: AccountFact) => ({ ...account, [name]: value }) as AccountFact;
     const changed: Partial<typeof list>[] = [
       { same_name: [{ ...same, account: change(same.account) }] },
@@ -615,8 +616,10 @@ describe('`seen` of the matching list', () => {
         ],
       },
     ];
-    for (const part of changed)
-      expect(seenOfMatches({ ...list, ...part }, people)).not.toBe(before);
+    for (const part of changed) {
+      const after = seenOfMatches({ ...list, ...part }, people);
+      (relied ? expect(after).not : expect(after)).toBe(before);
+    }
   });
 
   it.each([

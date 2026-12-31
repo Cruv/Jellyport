@@ -1096,6 +1096,12 @@ export interface SessionAnswer {
   readonly setup: 'needed' | 'connected' | 'done';
   /** Null until signed in, or when nothing was carried. */
   readonly carried: FirstStart | null;
+  /**
+   * The commit this build was made from, 40 hexadecimal digits, so that a published image can be
+   * checked against what was meant to be published (`scripts/smoke.mjs`). Null until signed in, and
+   * where the build has none: only the build of the image writes one.
+   */
+  readonly build_revision: PlainText | null;
 }
 
 /**

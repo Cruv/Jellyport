@@ -68,6 +68,8 @@ export interface SessionOptions {
   readonly secure_cookie: boolean;
   /** The password of `admin` in demo mode; null outside it. */
   readonly demo_password: string | null;
+  /** The commit this build was made from, if it says one. Told to somebody signed in only. */
+  readonly build_revision?: string | null;
 }
 
 export type SessionCheck = Result<
@@ -158,6 +160,7 @@ export class Sessions {
       setup: !this.pending() ? 'done' : session.connection ? 'connected' : 'needed',
       // DECISION: only `connections_carried` is something carried. Setup shows the other two.
       carried: session.signed_in && first_start.code === 'connections_carried' ? first_start : null,
+      build_revision: session.signed_in ? (this.options.build_revision ?? null) : null,
     };
   }
 

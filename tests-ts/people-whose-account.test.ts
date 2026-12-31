@@ -9,7 +9,15 @@ import type { Need, Slot } from '../server/http/answers.js';
 import { needsOf, questions, situationOf, worldOf } from '../server/people/questions.js';
 import { refuse } from '../server/refuse.js';
 import { given, guess, payer, step, switches, work, type Given } from './fixtures/people-input.js';
-import { emby, embyId, onEmby, personId } from './fixtures/people-records.js';
+import {
+  emby,
+  embyId,
+  jellyfin,
+  jellyfinId,
+  onEmby,
+  onJellyfin,
+  personId,
+} from './fixtures/people-records.js';
 
 type Whose = Extract<Need, { code: 'whose_account' }>;
 
@@ -162,15 +170,95 @@ describe('somebody whose account may have been made', () => {
   });
 
   it('leaves the question of switch 1 as it was, with its number', () => {
-    const settings = { switches: switches({ make: 60 }) };
     for (const change of [going(make({ state: 'running' })), stopped()])
-      expect(whose(questions(...given({ ...change, settings })))).toEqual([
-        {
-          code: 'whose_account',
-          about: { kind: 'people', people: [] },
-          facts: { unanswered: 1, guesses: [], making_paused: true },
-          answers: ['go_to_matches'],
-        },
-      ]);
+      expect(withSwitch1(change)).toEqual(ofSwitch1([]));
+  });
+});
+
+/** The question while switch 1 is on: it stays, about nobody if need be, with the same number. */
+const withSwitch1 = (change: Given) =>
+  whose(questions(...given({ ...change, settings: { switches: switches({ make: 60 }) } })));
+const ofSwitch1 = (people: readonly number[]) => [
+  {
+    code: 'whose_account',
+    about: { kind: 'people', people },
+    facts: { unanswered: 1, guesses: [], making_paused: true },
+    answers: ['go_to_matches'],
+  },
+];
+
+/**
+ * A move makes an account too. It counts only for a slot that is free: the account that it makes
+ * beside an Emby account says nothing about another slot. Here is somebody with two slots.
+ */
+describe('somebody whose account a move makes', () => {
+  const move = (slot: Slot, change: Parameters<typeof work>[2] = {}) =>
+    work('move', { pairs: [{ emby: embyId(10), jellyfin: { slot, typed_name: null } }] }, change);
+  const people = [payer('brigantine')];
+  /** Both of theirs in slot 1, so slot 2 is free. */
+  const both = { ...rest, people, accounts: [emby(), jellyfin()] };
+  /** Only Emby in slot 1. Slot 2 is free all the same. */
+  const one = { ...rest, people, accounts: [emby()] };
+  const stop = (slot: Slot, state: Step['state'] = 'unknown') => ({
+    work: [move(slot, { refusal: notNew })],
+    steps: [step('make_account', state)],
+  });
+
+  it.each(['waiting', 'running', 'checking'] as const)(
+    'is not asked about for the free slot that it fills while it is %s',
+    (state) => {
+      const change = { ...both, work: [move(2, { state })] };
+      expect(ownCodes(both)).toEqual(['whose_account']);
+      expect(whose(own(change))).toEqual([]);
+      expect(shared(change)).toEqual([]);
+      expect(withSwitch1(change)).toEqual(ofSwitch1([]));
+    },
+  );
+
+  it('is not asked about while it stopped without a known result, until the owner has left it', () => {
+    const change = { ...both, ...stop(2) };
+    expect(ownCodes(change)).toEqual(['work_stopped']);
+    expect(ownCodes({ ...both, ...stop(2, 'sent') })).toEqual(['work_stopped']);
+    expect(shared(change)).toEqual([]);
+    expect(withSwitch1(change)).toEqual(ofSwitch1([]));
+    const answers = [
+      { person_id: personId(1), question: 'work_stopped', fact: '30', at: unknown.sent_at! },
+    ] as const;
+    expect(ownCodes({ ...change, answers })).toEqual(['whose_account']);
+    expect(shared({ ...change, answers })).toEqual([[{ kind: 'people', people: [1] }, 1]]);
+  });
+
+  it.each<[string, Given]>([
+    ['is under way', { ...one, work: [move(1, { state: 'running' })] }],
+    ['stopped without a known result', { ...one, ...stop(1) }],
+  ])('is asked about another free slot while a move into a taken one %s', (_name, change) => {
+    expect(ownCodes(change)).toContain('whose_account');
+    expect(shared(change)).toEqual([[{ kind: 'people', people: [1] }, 1]]);
+    expect(withSwitch1(change)).toEqual(ofSwitch1([1]));
+  });
+
+  it('is asked about when the move is known to have made nothing', () => {
+    expect(ownCodes({ ...both, ...stop(2, 'refused') })).toContain('whose_account');
+  });
+
+  it('is asked about when only existing accounts are copied', () => {
+    const pairs = [{ emby: embyId(10), jellyfin: jellyfinId(20) }];
+    const copying = work('move', { pairs }, { state: 'running' });
+    expect(ownCodes({ ...both, work: [copying] })).toEqual(['whose_account']);
+  });
+
+  it('counts every slot without an account as free, whatever the plan covers next', () => {
+    // Slot 2 is next, and an account in slot 3 is the second of the two that they may have.
+    const change = { ...both, work: [move(3, { state: 'running' })] };
+    expect(ownCodes(change)).toEqual([]);
+    const third = jellyfin({ id: jellyfinId(29), account_id: onJellyfin('third'), slot: 3 });
+    const accounts = [...both.accounts, third];
+    expect(ownCodes({ ...both, accounts })).toEqual([]);
+  });
+
+  it('is still asked about a guess that names them', () => {
+    const change = { ...both, work: [move(2, { state: 'running' })] };
+    const matched = { ...change, matches: { guesses: [guess(account, { slot: 2 })] } };
+    expect(ownCodes(matched)).toEqual(['whose_account']);
   });
 });

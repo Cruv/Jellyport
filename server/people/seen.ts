@@ -64,8 +64,9 @@ export interface Leaving {
 }
 
 /**
- * The value of this person as it was before this "leave it", if nothing else changed since. If
- * anything did, it is a value that no page ever had, or that of a page that showed just this.
+ * The value of this person as they are now without this "leave it". If nothing else changed since, it
+ * is that of the page that gave the answer. It is also that of any other page that showed them so: a
+ * value says what was shown, and not when, nor what was changed and changed back in between.
  */
 export const seenBeforeLeaving = (records: RecordsView, person: Person, leaving: Leaving): Seen =>
   personSeen(records, person, leaving);

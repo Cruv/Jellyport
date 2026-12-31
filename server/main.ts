@@ -293,7 +293,13 @@ export async function createApp(options: AppOptions = {}): Promise<JellyportApp>
     }));
     const read = readings.run;
     const looks = createLooks({ records, backups, role_name: role_names.nameOf, now });
-    const links = createLinks({ records, now, leftHolds: looks.left_holds, observe_only });
+    const links = createLinks({
+      records,
+      now,
+      leftHolds: looks.left_holds,
+      listed: looks.listed,
+      observe_only,
+    });
     const unanswered = () => unansweredAccounts(links.list());
     const engine: Engine = (parts.engine = createEngine({
       records,

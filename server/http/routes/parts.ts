@@ -16,10 +16,12 @@ import type {
   RunWork,
   Result,
 } from '../../contracts.js';
-import type { Links } from '../../people/links.js';
+import type { Links, Listed } from '../../people/links.js';
 import { matches } from '../../people/matches.js';
 import {
   leftFor,
+  listed,
+  questions,
   situationOf,
   worldOf,
   type Situation,
@@ -86,6 +88,8 @@ export interface Looks {
   look(): Promise<Look>;
   /** For the links, which ask inside their change. Right after a `look`, with nothing between. */
   readonly left_holds: LeftHolds;
+  /** Whom the People list shows. For the links, in the same way. */
+  readonly listed: Listed;
 }
 
 export function createLooks(options: {
@@ -125,6 +129,13 @@ export function createLooks(options: {
     left_holds: (view, about) => {
       const at = now();
       return latest && leftFor(inputOf(view, matches(view, at), latest, at), about);
+    },
+    listed: (view) => {
+      // Before the first look nobody can say who is left out.
+      if (!latest) return view.people;
+      const at = now();
+      const input = inputOf(view, matches(view, at), latest, at);
+      return listed(worldOf(...input), questions(...input));
     },
   };
 }

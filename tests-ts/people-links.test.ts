@@ -24,12 +24,14 @@ import type {
   Secret,
   Seen,
   Slot,
+  Time,
   WorkId,
 } from '../server/http/answers.js';
 import { smallerPlan } from '../server/people/facts.js';
-import { createLinks, type Links } from '../server/people/links.js';
+import { createLinks, type Listed, type Links } from '../server/people/links.js';
+import { matches } from '../server/people/matches.js';
 import { offers } from '../server/people/offers.js';
-import { turnsOff, turnsOn } from '../server/people/questions.js';
+import { listed, questions, turnsOff, turnsOn, worldOf } from '../server/people/questions.js';
 import { seenOfPerson } from '../server/people/seen.js';
 import { refuse } from '../server/refuse.js';
 import { backups, CURRENT } from './fixtures/people-input.js';
@@ -47,6 +49,7 @@ const JOINED = '2030-01-01T00:00:00.000Z';
 const FIRST = '2030-01-10T00:00:00.000Z';
 const AFTER_FIRST = '2030-01-20T00:00:00.000Z';
 const NOW = '2030-02-01T00:00:00.000Z';
+const LATER = '2030-02-01T00:05:00.000Z';
 const OLD = 'an-old-value' as Seen;
 
 let folder: string;
@@ -55,13 +58,21 @@ let links: Links;
 /** The questions that are open in a test, with what "leave it" holds. */
 let open: Partial<Record<LeavableQuestion, string>>;
 const leftHolds: LeftHolds = (_, { question }) => open[question] ?? null;
+/** Whom the People list shows, by its own rule. */
+const onTheList: Listed = (view) => {
+  const input = [view, matches(view, NOW), CURRENT, backups(), NOW] as const;
+  return listed(worldOf(...input), questions(...input));
+};
+/** The time of an answer. */
+let clock: Time;
 
 async function start(observe_only = false) {
   records = await openRecords({ data_dir: folder, observe_only });
-  links = createLinks({ records, now: () => NOW, leftHolds, observe_only });
+  links = createLinks({ records, now: () => clock, leftHolds, listed: onTheList, observe_only });
 }
 beforeEach(async () => {
   open = {};
+  clock = NOW;
   folder = mkdtempSync(join(tmpdir(), 'jellyport-links-'));
   await start();
   records.change((change) => {
@@ -1452,6 +1463,8 @@ describe('"leave it" sent again', () => {
     const shown = seenOf(person_id);
     done(leave(person_id, question, shown, work_id));
     const after = everything();
+    // The time of the first answer stays: `isAnswered` goes by it.
+    clock = LATER;
     expect(seenOf(person_id)).not.toBe(shown);
     done(leave(person_id, question, shown, work_id));
     done(leave(person_id, question, seenOf(person_id), work_id));
@@ -1557,8 +1570,70 @@ describe('"leave it" sent again', () => {
     const river = member('river');
     open = { accounts_owed: '2' };
     expect(refused(() => leave(river, 'many_new', seenOf(river)))).toEqual(code('changed'));
+    // Held for another question is not held for this one.
+    held(river, 'turn_off');
+    expect(refused(() => leave(river, 'many_new', seenOf(river)))).toEqual(code('changed'));
+    const lake = member('lake');
+    held(lake, 'make');
+    done(leave(lake, 'many_new', seenOf(lake)));
+  });
+
+  it('is `changed` for `many_new` from a page that showed no held work', () => {
+    const river = member('river');
+    open = { accounts_owed: '2' };
+    const shown = seenOf(river);
+    expect(refused(() => leave(river, 'many_new', shown))).toEqual(code('changed'));
+    // The same page leaves the question of its own. That is no answer to "many new people".
+    done(leave(river, 'accounts_owed', shown));
+    changedNow(river, 'many_new', shown);
+    done(leave(river, 'accounts_owed', shown));
+  });
+
+  it('is `changed` for a page that showed a check, when the work stopped by itself since', () => {
+    const river = member('river');
+    const { id } = made(river);
+    open = { work_stopped: String(id) };
+    const progress = { waits_for: null, code: null, finished_at: null } as const;
+    records.change((change) => change.moveWork(id, { ...progress, state: 'checking' }));
+    const checking = seenOf(river);
+    const refusal = refuse('no_template');
+    records.change((change) => change.endWork(id, { state: 'stopped', refusal }));
+    changedNow(river, 'work_stopped', checking, id);
+    done(leave(river, 'work_stopped', seenOf(river), id));
+    changedNow(river, 'work_stopped', checking, id);
+  });
+
+  // Not the page that gave the answer, and done all the same: the question is left now, and the page
+  // showed them as they are now without that answer. A `seen` cannot tell these pages apart.
+  it('is done for a page from before the work was held', () => {
+    const river = member('river');
+    open = { accounts_owed: '2' };
+    const early = seenOf(river);
     held(river, 'make');
-    done(leave(river, 'many_new', seenOf(river)));
+    const shown = seenOf(river);
+    changedNow(river, 'accounts_owed', early);
+    done(leave(river, 'accounts_owed', shown));
+    const after = everything();
+    done(leave(river, 'accounts_owed', early));
+    expect(everything()).toEqual(after);
+    // It showed no held work, so it was not asked about "many new people".
+    changedNow(river, 'many_new', early);
+    done(leave(river, 'many_new', shown));
+  });
+
+  it('is done for a page to which the person has come back', () => {
+    const river = member('river');
+    open = { accounts_owed: '2' };
+    const keep = (value: 'free' | 'plan') =>
+      records.change((change) => change.setKeep(river, value));
+    const early = seenOf(river);
+    keep('free');
+    done(leave(river, 'accounts_owed', seenOf(river)));
+    changedNow(river, 'accounts_owed', early);
+    keep('plan');
+    const after = everything();
+    done(leave(river, 'accounts_owed', early));
+    expect(everything()).toEqual(after);
   });
 });
 
@@ -1617,6 +1692,30 @@ describe('adding somebody by name', () => {
       );
       // Only a username is unique in Discord, and only that is what their account gets.
       done(add('lake'));
+    });
+
+    it('is refused only while the People list shows whoever has it', () => {
+      const added = done(add('aunt'));
+      const { person_id } = added;
+      const shows = () => onTheList(records.view()).some(({ id }) => id === person_id);
+      const again = () => links.addSomeone({ request_id: 'yet another tap', name: 'aunt' });
+      // Work under way, then stopped work that is asked about, then an account.
+      expect(shows()).toBe(true);
+      expect(refused(again)).toEqual(taken('aunt'));
+      const refusal = refuse('no_template');
+      records.change((change) => change.endWork(added.work.id, { state: 'stopped', refusal }));
+      expect(shows()).toBe(true);
+      expect(refused(again)).toEqual(taken('aunt'));
+      const stopped = String(added.work.id);
+      records.change((change) =>
+        change.saveAnswer({ person_id, question: 'work_stopped', fact: stopped, at: NOW }),
+      );
+      const theirs = linked(account('emby', 'other'), person_id);
+      expect(shows()).toBe(true);
+      expect(refused(again)).toEqual(taken('aunt'));
+      records.change((change) => change.unlinkAccount(theirs));
+      expect(shows()).toBe(false);
+      expect(done(again()).person_id).not.toBe(person_id);
     });
 
     it('is free where the make would find it free', () => {

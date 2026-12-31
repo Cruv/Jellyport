@@ -663,17 +663,21 @@ interface Stopped {
   readonly need: StoppedNeed;
   /** The slots it asks about: an account for them was to be made, and may even be there. */
   readonly slots: readonly Slot[];
-  /** A make, and whether it made the account is not known. */
+  /** Whether it made an account for a slot of theirs that is free is not known. */
   readonly made_unknown: boolean;
 }
 
+/** The slots of the accounts that this work sent for without a known result. */
+const slotsWithoutResult = (work: Work, steps: readonly Step[]): readonly Slot[] => {
+  const asked = asksToMake(work);
+  return steps.filter(isMakeWithoutResult).flatMap((step) => asked[step.facts.item]?.slot ?? []);
+};
 /** The slots a make may have filled without a known result. */
 const unexplainedSlots = (work: Work, steps: readonly Step[]): readonly Slot[] => {
-  const asked = asksToMake(work);
   const stopped = work.facts.stopped;
   return [
     ...(stopped?.code === 'name_appeared' ? [stopped.facts.slot] : []),
-    ...steps.filter(isMakeWithoutResult).flatMap((step) => asked[step.facts.item]?.slot ?? []),
+    ...slotsWithoutResult(work, steps),
   ];
 };
 
@@ -842,9 +846,21 @@ function stoppedWork(it: Situation, work: Work): Stopped | null {
   return {
     need,
     slots: [...makes, ...unexplainedSlots(work, steps)],
-    made_unknown: work.kind === 'make' && steps.some(isMakeWithoutResult),
+    made_unknown: mayFill(it, work, slotsWithoutResult(work, steps)),
   };
 }
+
+/**
+ * Whether a free slot of theirs may be free only because the account that this work makes in one of
+ * these slots is not linked yet. A make fills nothing but free slots. A move also makes accounts
+ * beside an Emby account, in a slot that is not free, and those say nothing about a free one.
+ *
+ * DECISION: free is every slot without an account, not only those that the plan covers next: an
+ * account in any slot counts for the number that they may have.
+ */
+const mayFill = (it: Situation, work: Work, slots: readonly Slot[]): boolean =>
+  slots.length > 0 &&
+  (work.kind === 'make' || slots.some((slot) => it.by_plan.empty.includes(slot)));
 
 function refusedNames(
   person: Person,
@@ -1017,11 +1033,14 @@ export function needsOf(it: Situation): readonly Need[] {
 
   /**
    * Not for a free slot alone while it is not known whether their account was made (7, "Sketch
-   * check"): an account is linked only once it is known, so the free slot may be that very one.
+   * check"): an account is linked only once it is known, so the free slot may be that very one. Any
+   * make counts, and a move only for the free slot that it fills.
    * DECISION: `name_appeared` does not count. That make has a result: the account is not the one that
    * was sent, so it may be anybody's, and whose it is is the question.
    */
-  const may_be_made = doing === 'make' || stopped.some(({ made_unknown }) => made_unknown);
+  const filling = it.open ? asksToMake(it.open).flatMap((asked) => asked?.slot ?? []) : [];
+  const may_be_made =
+    (it.open && mayFill(it, it.open, filling)) || stopped.some(({ made_unknown }) => made_unknown);
   if (world.unanswered && ((owed && !may_be_made) || hasGuess(it)))
     needs.push({
       code: 'whose_account',
@@ -1034,6 +1053,25 @@ export function needsOf(it: Situation): readonly Need[] {
       answers: ['go_to_matches'],
     });
   return [...needs, ...stopped.map(({ need }) => need)];
+}
+
+/**
+ * Whom the People list shows (H), given all the questions of this moment. Whoever is not on it has a
+ * name that nobody can see, so it does not count as in use either (7, "Sketch check").
+ *
+ * DECISION: somebody who is not in Discord and has no account, no work and no question is left out.
+ * That is what stays when the account of a person made from it is given to somebody else.
+ */
+export function listed(world: World, needs: readonly Need[]): readonly Person[] {
+  const { people, work } = world.records;
+  const open = work.filter(({ finished_at }) => finished_at === null);
+  const asked = new Set<PersonId>(open.map(({ person_id }) => person_id));
+  for (const { about } of needs)
+    if (about.kind === 'person') asked.add(about.person_id);
+    else if (about.kind === 'people') about.people.forEach((id) => asked.add(id));
+  return people.filter(
+    ({ id, discord_id }) => discord_id !== null || world.accounts.has(id) || asked.has(id),
+  );
 }
 
 /**

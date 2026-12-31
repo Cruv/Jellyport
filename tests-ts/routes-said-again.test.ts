@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { NewWork, Occasion } from '../server/contracts.js';
-import type { ItemResult, PersonSeen } from '../server/http/answers.js';
+import type { ItemResult, PersonSeen, Route } from '../server/http/answers.js';
 import { ago, MINUTE, startRoutes, uuid, type Routes } from './fixtures/routes.js';
 
 let t: Routes;
@@ -83,6 +83,18 @@ describe('"leave it" sent again', () => {
     expect(await leave('many_new', asked)).toEqual(['changed']);
   });
 
+  it('is `changed` for "many new people" from a page that showed no held work', async () => {
+    const asked = people('pepper_moth');
+    expect(await leave('many_new', asked)).toEqual(['changed']);
+    const body = { seen: asked[0]!.seen, question: 'accounts_owed' };
+    const at = { id: id('pepper_moth') };
+    expect((await t.ask('POST /api/people/:id/leave', body, at)).status).toBe(200);
+    const saved = t.saved();
+    expect(await leave('many_new', asked)).toEqual(['changed']);
+    expect((await t.ask('POST /api/people/:id/leave', body, at)).status).toBe(200);
+    expect(t.saved()).toEqual(saved);
+  });
+
   it('is done for one person, and `changed` after a real change', async () => {
     await t.losesPlan('juniper');
     const seen = t.seen('juniper');
@@ -144,6 +156,91 @@ describe('a name typed again', () => {
     });
     const found = t.records().view().people;
     expect(found.filter(({ name }) => name.toLowerCase() === 'grandpa_joe')).toHaveLength(1);
+  });
+
+  /** The IDs of everybody of this name in the People list. */
+  const listed = async (name: string) => {
+    const { body } = await t.ask('GET /api/state');
+    if (body.unchanged) throw new Error('It was not asked for.');
+    return body.people.filter((one) => one.name === name).map((one) => one.id);
+  };
+  const matching = async (route: Route, body: object) => {
+    const { seen } = (await t.ask('GET /api/matches')).body;
+    expect((await t.ask(route, { seen, ...body })).status).toBe(200);
+  };
+
+  it('is free again once the owner has left a make that failed', async () => {
+    const no = t.world.inject({
+      service: 'jellyfin',
+      call: 'make_account',
+      fault: { kind: 'status', status: 403 },
+    });
+    const first = (await add('grandpa_joe')).body;
+    await t.ended(first.work.id);
+    no.remove();
+    expect(await listed('grandpa_joe')).toEqual([first.person.person.id]);
+    await refused('grandpa_joe', 'name_taken');
+    const leave = {
+      seen: t.seen('grandpa_joe'),
+      question: 'work_stopped',
+      work_id: first.work.id,
+    };
+    const at = { id: first.person.person.id };
+    expect((await t.ask('POST /api/people/:id/leave', leave, at)).status).toBe(200);
+    // Nobody can see this person now, so their name is nobody's.
+    expect(await listed('grandpa_joe')).toEqual([]);
+    const second = await add('grandpa_joe');
+    expect(second.status).toBe(202);
+    expect(second.body.person.person.id).not.toBe(first.person.person.id);
+    expect(await t.ended(second.body.work.id)).toMatchObject({ state: 'done' });
+    expect(await listed('grandpa_joe')).toEqual([second.body.person.person.id]);
+    expect(t.account('jellyfin', 'grandpa_joe').person_id).toBe(second.body.person.person.id);
+    await refused('grandpa_joe', 'name_taken');
+  });
+
+  it('is refused while the make of the first one is under way', async () => {
+    const slow = t.world.inject({
+      service: 'jellyfin',
+      call: 'make_account',
+      fault: { kind: 'hold' },
+    });
+    const first = (await add('grandpa_joe')).body;
+    await slow.met;
+    expect(await add('grandpa_joe')).toMatchObject({ status: 409, body: { code: 'name_taken' } });
+    expect(await listed('grandpa_joe')).toEqual([first.person.person.id]);
+    slow.release();
+    expect(await t.ended(first.work.id)).toMatchObject({ state: 'done' });
+    t.writes();
+  });
+
+  it('is free again once a wrong "not in Discord" was corrected', async () => {
+    t.world.emby.state.add({ name: 'aunt_may' });
+    await t.ask('POST /api/refresh');
+    const { id: account } = t.account('emby', 'aunt_may');
+    await matching('POST /api/matches/not-in-discord', { accounts: [account] });
+    expect(await listed('aunt_may')).toHaveLength(1);
+    await refused('aunt_may', 'name_taken');
+    const links = [{ account, person_id: id('pepper_moth'), slot: 1 }];
+    await matching('POST /api/matches/accept', { links });
+    expect(t.account('emby', 'aunt_may').person_id).toBe(id('pepper_moth'));
+    expect(await listed('aunt_may')).toEqual([]);
+    expect((await add('aunt_may')).status).toBe(202);
+    expect(await listed('aunt_may')).toHaveLength(1);
+  });
+
+  it('is free again after "not theirs" on somebody who was added by name', async () => {
+    const first = (await add('grandpa_joe')).body;
+    expect(await t.ended(first.work.id)).toMatchObject({ state: 'done' });
+    const { id: account, account_id } = t.account('jellyfin', 'grandpa_joe');
+    const at = { id: first.person.person.id };
+    const body = { seen: t.seen('grandpa_joe'), account };
+    expect((await t.ask('POST /api/people/:id/not-theirs', body, at)).status).toBe(200);
+    expect(await listed('grandpa_joe')).toEqual([]);
+    // Jellyfin still has the account, and then that is what is in the way.
+    await refused('grandpa_joe', 'name_taken');
+    t.world.jellyfin.state.accounts.delete(account_id);
+    await t.ask('POST /api/refresh');
+    expect((await add('grandpa_joe')).status).toBe(202);
   });
 
   it('is refused for a member, and for an account that Jellyfin has already', async () => {

@@ -1304,6 +1304,7 @@ describe('what `keep` asks for', () => {
       records,
       now: () => ago(0),
       leftHolds: () => null,
+      listed: ({ people }) => people,
       observe_only: false,
     });
     const person = work.person(WHO);

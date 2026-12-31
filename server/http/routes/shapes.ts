@@ -25,6 +25,7 @@ import type { ReadingCode, WorkCode } from '../codes.js';
 import { accountFact, requiredRoles, slotsCovered } from '../../people/facts.js';
 import {
   lastAttempts,
+  listed,
   noticesOf,
   questions,
   situationOf,
@@ -259,17 +260,8 @@ export function stateAnswer(
   const { world, view, input } = look;
   const needs = questions(...input);
   const open = view.work.filter(({ finished_at }) => finished_at === null);
-  const asked = new Set<PersonId>(open.map(({ person_id }) => person_id));
-  for (const { about } of needs)
-    if (about.kind === 'person') asked.add(about.person_id);
-    else if (about.kind === 'people') about.people.forEach((id) => asked.add(id));
-  // DECISION: somebody who is not in Discord and has no account, no work and no question is left
-  // out. That is what stays when the account of a person made from it is given to somebody else.
-  const shown = view.people.filter(
-    ({ id, discord_id }) => discord_id !== null || world.accounts.has(id) || asked.has(id),
-  );
   const state = {
-    people: shown.map((person) => summary(look, person)),
+    people: listed(world, needs).map((person) => summary(look, person)),
     needs,
     // DECISION: all unfinished work, held work and a last copy that waits included. Finished work
     // is on the person's page, and what stopped is a question.

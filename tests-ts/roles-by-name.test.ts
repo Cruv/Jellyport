@@ -15,6 +15,7 @@ import { createApp } from '../server/main.js';
 import { requiredRoles, whoQualifies } from '../server/people/facts.js';
 import { noticesOf, situationOf, worldOf } from '../server/people/questions.js';
 import { createReadings } from '../server/readings.js';
+import { refuse } from '../server/refuse.js';
 import { createRoleNames } from '../server/role-names.js';
 import { given } from './fixtures/people-input.js';
 import { person, plan, PLANS, role } from './fixtures/people-records.js';
@@ -337,6 +338,72 @@ describe('the missing roles in a history line', () => {
       await readings.run('discord');
       // Not in the server: which roles they lack is no question.
       expect(missing()).toEqual([[]]);
+    } finally {
+      await readings.close();
+      records.close();
+    }
+  });
+
+  it.each<[string, (now: Records) => void, string | null]>([
+    ['of another server than the chosen one, and so refused', () => {}, 'discord_offline'],
+    [
+      'dropped, because the chosen roles changed while it ran',
+      (now) =>
+        now.change((change) => {
+          const plans = change.setting('plans');
+          change.saveSetting('plans', { ...plans, required_role_ids: [TOS] });
+        }),
+      null,
+    ],
+    [
+      'dropped, because the connection changed while it ran',
+      (now) =>
+        now.change((change) => {
+          const discord = change.setting('discord');
+          change.saveSetting('discord', { ...discord, token: 'another' as Secret });
+        }),
+      null,
+    ],
+  ])('are never those of a reading that was %s', async (_what, meanwhile, refused) => {
+    folder = mkdtempSync(join(tmpdir(), 'jellyport-roles-'));
+    const records = await open();
+    records.change((change) => {
+      const discord = { on: true, token: 'invented' as Secret, application_id: SERVER };
+      change.saveSetting('discord', { ...discord, server_id: SERVER });
+      change.saveSetting('plans', {
+        required_role_ids: [VERIFIED, TOS],
+        plans: [{ id: plan('sloop'), name: 'Sloop', role_id: SLOOP, slots: 1 }],
+      });
+    });
+    const whole = (name: string, server_id = SERVER): DiscordReading => {
+      const at = new Date().toISOString();
+      const roles = [{ id: TOS, name }];
+      return { state: 'whole', server_id, started_at: at, finished_at: at, members: [], roles };
+    };
+    const offline: DiscordReading = { state: 'partial', refusal: refuse('discord_offline') };
+    const answers: (() => DiscordReading)[] = [() => whole('House rules')];
+    const role_names = createRoleNames();
+    const readings = createReadings({
+      records,
+      gate: { accounts: async () => Promise.reject(new Error('Not asked.')) },
+      discord: { readMembers: async () => answers.shift()!(), onChange: () => {} },
+      role_names,
+    });
+    try {
+      expect(await readings.run('discord')).toMatchObject({ ok: true });
+      expect(role_names.nameOf(TOS)).toBe('House rules');
+      answers.push(() => {
+        meanwhile(records);
+        return whole('Wrong', refused ? ('100000000000000005' as DiscordId) : SERVER);
+      });
+      // One that was dropped is read again. This time Discord does not answer.
+      if (!refused) answers.push(() => offline);
+      expect(await readings.run('discord')).toMatchObject({
+        ok: false,
+        refusal: { code: 'discord_offline' },
+      });
+      expect(answers).toEqual([]);
+      expect(role_names.nameOf(TOS)).toBe('House rules');
     } finally {
       await readings.close();
       records.close();

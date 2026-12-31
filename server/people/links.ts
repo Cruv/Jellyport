@@ -83,7 +83,12 @@ export interface Links {
   /**
    * "Leave it" for one person. `many_new` leaves this person's `accounts_owed` (F), and only while
    * work of theirs is held for it. For a group the caller asks once for each person and so has a
-   * result for each. The same answer sent again is done, like the first one, and saves nothing.
+   * result for each.
+   *
+   * It is also done, and saves nothing, if the question is left now for the occasion it is about
+   * now, and the page that sent it showed the person as they are now without that answer. That is
+   * what the same answer sent again finds. Another old page can find it too, because a `seen` has
+   * no memory: one from before the work was held, or one to which the person has come back.
    */
   leave(answer: {
     readonly person_id: PersonId;
@@ -93,7 +98,8 @@ export interface Links {
   }): Answered<null>;
   /**
    * Adds somebody who is not in Discord, with the work that makes their account. A name that the
-   * records show to be in use is refused before anything is saved.
+   * records show to be in use is refused before anything is saved. The name of somebody who is not in
+   * Discord is in use while the People list shows them.
    */
   addSomeone(
     answer: RouteBodies['POST /api/people'],
@@ -101,6 +107,9 @@ export interface Links {
 }
 
 const SLOTS: readonly Slot[] = [1, 2, 3];
+
+/** Whom the People list shows, by the rule of the list itself (`listed` in `questions.ts`). */
+export type Listed = (records: RecordsView) => readonly Person[];
 
 /** The question that held work of each kind waits behind (F). */
 const HELD_FOR: Partial<Record<WorkKind, LeavableQuestion>> = {
@@ -124,13 +133,14 @@ export function createLinks(options: {
   readonly records: Records;
   readonly now: () => Time;
   readonly leftHolds: LeftHolds;
+  readonly listed: Listed;
   /**
    * What `server/main.ts` was told (J). Then nothing that can create work is saved. Links are: they
    * write nothing outside the app.
    */
   readonly observe_only: boolean;
 }): Links {
-  const { records, now, leftHolds, observe_only } = options;
+  const { records, now, leftHolds, listed, observe_only } = options;
   const listOf = (from: RecordsRead) => matches(from.view(), now());
 
   return {
@@ -296,7 +306,9 @@ export function createLinks(options: {
         const left = is_whole && leftAlready(view, person, question, work_id);
         const present = seenOfPerson(view, person);
         if (present !== seen)
-          return left && wasSeen(view, person, left, seen) ? null : changed(present);
+          return left && wasSeen(view, person, left, seen, asked === 'many_new')
+            ? null
+            : changed(present);
         if (!is_whole) return refuse('bad_request');
         const work = view.work.find((w) => w.id === work_id && w.person_id === person_id);
         if (work_id !== null && !work) return refuse('not_found');
@@ -335,7 +347,7 @@ export function createLinks(options: {
           : no(refuse('different_request', { work_id: work?.id ?? null }));
       }
       if (!validName(name)) return no(refuse('name_not_valid', { slot: 1 }));
-      const in_use = whyNotNamed(view, name);
+      const in_use = whyNotNamed(view, listed(view), name);
       if (in_use) return no(in_use);
       return yes(
         records.change((change) => {
@@ -393,11 +405,20 @@ function leftAlready(
 }
 
 /**
- * Whether a page showed this person just as they were before this answer (E). "Leave it" writes its
- * row, and it may end the work that the question is about. Without these the person is as that page
- * showed them only if nothing else changed since.
+ * Whether a page showed this person as they are now without this answer (E): without its row, and
+ * with the work that it ended as it was before, or without that work. It does not say that the
+ * answer came from that page: what was changed and changed back leaves no trace in a `seen`.
+ *
+ * `had_held`: the page must have shown held work, because "many new people" is asked about nothing
+ * else.
  */
-function wasSeen(view: RecordsView, person: Person, answer: LeftAnswer, seen: Seen): boolean {
+function wasSeen(
+  view: RecordsView,
+  person: Person,
+  answer: LeftAnswer,
+  seen: Seen,
+  had_held: boolean,
+): boolean {
   const ended = view.work.findLast((work) =>
     answer.question === 'work_stopped'
       ? String(work.id) === answer.fact && work.code === 'result_unknown'
@@ -408,23 +429,29 @@ function wasSeen(view: RecordsView, person: Person, answer: LeftAnswer, seen: Se
   const was = answer.question === 'work_stopped' ? 'checking' : 'held';
   const before = (work: Leaving['ended']) =>
     seenBeforeLeaving(view, person, { answer, ended: work }) === seen;
-  // The answer may have ended nothing, so both are looked at.
-  return before(null) || (ended !== undefined && before({ id: ended.id, was }));
+  // The answer may have ended nothing, and the page may be older than the work: both are looked at.
+  return (!had_held && before(null)) || (ended !== undefined && before({ id: ended.id, was }));
 }
 
 /**
  * Why nobody new can be added by this name, with the code that their make would stop with (D). It
- * compares as the make does, and like the make for the owner it does not look at Emby.
+ * compares as the make does, and like the make for the owner it does not look at Emby. `shown` is
+ * whom the People list shows: nobody else who is not in Discord is in the way, because the owner
+ * could neither see nor change why the name is refused.
  *
  * DECISION: an account that was gone from Jellyfin at the last reading is not in the way, because the
  * make would find the name free.
  */
-function whyNotNamed({ people, accounts }: RecordsView, name: PlainText): No | null {
+function whyNotNamed(
+  { people, accounts }: RecordsView,
+  shown: readonly Person[],
+  name: PlainText,
+): No | null {
   const is_it = (one: { readonly name: PlainText }) => nameKey(one.name) === nameKey(name);
   if (people.some((person) => isMember(person) && is_it(person)))
     return refuse('name_is_member', { slot: 1, name });
   const taken =
-    people.some((person) => person.discord_id === null && is_it(person)) ||
+    shown.some((person) => person.discord_id === null && is_it(person)) ||
     accounts.some(
       (account) =>
         account.server === 'jellyfin' && account.missing_since === null && is_it(account),

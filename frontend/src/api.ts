@@ -1,0 +1,171 @@
+/**
+ * A function for every route that a screen uses (decision E of
+ * docs/rewrite/design/04-architecture.md). What goes in and what comes out are the types of
+ * `answers.ts`. `seen` is part of the body wherever the design asks for it, so it cannot be left
+ * out. A `request_id` is made here, one for each tap.
+ */
+import type {
+  PersonId,
+  RouteAnswers,
+  RouteBodies,
+  RouteQueries,
+  Secret,
+  Seen,
+  WorkId,
+} from '../../server/http/answers.js';
+import type { Outcome, UnreachedOutcome } from './request.js';
+import type { InsideRoute, Session } from './session.js';
+
+type BodyRoute = Extract<InsideRoute, keyof RouteBodies>;
+type TapRoute = {
+  [R in BodyRoute]: RouteBodies[R] extends { readonly request_id: string } ? R : never;
+}[BodyRoute];
+type PlainRoute = Exclude<BodyRoute, TapRoute>;
+type WithoutId<B> = B extends unknown ? Omit<B, 'request_id'> : never;
+/** The body as the caller gives it: without the `request_id`, which is not theirs to choose. */
+export type TapBodies = { readonly [R in TapRoute]: WithoutId<RouteBodies[R]> };
+
+type OnPerson<R> = Extract<R, `POST /api/people/:id/${string}`>;
+type OnWork<R> = Extract<R, `POST /api/work/:id/${string}`>;
+type OnNobody<R> = Exclude<R, OnPerson<R> | OnWork<R>>;
+
+/**
+ * How a tap ends that creates work. `again` sends the very same request once more, with its
+ * `request_id`, so the server does nothing twice. It works as long as the session does.
+ */
+export type TapOutcome<T> =
+  | Exclude<Outcome<T>, UnreachedOutcome>
+  | (UnreachedOutcome & { readonly again: () => Promise<TapOutcome<T>> });
+
+/** A UUID. `crypto.randomUUID` is missing on a page over plain HTTP, which a home server often is. */
+function newRequestId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
+}
+
+const isSecret = (typed: string): typed is Secret => typed.length > 0;
+/** What stands in a field for a password, key or token. Null when it is empty: keep the saved one. */
+export const typedSecret = (typed: string): Secret | null => (isSecret(typed) ? typed : null);
+
+export type Api = ReturnType<typeof createApi>;
+
+/** `changed` is called after every change, however it ended. */
+export function createApi(session: Session, changed: () => void) {
+  const { ask, askAnew, call } = session;
+
+  async function change<R extends BodyRoute | 'POST /api/refresh'>(
+    route: R,
+    id: number | undefined,
+    body: string | undefined,
+    within?: AbortSignal,
+  ): Promise<Outcome<RouteAnswers[R]>> {
+    const outcome = await call(
+      route,
+      { ...(id === undefined ? {} : { id }), ...(body === undefined ? {} : { body }) },
+      within,
+    );
+    changed();
+    return outcome;
+  }
+  const plain = <R extends PlainRoute>(route: R, id: number | undefined, sent: RouteBodies[R]) =>
+    change(route, id, JSON.stringify(sent));
+  function tap<R extends TapRoute>(
+    route: R,
+    id: number | undefined,
+    sent: TapBodies[R],
+  ): Promise<TapOutcome<RouteAnswers[R]>> {
+    const body = JSON.stringify({ ...sent, request_id: newRequestId() });
+    const within = session.life();
+    const send = async (): Promise<TapOutcome<RouteAnswers[R]>> => {
+      const outcome = await change(route, id, body, within);
+      return outcome.how === 'unreached' ? { how: 'unreached', again: send } : outcome;
+    };
+    return send();
+  }
+
+  const onPerson =
+    <R extends OnPerson<PlainRoute>>(route: R) =>
+    (id: PersonId, sent: RouteBodies[R]) =>
+      plain(route, id, sent);
+  const tapOnPerson =
+    <R extends OnPerson<TapRoute>>(route: R) =>
+    (id: PersonId, sent: TapBodies[R]) =>
+      tap(route, id, sent);
+  const onWork =
+    <R extends OnWork<PlainRoute>>(route: R) =>
+    (id: WorkId, sent: RouteBodies[R]) =>
+      plain(route, id, sent);
+  const save =
+    <R extends OnNobody<PlainRoute>>(route: R) =>
+    (sent: RouteBodies[R]) =>
+      plain(route, undefined, sent);
+  const tapAlone =
+    <R extends OnNobody<TapRoute>>(route: R) =>
+    (sent: TapBodies[R]) =>
+      tap(route, undefined, sent);
+
+  return {
+    // The session and the first setup.
+    session: session.look,
+    login: (sent: RouteBodies['POST /api/login']) => askAnew('POST /api/login', sent),
+    logout: () => ask('POST /api/logout'),
+    setup: () => ask('GET /api/setup'),
+    setupConnect: (sent: RouteBodies['POST /api/setup/connect']) =>
+      askAnew('POST /api/setup/connect', sent),
+    setupComplete: (sent: RouteBodies['POST /api/setup/complete']) =>
+      ask('POST /api/setup/complete', sent),
+
+    // What there is to see.
+    state: (seen: Seen | null, signal?: AbortSignal) =>
+      call('GET /api/state', { query: { seen }, signals: [signal] }),
+    person: (id: PersonId, signal?: AbortSignal) =>
+      call('GET /api/people/:id', { id, signals: [signal] }),
+    history: ({ before, person, find }: RouteQueries['GET /api/history'], signal?: AbortSignal) =>
+      call('GET /api/history', { query: { before, person, find }, signals: [signal] }),
+    refresh: () => change('POST /api/refresh', undefined, undefined),
+
+    // One person.
+    addSomeone: tapAlone('POST /api/people'),
+    makeAccounts: tapOnPerson('POST /api/people/:id/make-accounts'),
+    move: tapOnPerson('POST /api/people/:id/move'),
+    endEmby: tapOnPerson('POST /api/people/:id/end-emby'),
+    turnOff: tapOnPerson('POST /api/people/:id/turn-off'),
+    turnOn: tapOnPerson('POST /api/people/:id/turn-on'),
+    keep: tapOnPerson('POST /api/people/:id/keep'),
+    leave: onPerson('POST /api/people/:id/leave'),
+    notTheirs: onPerson('POST /api/people/:id/not-theirs'),
+    sendLogin: tapOnPerson('POST /api/people/:id/login/send'),
+    /** The one answer with a password. It goes to the caller and is kept nowhere. */
+    showLogin: onPerson('POST /api/people/:id/login/show'),
+    loginReceived: onPerson('POST /api/people/:id/login/received'),
+
+    // Work, and several people at once.
+    checkWork: onWork('POST /api/work/:id/check'),
+    tryAgain: onWork('POST /api/work/:id/again'),
+    stopWork: onWork('POST /api/work/:id/stop'),
+    group: tapAlone('POST /api/group'),
+
+    // Whose account?
+    matches: (signal?: AbortSignal) => call('GET /api/matches', { signals: [signal] }),
+    acceptMatches: save('POST /api/matches/accept'),
+    refuseMatch: save('POST /api/matches/no'),
+    notInDiscord: save('POST /api/matches/not-in-discord'),
+
+    // Setup.
+    settings: (signal?: AbortSignal) => call('GET /api/settings', { signals: [signal] }),
+    saveJellyfin: save('PUT /api/settings/jellyfin'),
+    saveEmby: save('PUT /api/settings/emby'),
+    saveDiscord: save('PUT /api/settings/discord'),
+    savePlans: save('PUT /api/settings/plans'),
+    saveBackups: save('PUT /api/settings/backups'),
+    saveSwitch: save('PUT /api/settings/switches'),
+    disconnectEmby: save('POST /api/settings/emby/disconnect'),
+    forgetEmby: save('POST /api/settings/emby/forget'),
+    lookInDiscord: save('POST /api/settings/discord/look'),
+    runBackup: save('POST /api/backups/run'),
+    releaseBackup: save('POST /api/backups/release'),
+  };
+}

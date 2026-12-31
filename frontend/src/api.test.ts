@@ -1,0 +1,254 @@
+// A function for every route, what each must be given, and the same tap sent again (task 4.1a, E).
+import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import {
+  ROUTES,
+  SEEN_ROUTES,
+  type AccountId,
+  type DiscordId,
+  type PersonAnswer,
+  type PersonId,
+  type RouteBodies,
+  type Secret,
+  type Seen,
+  type SeenRoute,
+  type ServerId,
+  type WorkFact,
+  type WorkId,
+} from '../../server/http/answers.js';
+import { typedSecret, type Api, type TapOutcome } from './api.js';
+import { createClient } from './client.js';
+import {
+  owner,
+  pretendPage,
+  pretendServer,
+  refusal,
+  visitor,
+  type PretendServer,
+} from './pretend-server.js';
+import type { Outcome } from './request.js';
+
+const seen = 'seen-1' as Seen;
+const id = 12 as PersonId;
+const work = 34 as WorkId;
+const account = 5 as AccountId<'jellyfin'>;
+const emby = 6 as AccountId<'emby'>;
+const key = typedSecret('typed')!;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+let server: PretendServer;
+let api: Api;
+beforeEach(async () => {
+  server = pretendServer();
+  ({ api } = createClient({ fetch: server.fetch, page: pretendPage().page }));
+  server.on('GET /api/session', (call) => call.answer(owner('the-token')));
+  await api.session();
+});
+
+/** Every function once, as a screen would call it. A name that is missing here is a type error. */
+const EACH: { readonly [K in keyof Api]: () => unknown } = {
+  session: () => api.session(),
+  login: () => api.login({ name: 'harbour', password: key }),
+  logout: () => api.logout(),
+  setup: () => api.setup(),
+  setupConnect: () => api.setupConnect({ url: 'http://127.0.0.1:1', key }),
+  setupComplete: () => api.setupComplete({ template_id: null, public_url: null }),
+  state: () => api.state(seen),
+  person: () => api.person(id),
+  history: () => api.history({ before: null, person: id, find: null }),
+  refresh: () => api.refresh(),
+  addSomeone: () => api.addSomeone({ name: 'grandpa_joe' }),
+  makeAccounts: () => api.makeAccounts(id, { seen, accounts: [{ slot: 1, typed_name: null }] }),
+  move: () => api.move(id, { seen, pairs: [{ emby, jellyfin: { slot: 1, typed_name: null } }] }),
+  endEmby: () => api.endEmby(id, { seen, pairs: [{ emby, jellyfin: account }] }),
+  turnOff: () => api.turnOff(id, { seen, accounts: [account] }),
+  turnOn: () => api.turnOn(id, { seen, accounts: [account] }),
+  keep: () => api.keep(id, { seen, keep: 'free' }),
+  leave: () => api.leave(id, { seen, question: 'work_stopped', work_id: work }),
+  notTheirs: () => api.notTheirs(id, { seen, account }),
+  sendLogin: () => api.sendLogin(id, { seen, account }),
+  showLogin: () => api.showLogin(id, { seen, account }),
+  loginReceived: () => api.loginReceived(id, { seen, account }),
+  checkWork: () => api.checkWork(work, { seen }),
+  tryAgain: () => api.tryAgain(work, { seen, names: null }),
+  stopWork: () => api.stopWork(work, { seen }),
+  group: () =>
+    api.group({ people: [{ person_id: id, seen }], question: 'lost_plan', answer: 'leave' }),
+  matches: () => api.matches(),
+  acceptMatches: () => api.acceptMatches({ seen, links: [{ account, person_id: id, slot: 1 }] }),
+  refuseMatch: () => api.refuseMatch({ seen, account, person_id: id }),
+  notInDiscord: () => api.notInDiscord({ seen, accounts: [account] }),
+  settings: () => api.settings(),
+  saveJellyfin: () =>
+    api.saveJellyfin({
+      seen,
+      url: 'http://127.0.0.1:1',
+      key: typedSecret(''),
+      public_url: null,
+      template_id: null,
+    }),
+  saveEmby: () => api.saveEmby({ seen, url: 'http://127.0.0.1:1', key }),
+  saveDiscord: () => api.saveDiscord({ seen, on: false, token: null, server_id: null }),
+  savePlans: () => api.savePlans({ seen, required_role_ids: [], plans: [] }),
+  saveBackups: () =>
+    api.saveBackups({
+      seen,
+      jellyfin: { hour: 3, minute: 0 },
+      emby_history: { hour: 4, minute: 0 },
+      keep: 7,
+    }),
+  saveSwitch: () => api.saveSwitch({ seen, switch: 'make', on: true }),
+  disconnectEmby: () => api.disconnectEmby({ seen }),
+  forgetEmby: () => api.forgetEmby({ seen, server_id: 'old' as ServerId<'emby'> }),
+  lookInDiscord: () => api.lookInDiscord({ token: key, server_id: '10000' as DiscordId }),
+  runBackup: () => api.runBackup({ file: 'jellyfin' }),
+  releaseBackup: () => api.releaseBackup({ attempt: 'one' }),
+};
+
+describe('every route', () => {
+  beforeEach(() => {
+    // Nothing ends the session, and the ones that wait for each other go on.
+    for (const route of ROUTES) server.on(route, (call) => call.answer(refusal('busy'), 409));
+    server.on('GET /api/session', (call) => call.answer(owner('the-token')));
+  });
+
+  it('has a function, and the check of the container has none', async () => {
+    for (const send of Object.values(EACH)) await send();
+    expect([...new Set(server.calls.map(({ route }) => route))].sort()).toEqual(
+      ROUTES.filter((route) => route !== 'GET /health').sort(),
+    );
+  });
+
+  it('gets the request token of the session with each change, and only then', async () => {
+    for (const send of Object.values(EACH)) await send();
+    for (const { route, token } of server.calls)
+      expect([route, token]).toEqual([route, route.startsWith('GET ') ? undefined : 'the-token']);
+  });
+
+  it('gets `seen` exactly where the design says so', async () => {
+    for (const send of Object.values(EACH)) await send();
+    const withSeen = server.calls.filter(({ body }) =>
+      JSON.stringify(body)?.includes('"seen":"seen-1"'),
+    );
+    expect(withSeen.map(({ route }) => route).sort()).toEqual([...SEEN_ROUTES].sort());
+  });
+
+  it('gets a `request_id` exactly where work is created, another one each time', async () => {
+    for (const send of [...Object.values(EACH), ...Object.values(EACH)]) await send();
+    const given = server.calls.flatMap(({ route, body }) =>
+      typeof body === 'object' && body !== null && 'request_id' in body
+        ? [{ route, request_id: body.request_id }]
+        : [],
+    );
+    expect([...new Set(given.map(({ route }) => route))].sort()).toEqual(
+      [
+        'POST /api/group',
+        'POST /api/people',
+        'POST /api/people/:id/end-emby',
+        'POST /api/people/:id/keep',
+        'POST /api/people/:id/login/send',
+        'POST /api/people/:id/make-accounts',
+        'POST /api/people/:id/move',
+        'POST /api/people/:id/turn-off',
+        'POST /api/people/:id/turn-on',
+      ].sort(),
+    );
+    for (const { request_id } of given) expect(request_id).toMatch(UUID);
+    expect(new Set(given.map(({ request_id }) => request_id)).size).toBe(given.length);
+  });
+});
+
+it('cannot be called without `seen`, with a `request_id`, or for the wrong thing', () => {
+  // Never called: the type check is the test.
+  const wrong = () => [
+    // @ts-expect-error `seen` is missing.
+    api.turnOff(id, { accounts: [account] }),
+    // @ts-expect-error `seen` is missing.
+    api.stopWork(work, {}),
+    // @ts-expect-error `seen` is missing.
+    api.saveSwitch({ switch: 'make', on: true }),
+    // @ts-expect-error `seen` is missing, of one person.
+    api.group({ people: [{ person_id: id }], question: 'lost_plan', answer: 'leave' }),
+    // @ts-expect-error The `seen` of the work is that of its person, and never null.
+    api.checkWork(work, { seen: null }),
+    // @ts-expect-error The caller does not choose it.
+    api.turnOff(id, { seen, accounts: [account], request_id: 'mine' }),
+    // @ts-expect-error A person is no work.
+    api.stopWork(id, { seen }),
+    // @ts-expect-error A typed password is not one before it was read as one.
+    api.login({ name: 'harbour', password: 'typed' }),
+    // @ts-expect-error That question has no such answer for several people.
+    api.group({ people: [{ person_id: id, seen }], question: 'many_new', answer: 'turn_off' }),
+  ];
+  expect(wrong).toBeTypeOf('function');
+  // And for every route that the design marks: a body without it does not fit.
+  type Lacks = {
+    [R in SeenRoute]: RouteBodies[R] extends
+      { readonly seen: Seen } | { readonly people: readonly { readonly seen: Seen }[] }
+      ? never
+      : R;
+  }[SeenRoute];
+  expectTypeOf<Lacks>().toEqualTypeOf<never>();
+  expectTypeOf(api.turnOff).returns.resolves.toEqualTypeOf<TapOutcome<WorkFact>>();
+  expectTypeOf(api.leave).returns.resolves.toEqualTypeOf<Outcome<PersonAnswer>>();
+  expectTypeOf(typedSecret).returns.toEqualTypeOf<Secret | null>();
+});
+
+describe('a tap that creates work', () => {
+  const ROUTE = 'POST /api/people/:id/turn-off';
+  const tap = () => api.turnOff(id, { seen, accounts: [account] });
+  const bodies = () => server.to(ROUTE).map(({ init }) => init.body);
+
+  it('sent again after it did not reach the server is the very same request', async () => {
+    server.on(ROUTE, (call) => call.fail());
+    const first = await tap();
+    if (first.how !== 'unreached') throw new Error('It was answered.');
+    const second = await first.again();
+    if (second.how !== 'unreached') throw new Error('It was answered.');
+    server.on(ROUTE, (call) => call.answer(refusal('busy', { work_id: 1 }), 409));
+    expect(await second.again()).toMatchObject({ how: 'refused' });
+    expect(bodies()).toHaveLength(3);
+    expect(new Set(bodies()).size).toBe(1);
+    // Another tap is another request.
+    await tap();
+    expect(new Set(bodies()).size).toBe(2);
+  });
+
+  it('has nothing to send again once the server answered', async () => {
+    const changed = refusal('changed', { seen: 'seen-2', account: null, is_on: null });
+    server.on(ROUTE, (call) => call.answer(changed, 409));
+    const outcome = await tap();
+    // The present version is handed on, for a screen to show what is true now and ask again.
+    expect(outcome).toEqual({ how: 'refused', refusal: changed });
+    expect(server.to(ROUTE)).toHaveLength(1);
+    if (outcome.how !== 'refused' || outcome.refusal.code !== 'changed') throw new Error();
+    const present: Seen | null = outcome.refusal.facts.seen;
+    expect(present).toBe('seen-2');
+  });
+
+  it('is not sent again for the next person at this browser', async () => {
+    server.on(ROUTE, (call) => call.fail());
+    const first = await tap();
+    if (first.how !== 'unreached') throw new Error('It was answered.');
+    server.on('POST /api/logout', (call) => call.answer(visitor('v')));
+    await api.logout();
+    server.on('POST /api/login', (call) => call.answer(owner('somebody-else')));
+    await api.login({ name: 'other', password: key });
+    expect(await first.again()).toEqual({ how: 'refused', refusal: refusal('signed_out') });
+    expect(server.to(ROUTE)).toHaveLength(1);
+  });
+
+  it('has its `request_id` also on a page over plain HTTP, where `randomUUID` is missing', async () => {
+    const { getRandomValues } = crypto;
+    vi.stubGlobal('crypto', { getRandomValues: getRandomValues.bind(crypto) });
+    try {
+      void tap();
+      expect(server.last(ROUTE).body).toMatchObject({ request_id: expect.stringMatching(UUID) });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+it('reads an empty field for a key as "keep the saved one"', () => {
+  expect([typedSecret(''), typedSecret(' x ')]).toEqual([null, ' x ']);
+});

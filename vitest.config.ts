@@ -3,7 +3,7 @@ import react from '@vitejs/plugin-react';
 export default defineConfig({
   plugins: [react()],
   test: {
-    include: ['tests-ts/**/*.test.ts', 'frontend/src/**/*.test.tsx'],
+    include: ['tests-ts/**/*.test.ts', 'frontend/src/**/*.test.{ts,tsx}'],
     exclude: [
       ...configDefaults.exclude,
       'tests-ts/ci-runtime.test.ts', // until task 4.5

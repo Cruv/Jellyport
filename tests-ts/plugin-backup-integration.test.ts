@@ -410,7 +410,8 @@ if (process.argv[1]?.endsWith('/snapshot-worker.ts') && existsSync(${JSON.string
           stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
           env: {
             ...process.env,
-            NODE_OPTIONS: `--import=${pathToFileURL(guard).href}`,
+            // With the guard of the whole suite, which is there already.
+            NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${pathToFileURL(guard).href}`,
             JELLYPORT_SNAPSHOT_DIR: exchange,
             JELLYPORT_SNAPSHOT_WORK_DIR: work,
             JELLYPORT_SNAPSHOT_METHOD: method,

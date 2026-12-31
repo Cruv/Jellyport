@@ -261,6 +261,7 @@ export const START_FAILURE_CODES = [
   'demo_folder_refused', // Demo mode found a real database, old or new. C, J
   'demo_data_found', // A start that is not a demo found the folder of a demo. C, J
   'flag_invalid', // A variable that is `true` or `false` has another value. C, J
+  'already_running', // Another process holds this data folder. 7, "One process per data folder"
   'data_dir_missing', // `JELLYPORT_DATA_DIR` is not set. C, K
   'allowed_hosts_invalid', // `JELLYPORT_ALLOWED_HOSTS` is not a list of host names. C
 ] as const;

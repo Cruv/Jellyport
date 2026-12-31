@@ -1989,7 +1989,8 @@ describe('secrets', () => {
     ]);
     for (const secret of Object.values(secrets)) {
       expect(readable).not.toContain(secret);
-      for (const name of files)
+      // Reading the lock of the folder in this process would free it.
+      for (const name of files.filter((name) => name !== 'jellyport-1.lock'))
         expect(readFileSync(join(folder, name)).includes(secret)).toBe(false);
     }
     for (const name of files) expect(statSync(join(folder, name)).mode & 0o777).toBe(0o600);

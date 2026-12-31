@@ -2,6 +2,7 @@
  * One process for each data folder: `server/db/lock.ts`. The second process is a real one wherever
  * the operating system decides.
  */
+import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
@@ -14,6 +15,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -23,7 +25,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Records } from '../server/contracts.js';
 import { openRecords } from '../server/db/index.js';
 import { MIGRATIONS } from '../server/db/migrations.js';
-import { takeLock } from '../server/db/lock.js';
+import { takeLock, type Lock } from '../server/db/lock.js';
 import { openDataFolder } from '../server/db/open.js';
 import { claimDemoFolder, refuseDemoData } from '../server/demo.js';
 import { createApp, type AppOptions } from '../server/main.js';
@@ -70,6 +72,9 @@ async function tryHere(data_dir = folder): Promise<string> {
     return String((error as { code?: unknown }).code);
   }
 }
+/** As a person does it. A write in this process would itself free the lock that it holds. */
+const writeFileByAnother = (path: string, line: string) =>
+  execFileSync('/bin/sh', ['-c', 'echo "$1" > "$2"', 'sh', line, path]);
 const names = (path = folder) => readdirSync(path).sort();
 /**
  * Every file with its times and content. The lock is only looked at from outside, because reading
@@ -235,6 +240,79 @@ describe('the lock file', () => {
     expect(await (await startProcess()).open(folder)).toBe(REFUSED);
   });
 
+  it.each([
+    ['another text', Buffer.from('x')],
+    ['zeros', Buffer.alloc(5_000)],
+    ['the beginning of a database', Buffer.from('SQLite format 3\0')],
+    ['half a database', 'half'],
+    ['a database', 'whole'],
+  ])('with %s in it does not stop the start either', async (_title, content) => {
+    mkdirSync(folder);
+    const other = join(root, 'other.db');
+    const db = new DatabaseSync(other);
+    db.exec('CREATE TABLE a (b)');
+    db.close();
+    const whole = readFileSync(other);
+    const bytes = content === 'half' ? whole.subarray(0, whole.length / 2) : whole;
+    writeFileSync(lock(), typeof content === 'string' ? bytes : content);
+    expect(await tryHere()).toBe('open');
+  });
+
+  it('is still held after this process tried again, whatever somebody wrote in it', async () => {
+    const second = await startProcess();
+    await open();
+    for (let round = 0; round < 20; round++) {
+      writeFileByAnother(lock(), 'Somebody wrote a line in here.');
+      // Both at once: the second would get in as soon as the try here had freed the lock.
+      expect(await Promise.all([second.open(folder), tryHere()])).toEqual([REFUSED, REFUSED]);
+    }
+    expect(await second.open(folder)).toBe(REFUSED);
+  });
+
+  it('with a text in it lets exactly one of two starts at the same moment in', async () => {
+    const both = await Promise.all([startProcess(), startProcess()]);
+    for (let round = 0; round < 4; round++) {
+      folder = join(root, `round-${round}`);
+      mkdirSync(folder);
+      writeFileSync(lock(), 'Somebody wrote a line in here.\n');
+      const answers = await Promise.all(both.map((one) => one.open(folder)));
+      expect(answers.toSorted()).toEqual([REFUSED, 'open']);
+      await both[answers.indexOf('open')]!.close();
+    }
+  });
+
+  it.each(['a link to the key', 'a link to nothing', 'a folder'])(
+    'that is %s is refused by its name, and nothing is touched',
+    async (what) => {
+      expect(await tryHere()).toBe('open');
+      const nothing = join(root, 'nothing');
+      rmSync(lock());
+      if (what === 'a folder') mkdirSync(lock());
+      else symlinkSync(what === 'a link to nothing' ? nothing : 'jellyport-1.key', lock());
+      const before = all();
+      const { code, said } = await startWholeApp(folder);
+      expect(code).toBe(1);
+      expect(said).toBe(
+        `Jellyport could not start. ${startupFailureDetail(new StartError('lock_not_a_file'))}\n`,
+      );
+      expect(said).toContain(LOCK);
+      // The key and all else, to the byte.
+      expect(all()).toEqual(before);
+      expect(existsSync(nothing)).toBe(false);
+      rmSync(lock(), { recursive: true });
+      expect(await tryHere()).toBe('open');
+    },
+  );
+
+  it('is held by nothing that only looks like a lock', () => {
+    // @ts-expect-error Only `takeLock` makes one.
+    const made_up: Lock = { close() {}, isOpen: false };
+    // @ts-expect-error Nor is a connection one.
+    const connection: Lock = new DatabaseSync(':memory:');
+    connection.close();
+    expect(made_up).toBeDefined();
+  });
+
   it('is free again, in the same process, after a start that failed later', async () => {
     expect(await tryHere()).toBe('open');
     const key = join(folder, 'jellyport-1.key');
@@ -294,10 +372,20 @@ describe('the lock file', () => {
 
 describe('what decides about the folder once it is held', () => {
   /** What it finds. It is called while the folder is held, or this would get the lock. */
-  const look = (seen: string[][]) => () => {
+  const look = (seen: string[][]) => (): undefined => {
     seen.push(names());
     expect(() => takeLock(join(folder, LOCK))).toThrow(REFUSED);
   };
+
+  it('answers at once: an `async` function, whose refusal would come too late, is no value', () => {
+    type Asked = NonNullable<Parameters<typeof openRecords>[0]['once_held']>;
+    const plain: Asked = () => {
+      refuseDemoData(folder);
+    };
+    // @ts-expect-error It would answer after the records are open.
+    const late: Asked = async () => refuseDemoData(folder);
+    expect([plain, late]).toHaveLength(2);
+  });
 
   it.each([
     ['an app', false],
@@ -456,6 +544,17 @@ describe('a second whole app', () => {
     expect(having(/\bnew SqliteRecords\b/)).toEqual([]);
     expect(having(/\bnew LockedRecords\b/)).toEqual(['db/open.ts']);
     expect(having(/\btakeLock\(/)).toEqual(['db/lock.ts', 'db/open.ts']);
+
+    // Nor does anything else name the lock file, because reading it frees it. Comments may.
+    const code = (name: string) =>
+      readFileSync(join(server, name), 'utf8')
+        .replace(/^\s*\/\*.*?\*\//gm, '')
+        .replace(/^\s*(?:\/\*|\*|\/\/).*$/gm, '')
+        .replace(/\s\/\/\s.*$/gm, '');
+    const naming = (what: RegExp) => files.filter((name) => what.test(code(name))).sort();
+    expect(naming(/jellyport-1\.lock/i)).toEqual(['db/files.ts', 'startup.ts']);
+    // The property of `DataFiles`, however it is reached: `.lock`, `{ lock }` or `['lock']`.
+    expect(naming(/(?<!jellyport-1\.)\block\b/)).toEqual(['db/files.ts', 'db/open.ts']);
   });
 });
 
@@ -477,6 +576,17 @@ describe('the two sides', () => {
     expect(() => refuseDemoData(folder)).not.toThrow();
     expect(await app({ demo: true })).toBe('open');
     expect(names()).toEqual([...CLOSED, MARK]);
+  });
+
+  it('a demo that starts again leaves its mark as it is', async () => {
+    expect(await app({ demo: true })).toBe('open');
+    const mark = () => {
+      const { ino, mtimeNs, ctimeNs } = statSync(join(folder, MARK), { bigint: true });
+      return { ino, mtimeNs, ctimeNs };
+    };
+    const before = mark();
+    expect(await app({ demo: true })).toBe('open');
+    expect(mark()).toEqual(before);
   });
 
   it('a demo beside a running real app is refused as any other, and changes nothing', async () => {

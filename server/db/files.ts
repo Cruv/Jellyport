@@ -18,6 +18,11 @@ const COPY_FOLDER = 'jellyport-1.tmp-';
 const SQLITE_SUFFIXES = ['', '-wal', '-shm', '-journal'];
 
 export interface DataFiles {
+  /**
+   * Whoever walks through it and opens what is there passes `lock` over: opening and closing that
+   * file frees the lock without a word. A test keeps the name and the property out of all other
+   * files, but it cannot see a walk that opens whatever it finds.
+   */
   readonly folder: string;
   readonly database: string;
   readonly key: string;

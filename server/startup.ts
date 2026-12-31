@@ -29,6 +29,8 @@ const startFailures: Readonly<Record<StartFailureCode, string>> = {
     'JELLYPORT_DEMO, JELLYPORT_OBSERVE_ONLY and JELLYPORT_SECURE_COOKIE must be true or false. One of them has another value, so Jellyport did not start.',
   already_running:
     'Another Jellyport is already using this data directory. Only one can use it at a time. Stop the other one, or wait until it has stopped, and start again. Nothing was changed.',
+  lock_not_a_file:
+    'jellyport-1.lock in the data directory is not an ordinary file. Stop every Jellyport that uses this directory, remove jellyport-1.lock (it holds no data) and start again. Nothing was changed.',
   data_dir_missing:
     'JELLYPORT_DATA_DIR is not set. Set it to the directory that holds the Jellyport database.',
   allowed_hosts_invalid:

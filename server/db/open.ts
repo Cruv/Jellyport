@@ -85,7 +85,7 @@ class LockedRecords extends SqliteRecords {
 
   override close(): void {
     super.close();
-    if (this.lock.isOpen) this.lock.close();
+    this.lock.close();
   }
 }
 

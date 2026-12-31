@@ -104,7 +104,9 @@ export function claimDemoFolder(folder: string): { seal(): void } {
   }
   return {
     seal() {
-      writeFileSync(mark, sha256(readFileSync(key)), { mode: 0o600 });
+      const fits = sha256(readFileSync(key));
+      // Writing empties the file first, and a demo that dies between the two is refused for good.
+      if (readFileSync(mark, 'utf8') !== fits) writeFileSync(mark, fits, { mode: 0o600 });
     },
   };
 }

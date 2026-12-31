@@ -63,6 +63,8 @@ it('checks an answer that never came, without sending it again', async () => {
   blind().remove();
   const checked = await t.ask('POST /api/work/:id/check', ...about('pepper_moth', id));
   expect(checked).toMatchObject({ status: 202, body: { id } });
+  // The tap is answered when it is known, whatever the app was looking at when it came.
+  expect(t.records().steps(id)[0]).toMatchObject({ action: 'make_account', state: 'done' });
   expect(await t.ended(id)).toMatchObject({ state: 'done' });
   expect(calls('make_account')).toBe(1);
   // It is done, so there is nothing to check, to repeat or to stop.

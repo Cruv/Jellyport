@@ -330,7 +330,10 @@ type Answer = Result<Work, 'not_found' | 'changed' | 'busy' | 'observe_only' | '
 export interface Engine {
   /** There may be work to do. Also the start: it settles what an earlier process left. */
   readonly run: RunWork;
-  /** "Check": reads now what came of a step that is not known. Resolves when it has read. */
+  /**
+   * "Check": reads now what came of a step that is not known. Resolves when it has read, in a look
+   * that began after this call.
+   */
   check(id: WorkId): Promise<Answer>;
   /** "Try again": the same work goes on from its first step that is not done. */
   again(id: WorkId, names: readonly NewAccount[] | null): Answer;
@@ -1019,33 +1022,51 @@ class WorkEngine implements Engine {
       return this.noAnswer('check', error, id);
     }
   }
+  /** A tap is answered by a look that began after it, so that one after a repair sees the repair. */
   private async readNow(id: WorkId): Promise<Answer> {
     const found = this.find(id);
     if (!found.ok) return found;
-    const changed = this.changed();
-    if (!this.known(found.value) || this.closed) return changed;
-    this.not_before.delete(id);
-    this.read_after.delete(id);
-    if (found.value.state === 'checking') {
-      await (this.flying.get(id)?.done ?? this.fly(found.value, () => this.readAgain(id)));
-      return this.find(id);
+    const { state } = found.value;
+    if (!this.known(found.value) || this.closed || !this.canLook(found.value))
+      return this.changed();
+    const before = this.flying.get(id);
+    if (before) {
+      await before.done;
+      // Asked first: once the app is closing the records may be closed too.
+      if (this.closed) return this.changed();
+      const now = this.find(id);
+      // That look has settled it. DECISION: or the owner has left it since this tap. That is his last
+      // word, and a look could open the work again.
+      if (!now.ok || now.value.state !== state || !this.canLook(now.value)) return now;
     }
-    if (found.value.state !== 'stopped') return changed;
-    // The owner had left it. The person is free, so he may have asked for something else meanwhile.
-    const flying = this.flying.get(id);
-    if (flying) await flying.done;
-    else {
-      const { finished_at } = found.value;
-      const unknown = this.notKnown(this.records, found.value);
-      const settledSince = this.records
-        .steps(id)
-        .some((step) => step.settled_at !== null && step.settled_at > finished_at);
-      // A make that was left is never settled again: its slot and its name were given free (D).
-      if (unknown.some((step) => step.action === 'make_account')) return changed;
-      if (!unknown.length && !settledSince) return changed;
-      await this.fly(found.value, () => this.readStopped(id));
-    }
+    // Whoever waited here first begins the next look, and the others share it: it is new to them too.
+    await (this.flying.get(id)?.done ?? this.lookNow(found.value));
     return this.find(id);
+  }
+
+  /** Whether a look can still tell anything about this work. */
+  private canLook(work: Work): boolean {
+    if (work.state !== 'stopped') return work.state === 'checking';
+    // The owner had left it. The person is free, so he may have asked for something else meanwhile.
+    const { id, finished_at } = work;
+    const unknown = this.notKnown(this.records, work);
+    // A make that was left is never settled again: its slot and its name were given free (D).
+    if (unknown.some((step) => step.action === 'make_account')) return false;
+    return (
+      unknown.length > 0 ||
+      this.records
+        .steps(id)
+        .some((step) => step.settled_at !== null && step.settled_at > finished_at)
+    );
+  }
+
+  private lookNow(work: Work): Promise<void> {
+    // Not at the tap: the look before this one may have said when to look again, and that is over now.
+    this.not_before.delete(work.id);
+    this.read_after.delete(work.id);
+    return this.fly(work, () =>
+      work.state === 'checking' ? this.readAgain(work.id) : this.readStopped(work.id),
+    );
   }
 
   /** Reads first, then settles, opens and maybe ends the work in one change. */

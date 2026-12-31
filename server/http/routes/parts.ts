@@ -170,10 +170,13 @@ export function refuseOld(asked: Pick<Asked, 'seen'>, seen: Seen): void {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /**
  * CONTRACT: `server/http/input.ts` has no reader for a `request_id`. Only a UUID is one: the app
- * keeps IDs of its own in the same place, such as `keep:...`, and no browser may send those (D).
+ * keeps IDs of its own in the same place, such as `keep:...`, and no browser may send those (D). It
+ * is compared in lower case (7, "3.1 and 3.2 reviews").
  */
 export const requestId: Reader<PlainText> = (value) =>
-  typeof value === 'string' && UUID.test(value) ? value : no(refuse('bad_request'));
+  typeof value === 'string' && UUID.test(value)
+    ? (value.toLowerCase() as PlainText)
+    : no(refuse('bad_request'));
 
 /** The longest list in a body. A body is at most 64 KiB in any case. */
 export const MOST = 2000;

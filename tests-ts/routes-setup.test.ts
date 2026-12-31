@@ -1,9 +1,10 @@
 // "Whose account?", the settings, the nightly files, and what the owner sees (task 3.2).
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { startRoutes, uuid, type Routes } from './fixtures/routes.js';
-import type { SettingsAnswer } from '../server/http/answers.js';
+import { RecordsChanger } from '../server/db/change.js';
+import type { DiscordId, SettingsAnswer } from '../server/http/answers.js';
 
 let t: Routes;
 beforeEach(async () => {
@@ -143,6 +144,81 @@ it('saves each setting, hides the keys, and refuses what does not fit', async ()
   );
   expect(t.writes()).toEqual([]);
 }, 40_000);
+
+it('saves nothing for an owner who signed out while the server was asked', async () => {
+  // One role is not chosen yet, so that choosing it is a question to Discord.
+  const { verified, tos } = t.world.discord.roles;
+  const role_ids = (...ids: string[]) => ids as DiscordId[];
+  t.records().change((change) =>
+    change.saveSetting('plans', {
+      ...t.records().setting('plans'),
+      required_role_ids: role_ids(verified),
+    }),
+  );
+  await t.ask('POST /api/refresh');
+  const { jellyfin, emby, discord, plans } = (await t.ask('GET /api/settings')).body;
+  const saved = t.saved();
+  const changes = {
+    'PUT /api/settings/jellyfin': {
+      asks: { service: 'jellyfin', call: 'info' },
+      body: {
+        seen: jellyfin.seen,
+        url: t.world.jellyfin.url,
+        key: t.world.jellyfin.key,
+        public_url: 'https://other.example.test',
+        template_id: jellyfin.template_id,
+      },
+    },
+    'PUT /api/settings/emby': {
+      asks: { service: 'emby', call: 'info' },
+      body: { seen: emby.seen, url: t.world.emby.url, key: t.world.emby.key },
+    },
+    // The bot's servers are asked for only when somebody looks something up, never by a reading.
+    'PUT /api/settings/discord': {
+      asks: { service: 'discord', call: 'servers' },
+      body: {
+        seen: discord.seen,
+        on: true,
+        token: t.world.discord.token,
+        server_id: t.world.discord.server_id,
+      },
+    },
+    // Only a role that was not chosen before is looked up.
+    'PUT /api/settings/plans': {
+      asks: { service: 'discord', call: 'servers' },
+      body: { seen: plans.seen, required_role_ids: role_ids(verified, tos), plans: plans.plans },
+    },
+  } as const;
+  for (const route of Object.keys(changes) as (keyof typeof changes)[]) {
+    const { asks, body } = changes[route];
+    const asked = t.world.inject({ ...asks, fault: { kind: 'hold' } });
+    const saving = t.ask(route, body);
+    await asked.met;
+    await t.ask('POST /api/logout', {});
+    asked.release();
+    const { status, body: answer } = await saving;
+    expect([route, status, answer]).toMatchObject([route, 401, { code: 'signed_out' }]);
+    expect(t.saved()).toEqual(saved);
+    t.forget();
+    await t.signIn();
+  }
+});
+
+it('logs a code for a link that failed by a fault of our own, and saves the others', async () => {
+  await t.ask('POST /api/refresh');
+  const { seen, same_name } = (await t.ask('GET /api/matches')).body;
+  const links = same_name
+    .slice(0, 2)
+    .map(({ account, person_id, slot }) => ({ account: account.id, person_id, slot }));
+  expect(links).toHaveLength(2);
+  const broken = vi.spyOn(RecordsChanger.prototype, 'linkAccount').mockImplementationOnce(() => {
+    throw new Error('juniper at http://192.0.2.1');
+  });
+  const { body } = await t.ask('POST /api/matches/accept', { seen, links });
+  broken.mockRestore();
+  expect(body.results.map(({ refusal }) => refusal?.code ?? null)).toEqual(['unexpected', null]);
+  expect(t.log).toEqual(['unexpected people/links']);
+});
 
 it('disconnects Emby, and forgets it only by its own name', async () => {
   const { emby } = await settings();

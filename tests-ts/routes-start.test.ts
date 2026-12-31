@@ -1,11 +1,20 @@
 // The start and the stop of the whole app, its clock, and what is joined to what (task 3.2).
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Discord, RunAutomation, SavedState, Work } from '../server/contracts.js';
 import { openRecords } from '../server/db/index.js';
 import { backupClients, createApp, startClock, watched, type AppOptions } from '../server/main.js';
+import type { PlainText, Secret, ServerId } from '../server/http/answers.js';
 import { refuse } from '../server/refuse.js';
 import { MINUTE, startRoutes, uuid, type Routes, type RoutesOptions } from './fixtures/routes.js';
 
@@ -56,18 +65,94 @@ describe('the start', () => {
     expect(existsSync(dataDir)).toBe(false);
   });
 
-  it('never opens the folder of the real thing for a demo', async () => {
+  const FLAGS = ['JELLYPORT_DEMO', 'JELLYPORT_OBSERVE_ONLY', 'JELLYPORT_SECURE_COOKIE'] as const;
+  describe.each(FLAGS)('reads %s', (name) => {
+    /** Starts with this value, and says what the log and the cookie show of it. */
+    const started = async (value: string | undefined) => {
+      for (const one of FLAGS) vi.stubEnv(one, undefined);
+      vi.stubEnv(name, value);
+      cleanups.push(() => vi.unstubAllEnvs());
+      const dataDir = folder();
+      // Until it is paired the cookie is one of the setup, which runs over plain HTTP.
+      if (name === 'JELLYPORT_SECURE_COOKIE') {
+        const records = await openRecords({ data_dir: dataDir, observe_only: false });
+        records.change((change) => {
+          change.saveSetting('signin', { state: 'configured' });
+          change.saveSetting('jellyfin', {
+            state: 'connected',
+            url: 'http://127.0.0.1:1' as PlainText,
+            key: 'invented' as Secret,
+            server_id: 'a'.repeat(32) as ServerId<'jellyfin'>,
+            key_name: null,
+            public_url: null,
+            template_id: null,
+          });
+        });
+        records.close();
+      }
+      const log: string[] = [];
+      const made = await createApp({ dataDir, log: (line) => log.push(line) });
+      try {
+        const url = await made.listen({ host: '127.0.0.1', port: 0 });
+        const answer = await fetch(url + '/api/session');
+        const secure = answer.headers.getSetCookie().some((line) => /; *secure/i.test(line));
+        return { log, secure };
+      } finally {
+        await made.close();
+      }
+    };
+
+    it.each(['true', 'TRUE', ' True ', 'tRuE\n'])(
+      'as on when it is %j, and says so',
+      async (value) => {
+        expect(await started(value)).toEqual({
+          log: {
+            JELLYPORT_DEMO: ['start demo'],
+            JELLYPORT_OBSERVE_ONLY: ['start observe_only'],
+            JELLYPORT_SECURE_COOKIE: [],
+          }[name],
+          secure: name === 'JELLYPORT_SECURE_COOKIE',
+        });
+      },
+    );
+    it.each([undefined, '', '  ', 'false', 'FALSE', ' False '])(
+      'as off when it is %j',
+      async (value) => {
+        expect(await started(value)).toEqual({ log: [], secure: false });
+      },
+    );
+    it.each(['1', '0', 'yes', 'no', 'on', 'ture', 'true;', '"true"', 'true false'])(
+      'and refuses %j before it opens anything',
+      async (value) => {
+        vi.stubEnv(name, value);
+        cleanups.push(() => vi.unstubAllEnvs());
+        const dataDir = join(folder(), 'data');
+        expect(await code({ dataDir })).toBe('flag_invalid');
+        expect(existsSync(dataDir)).toBe(false);
+      },
+    );
+  });
+
+  it('never opens the folder of the real thing for a demo, nor that of a demo for real', async () => {
+    const all = (path: string) =>
+      readdirSync(path, { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => join(entry.parentPath, entry.name))
+        .sort()
+        .map((file) => [file, readFileSync(file, 'latin1')]);
     const real = folder();
     (await openRecords({ data_dir: real, observe_only: false })).close();
-    const before = readdirSync(real).sort();
+    const before = all(real);
     expect(await code({ demo: true, dataDir: real })).toBe('demo_folder_refused');
-    expect(readdirSync(real).sort()).toEqual(before);
+    expect(all(real)).toEqual(before);
     const demo = folder();
     expect(await code({ demo: true, dataDir: demo })).toBe('started');
+    const pretend = all(demo);
+    // A folder never changes sides. Refused before anything is opened, so nobody is looked up.
+    for (const observeOnly of [false, true])
+      expect(await code({ demo: false, observeOnly, dataDir: demo })).toBe('demo_data_found');
+    expect(all(demo)).toEqual(pretend);
     expect(await code({ demo: true, dataDir: demo })).toBe('started');
-    // A real start takes the folder over: from then on real connections may be saved there.
-    expect(await code({ demo: false, dataDir: demo })).toBe('started');
-    expect(await code({ demo: true, dataDir: demo })).toBe('demo_folder_refused');
   });
 
   it('runs a demo that can be signed in to, read and started again, and reaches nobody', async () => {
@@ -388,10 +473,10 @@ describe('the stop', () => {
     const closed = made.close();
     expect(made.close()).toBe(closed);
     await vi.advanceTimersByTimeAsync(24_900);
-    expect(log).toEqual([]);
+    expect(log).toEqual(['start demo']);
     await vi.advanceTimersByTimeAsync(200);
     await closed;
-    expect(log).toEqual(['stop limit discord']);
+    expect(log).toEqual(['start demo', 'stop limit discord']);
     expect(readdirSync(dataDir).filter((name) => name.endsWith('-wal'))).toEqual([]);
   }, 20_000);
 });

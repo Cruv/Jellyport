@@ -94,6 +94,24 @@ it('answers a repeated request with the first result, and does nothing twice', a
   expect(off.body).toEqual({ code: 'different_request', facts: { work_id } });
 });
 
+it('knows the same request in capitals too', async () => {
+  const request_id = uuid();
+  const accounts = [{ slot: 1, typed_name: null }];
+  const tap = (id: string) =>
+    t.tap('POST /api/people/:id/make-accounts', 'pepper_moth', { accounts, request_id: id });
+  const first = await tap(request_id.toUpperCase());
+  expect(first.status).toBe(202);
+  await t.ended(first.body.id);
+  for (const id of [request_id, request_id.toUpperCase()])
+    expect(await tap(id)).toMatchObject({ status: 202, body: { id: first.body.id } });
+  const add = async (id: string) =>
+    (await t.ask('POST /api/people', { request_id: id, name: 'grandpa_joe' })).status;
+  const other = uuid();
+  expect([await add(other), await add(other.toUpperCase())]).toEqual([202, 202]);
+  const { people } = t.records().view();
+  expect(people.filter(({ name }) => name.startsWith('grandpa'))).toHaveLength(1);
+});
+
 it('takes only a UUID as a request, so that nobody can name the work of another answer', async () => {
   const accounts = [{ slot: 1, typed_name: null }];
   for (const request_id of ['1', `keep:${uuid()}`, uuid() + ' ', '', 5, null])
@@ -181,6 +199,32 @@ it('a turn-off while a lost plan is asked about is the plan, and only for the ac
   const on = await t.tap('POST /api/people/:id/turn-on', 'juniper', { accounts });
   expect(await t.ended(on.body.id)).toMatchObject({ state: 'done' });
   expect(t.account('emby', 'juniper').is_on).toBe(true);
+});
+
+it('a turn-off while Discord refuses to be read is by hand, though a lost plan is asked about', async () => {
+  await t.losesPlan('juniper');
+  const refused = t.world.inject({
+    service: 'discord',
+    call: 'roles',
+    times: 99,
+    fault: { kind: 'status', status: 403 },
+  });
+  await t.ask('POST /api/refresh');
+  expect(t.records().view().readings.discord).toMatchObject({ code: 'discord_refused' });
+  // By the plan nobody can be turned off now, so the question does not offer it.
+  const page = await t.page('juniper');
+  expect(page.needs).toMatchObject([{ code: 'lost_plan', answers: ['give_free', 'leave'] }]);
+  const accounts = [account('emby', 'juniper'), account('jellyfin', 'juniper')];
+  const off = await t.tap('POST /api/people/:id/turn-off', 'juniper', { accounts });
+  expect(off.status).toBe(202);
+  expect(await t.ended(off.body.id)).toMatchObject({
+    state: 'done',
+    code: null,
+    facts: { asked: { accounts, because: 'owner' } },
+  });
+  for (const server of ['emby', 'jellyfin'] as const)
+    expect(t.account(server, 'juniper')).toMatchObject({ is_on: false, off_by: 'owner' });
+  refused.remove();
 });
 
 it('refuses an account that the question about a smaller plan does not name', async () => {
@@ -323,6 +367,34 @@ it('sends, shows and deletes a kept login, only while it is asked about', async 
       code: 'changed',
     });
   }
+});
+
+it('neither shows nor deletes a login that open work still sends', async () => {
+  const sending = t.world.inject({
+    service: 'discord',
+    call: 'open_chat',
+    fault: { kind: 'hold' },
+  });
+  const made = await t.tap('POST /api/people/:id/make-accounts', 'pepper_moth', {
+    accounts: [{ slot: 1, typed_name: null }],
+  });
+  await sending.met;
+  // It is kept and the account is ready, so only the question is missing.
+  const own = account('jellyfin', 'pepper_moth');
+  expect(t.records().view().logins).toMatchObject([{ account_id: own }]);
+  expect(t.account('jellyfin', 'pepper_moth').set_up_at).not.toBeNull();
+  expect((await t.page('pepper_moth')).needs).toEqual([]);
+  const saved = t.saved();
+  const at = { id: id('pepper_moth') };
+  for (const route of ['show', 'received'] as const) {
+    const body = { seen: t.seen('pepper_moth'), account: own };
+    const answer = await t.ask(`POST /api/people/:id/login/${route}`, body, at);
+    expect([route, answer.status, answer.body]).toMatchObject([route, 409, { code: 'changed' }]);
+    expect(answer.text).not.toContain('password');
+  }
+  expect(t.saved()).toEqual(saved);
+  sending.release();
+  expect(await t.ended(made.body.id)).toMatchObject({ state: 'done' });
 });
 
 it('deletes a login when the owner says they have it', async () => {

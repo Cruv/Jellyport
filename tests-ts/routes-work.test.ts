@@ -167,3 +167,134 @@ it('leaves stopped work, and refuses an ID that is not there', async () => {
     'bad_request',
   );
 });
+
+/** Refused as `changed`, with nothing saved and nothing sent. */
+async function changesNothing(asked: () => Promise<{ status: number; body: unknown }>) {
+  const saved = t.saved();
+  const calls = t.world.calls.length;
+  t.writes();
+  expect(await asked()).toMatchObject({ status: 409, body: { code: 'changed' } });
+  // An engine that took it would begin at once.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  expect(t.saved()).toEqual(saved);
+  expect(t.writes()).toEqual([]);
+  return t.world.calls.slice(calls);
+}
+const leave = async (name: string, id: WorkId) => {
+  const body = { seen: t.seen(name), question: 'work_stopped', work_id: id };
+  const left = await t.ask('POST /api/people/:id/leave', body, { id: t.person(name).id });
+  expect(left.status).toBe(200);
+};
+
+it('does not check work that is no longer asked about, though the engine could', async () => {
+  const accounts = [t.account('emby', 'fenwick').id];
+  const lost = t.world.inject({ service: 'emby', call: 'set_policy', fault: { kind: 'hold' } });
+  const off = await t.tap('POST /api/people/:id/turn-off', 'fenwick', { accounts });
+  const { id } = off.body;
+  await lost.met;
+  const blind = t.world.inject({
+    service: 'emby',
+    times: 99,
+    // Not 503, which is asked three times, so that a look of before would still go on.
+    fault: { kind: 'status', status: 500 },
+  });
+  await t.until(() => t.work(id).state === 'checking');
+  // The engine looks once by itself. That one is over before anything is counted.
+  await t.until(() => blind.hits > 0 && t.world.calls.every(({ state }) => state !== 'open'));
+  t.later(31 * MINUTE);
+  expect((await stopped('fenwick'))!.answers).toContain('check');
+  await leave('fenwick', id);
+  expect(await stopped('fenwick')).toBeUndefined();
+  const read = await changesNothing(() =>
+    t.ask('POST /api/work/:id/check', ...about('fenwick', id)),
+  );
+  // Not even looked at.
+  expect(read.filter(({ service }) => service === 'emby')).toEqual([]);
+  blind.remove();
+});
+
+it('takes `again` and another name only while the question has that answer', async () => {
+  const again = (id: WorkId, names: unknown) => () =>
+    t.ask('POST /api/work/:id/again', ...about('pepper_moth', id, { names }));
+  const other = [{ slot: 1, typed_name: 'moth_one' }];
+  const id = await make('pepper_moth', 'admin');
+  await t.until(() => t.work(id).state === 'stopped');
+  expect((await stopped('pepper_moth'))!.answers).toEqual(['again', 'another_name', 'leave']);
+  // Asked, but without these answers: without a template nobody is made. The engine would begin.
+  const jellyfin = t.records().setting('jellyfin');
+  if (jellyfin.state !== 'connected') throw new Error('Not connected.');
+  const template = (template_id: typeof jellyfin.template_id) =>
+    t.records().change((change) => change.saveSetting('jellyfin', { ...jellyfin, template_id }));
+  template(null);
+  expect((await stopped('pepper_moth'))!.answers).toEqual(['leave']);
+  await changesNothing(again(id, null));
+  await changesNothing(again(id, other));
+  // Offered again, and then left: it is not asked about at all.
+  template(jellyfin.template_id);
+  expect((await stopped('pepper_moth'))!.answers).toContain('another_name');
+  await leave('pepper_moth', id);
+  await changesNothing(again(id, null));
+  await changesNothing(again(id, other));
+});
+
+it('begins nothing for an owner who signed out while Discord was read', async () => {
+  const refused = t.world.inject({
+    service: 'discord',
+    call: 'member',
+    times: 99,
+    fault: { kind: 'status', status: 403 },
+  });
+  const id = await make('pepper_moth');
+  await t.until(() => t.work(id).waits_for === 'discord');
+  // An hour of failed readings.
+  t.later(61 * MINUTE);
+  await t.ask('POST /api/refresh');
+  await t.until(() => t.work(id).state === 'stopped');
+  expect(await stopped('pepper_moth')).toMatchObject({
+    facts: { refusal: { code: 'discord_refused' } },
+  });
+  refused.remove();
+  const reading = t.world.inject({ service: 'discord', call: 'roles', fault: { kind: 'hold' } });
+  const again = t.ask('POST /api/work/:id/again', ...about('pepper_moth', id, { names: null }));
+  await reading.met;
+  await t.ask('POST /api/logout', {});
+  const before = t.work(id);
+  reading.release();
+  expect(await again).toMatchObject({ status: 401, body: { code: 'signed_out' } });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(t.work(id)).toEqual(before);
+  expect(t.writes()).toEqual([]);
+});
+
+it('tells the owner once of an account that came late, and then goes on', async () => {
+  const lost = t.world.inject({
+    service: 'jellyfin',
+    call: 'make_account',
+    fault: { kind: 'lost', applied: false },
+  });
+  const id = await make('pepper_moth', 'moth_one');
+  await lost.met;
+  await t.until(() => t.work(id).state === 'checking');
+  // Two looks, and the second is long enough after the request: nothing came of it. The time is not
+  // moved before the first one is over, or that one would say when to look again.
+  await t.until(() => {
+    const [step] = t.records().steps(id);
+    return step?.action === 'make_account' && step.facts.absent_at !== null;
+  });
+  t.later(8 * MINUTE);
+  await t.ask('POST /api/refresh');
+  await t.until(() => t.work(id).state === 'stopped');
+  expect(t.work(id).code).toBe('no_effect');
+  t.world.jellyfin.state.add({ name: 'moth_one' }, 'landed-late-1');
+  const again = async (names: unknown) => {
+    const { status } = await t.ask(
+      'POST /api/work/:id/again',
+      ...about('pepper_moth', id, { names }),
+    );
+    expect(status).toBe(202);
+    await t.until(() => ['stopped', 'done'].includes(t.work(id).state));
+    return t.work(id).code ?? t.work(id).state;
+  };
+  expect(await again(null)).toBe('name_appeared');
+  expect(await again([{ slot: 1, typed_name: 'moth_two' }])).toBe('done');
+});

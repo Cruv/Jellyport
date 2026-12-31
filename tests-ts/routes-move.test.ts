@@ -133,9 +133,37 @@ it('ends Emby after a last copy, tells the person once, and is refused after tha
 it('stops an End Emby whose file never came, and asks only about somebody who still may watch', async () => {
   // Juniper's Emby went off above, and no file from after that has come. Bramble ends as well.
   const pairs = [{ emby: account('emby', 'bramble'), jellyfin: account('jellyfin', 'bramble') }];
+  // Somebody turned it off in Emby a moment ago and Discord is switched off, so the work has
+  // nothing to send before it waits.
+  t.world.emby.state.get('bramble').policy.IsDisabled = true;
+  const discord = t.records().setting('discord');
+  const use = (on: boolean) =>
+    t.records().change((change) => change.saveSetting('discord', { ...discord, on }));
+  use(false);
   const ended = await t.tap('POST /api/people/:id/end-emby', 'bramble', { pairs });
   expect(ended.status).toBe(202);
   await t.until(() => t.work(ended.body.id).waits_for === 'next_emby_file');
+  use(true);
+  // It waits and has sent nothing, so the engine would stop it. But no page offers that.
+  expect(
+    t
+      .records()
+      .steps(ended.body.id)
+      .map(({ sent_at }) => sent_at),
+  ).toEqual(
+    t
+      .records()
+      .steps(ended.body.id)
+      .map(() => null),
+  );
+  const saved = t.saved();
+  expect((await t.page('bramble')).by_hand.map(({ code }) => code)).not.toContain('stop_work');
+  const stop = { seen: t.seen('bramble') };
+  expect(await t.refused('POST /api/work/:id/stop', stop, { id: ended.body.id })).toMatchObject({
+    status: 409,
+    code: 'changed',
+  });
+  expect(t.saved()).toEqual(saved);
   // Bramble stops paying meanwhile; Juniper goes on.
   await t.losesPlan('bramble');
   t.later(73 * 60 * MINUTE);

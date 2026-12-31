@@ -331,6 +331,7 @@ export function personActions(app: FastifyInstance, parts: RouteParts): void {
         const offered = next(asked, 'end_emby')?.pairs ?? [];
         for (const { emby, jellyfin } of pairs) {
           // It must still be on: ending it again writes nothing, and would tell the person twice.
+          // The offer names only accounts that are on, so this is a second lock behind it.
           const account = theirs(look, id, emby, 'emby');
           theirs(look, id, jellyfin, 'jellyfin');
           const is_offered = offered.some((o) => o.emby.id === emby && o.jellyfin.id === jellyfin);

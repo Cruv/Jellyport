@@ -26,7 +26,7 @@ import type {
 } from './contracts.js';
 import { ImportCoordinator } from './daily-import-schedule.js';
 import { openRecords } from './db/index.js';
-import { claimDemoFolder, DemoServers, leaveDemoFolder } from './demo.js';
+import { claimDemoFolder, DemoServers, refuseDemoData } from './demo.js';
 import {
   backupStatus,
   DestinationCatalogs,
@@ -104,24 +104,47 @@ export interface JellyportApp extends RunningApp {
   readonly routes: readonly string[];
 }
 
-const yes = (value: string | undefined) => value === 'true';
+/**
+ * `true`, `false` or not set (7, "3.1 and 3.2 reviews"). A mistyped word must not start an ordinary
+ * app where one that only looks was meant.
+ */
+function flag(value: string | undefined): boolean {
+  switch ((value ?? '').trim().toLowerCase()) {
+    case 'true':
+      return true;
+    case 'false':
+    case '':
+      return false;
+    default:
+      throw new StartError('flag_invalid');
+  }
+}
 
-/** Requests of more than this, and longer than this, are refused (4.1, safeguard 1). */
+/** Requests of more than this are refused, and those that take longer to arrive (4.1, safeguard 1). */
 const MOST_BYTES = 64 * 1024;
-const LONGEST_MS = 30_000;
+const ARRIVES_WITHIN_MS = 30_000;
+/**
+ * Longer than any route waits for a silent server, so that it can still say so. The longest are
+ * saving Emby, which asks twice, and "Try again" after Discord failed, which reads every member:
+ * up to 60 s each.
+ */
+const IDLE_MS = 75_000;
 
 export async function createApp(options: AppOptions = {}): Promise<JellyportApp> {
   const { env } = process;
   const log = options.log ?? ((line: string) => console.error(line));
-  const demo = options.demo ?? yes(env.JELLYPORT_DEMO);
-  const observe_only = options.observeOnly ?? yes(env.JELLYPORT_OBSERVE_ONLY);
+  const demo = options.demo ?? flag(env.JELLYPORT_DEMO);
+  const observe_only = options.observeOnly ?? flag(env.JELLYPORT_OBSERVE_ONLY);
+  const secure_cookie = options.secureCookie ?? flag(env.JELLYPORT_SECURE_COOKIE);
   const allowed_hosts = options.allowedHosts ?? allowedHostNames(env.JELLYPORT_ALLOWED_HOSTS);
 
   // What can be wrong with the options is said before anything is opened or written.
   hostCheck(allowed_hosts);
   const data_dir = options.dataDir ?? env.JELLYPORT_DATA_DIR ?? '';
   if (!data_dir.trim()) throw new StartError('data_dir_missing');
-  const claim = demo ? claimDemoFolder(data_dir) : leaveDemoFolder(data_dir);
+  const claim = demo ? claimDemoFolder(data_dir) : refuseDemoData(data_dir);
+  if (demo) log('start demo');
+  if (observe_only) log('start observe_only');
   const records = await openRecords({ data_dir, observe_only });
   /** What has been started so far, for a start that fails half-way too. */
   const parts: Running = { records, log };
@@ -275,8 +298,8 @@ export async function createApp(options: AppOptions = {}): Promise<JellyportApp>
       logger: false,
       bodyLimit: MOST_BYTES,
       trustProxy: false,
-      requestTimeout: LONGEST_MS,
-      connectionTimeout: LONGEST_MS,
+      requestTimeout: ARRIVES_WITHIN_MS,
+      connectionTimeout: IDLE_MS,
       // Fastify's own answer while it closes is a sentence. See `preHandler` below.
       return503OnClosing: false,
     }));
@@ -288,7 +311,7 @@ export async function createApp(options: AppOptions = {}): Promise<JellyportApp>
       records,
       auth_client,
       gate,
-      secure_cookie: options.secureCookie ?? yes(env.JELLYPORT_SECURE_COOKIE),
+      secure_cookie,
       demo_password: demo ? demo_password : null,
       allowed_hosts,
       on_paired: () => {
@@ -566,7 +589,8 @@ const LIMIT_MS = 25_000;
 /**
  * In order: nothing new begins; the gate and Discord end what waits on them; what was sent has its
  * answer written down; and the records close last, so that nothing can be written after. A part that
- * does not end within the limit is left behind, and finds the records closed.
+ * does not end within the limit is left behind, and finds the records closed. So does a handler of a
+ * request that outlives the stop: it logs `unexpected db/read` and saves nothing.
  */
 async function stopAll(parts: Running): Promise<void> {
   parts.stopping = true;

@@ -1,10 +1,11 @@
 // What holds for every route together: the list of routes, the sign-in, `seen`, an observe-only
 // start, and the limits of the server (task 3.2, decisions E and J, safeguard 1 of 4.1).
 import { readdirSync, readFileSync } from 'node:fs';
-import { request } from 'node:http';
+import { request, type Server as HttpServer } from 'node:http';
 import { Server } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { startRoutes, uuid, type Routes, type RoutesOptions } from './fixtures/routes.js';
+import { MINUTE, startRoutes, uuid, type Routes, type RoutesOptions } from './fixtures/routes.js';
+import { MediaClient } from '../server/media.js';
 import { ROUTES, SEEN_ROUTES, type Route, type SeenRoute } from '../server/http/answers.js';
 
 let t: Routes;
@@ -16,6 +17,31 @@ afterEach(async () => {
   await t.close();
 });
 const split = (route: string) => route.split(' ') as [string, string];
+
+/** Starts the app again and returns the server that listens for it. */
+async function webServer(): Promise<HttpServer> {
+  const servers = new Set<Server>();
+  const listen = Server.prototype.listen;
+  const spy = vi.spyOn(Server.prototype, 'listen').mockImplementation(function (
+    this: Server,
+    ...given: unknown[]
+  ) {
+    servers.add(this);
+    return Reflect.apply(listen, this, given) as Server;
+  } as typeof listen);
+  try {
+    await t.joined.restart();
+  } finally {
+    spy.mockRestore();
+  }
+  const { port } = new URL(t.url);
+  const web = [...servers].filter((server) => {
+    const address = server.address();
+    return typeof address === 'object' && address?.port === Number(port);
+  });
+  expect(web).toHaveLength(1);
+  return web[0] as HttpServer;
+}
 
 describe('without preparation', () => {
   beforeEach(() => start());
@@ -136,29 +162,8 @@ describe('without preparation', () => {
           expect(read(folder + name)).not.toMatch(/request\.(ips?|host|hostname|protocol)\b/);
   }, 30_000);
 
-  it('gives Node the time limits of a request and of a connection', async () => {
-    // Waiting for them would take a minute, so the running server is asked.
-    const servers = new Set<Server>();
-    const listen = Server.prototype.listen;
-    const spy = vi.spyOn(Server.prototype, 'listen').mockImplementation(function (
-      this: Server,
-      ...given: unknown[]
-    ) {
-      servers.add(this);
-      return Reflect.apply(listen, this, given) as Server;
-    } as typeof listen);
-    try {
-      await t.joined.restart();
-    } finally {
-      spy.mockRestore();
-    }
-    const { port } = new URL(t.url);
-    const web = [...servers].filter((server) => {
-      const address = server.address();
-      return typeof address === 'object' && address?.port === Number(port);
-    });
-    expect(web).toHaveLength(1);
-    expect(web[0]).toMatchObject({ requestTimeout: 30_000, timeout: 30_000 });
+  it('gives a request 30 seconds to arrive and a connection 75 seconds of silence', async () => {
+    expect(await webServer()).toMatchObject({ requestTimeout: 30_000, timeout: 75_000 });
   });
 
   it('has no hook before the guard, so that nothing is done for somebody who may not be let in', () => {
@@ -170,6 +175,91 @@ describe('without preparation', () => {
     expect(hooks).toEqual(['onRoute', 'preHandler']);
     expect(main.indexOf('installGuard(web')).toBeLessThan(main.indexOf("addHook('preHandler'"));
     expect(main.indexOf('installGuard(web')).toBeLessThan(main.indexOf('addRoutes(web'));
+  });
+});
+
+describe('a server that takes the connection and says nothing', () => {
+  // Every second is a twentieth here: the patience with the servers and the limit of the running
+  // server are both divided, so that the one is still compared with the other.
+  const FASTER = 20;
+  const { timeoutMs: patience } = new MediaClient(
+    'http://127.0.0.1:1',
+    'key',
+    'emby',
+  ) as unknown as {
+    readonly timeoutMs: number;
+  };
+  const silent = (call?: 'set_policy') =>
+    t.world.inject({ service: 'emby', ...(call && { call }), times: 99, fault: { kind: 'hold' } });
+
+  const startFaster = async (options: RoutesOptions = {}) => {
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => timeout(ms / FASTER));
+    await start({ timeoutMs: patience / FASTER, ...options });
+    (await webServer()).timeout /= FASTER;
+    await t.signIn();
+    await t.everybody();
+  };
+  afterEach(() => vi.restoreAllMocks());
+
+  /** The answer, which must come after the whole wait and not before it. */
+  async function waited<T>(asked: Promise<T>): Promise<T> {
+    const from = performance.now();
+    const answer = await asked;
+    expect(performance.now() - from).toBeGreaterThan((patience / FASTER) * 0.9);
+    return answer;
+  }
+
+  it('is told to the owner who saves its connection', async () => {
+    await startFaster();
+    const { emby } = (await t.ask('GET /api/settings')).body;
+    const held = silent();
+    const body = { seen: emby.seen, url: t.world.emby.url, key: t.world.emby.key };
+    expect(await waited(t.refused('PUT /api/settings/emby', body))).toMatchObject({
+      status: 502,
+      code: 'media_offline',
+    });
+    held.remove();
+  });
+
+  it('is told to the owner who asks for a backup', async () => {
+    // Only with a helper that could read it is Emby asked for anything.
+    await startFaster({ helper: true });
+    const status = async () => (await t.ask('GET /api/settings')).body.backups.status;
+    await t.until(async () => {
+      const { helper, jellyfin, emby_history } = await status();
+      return helper && !jellyfin.running && !emby_history.running;
+    }, 20_000);
+    const held = silent();
+    const run = t.refused('POST /api/backups/run', { file: 'emby_history' });
+    expect(await waited(run)).toMatchObject({ status: 502, code: 'media_offline' });
+    held.remove();
+  }, 40_000);
+
+  it('is told to the owner who checks a request without a result', async () => {
+    await startFaster();
+    const lost = silent('set_policy');
+    const accounts = [t.account('emby', 'fenwick').id];
+    const off = await t.tap('POST /api/people/:id/turn-off', 'fenwick', { accounts });
+    await lost.met;
+    const held = silent();
+    const { id } = off.body;
+    await t.until(() => t.work(id).state === 'checking');
+    // The engine looks once by itself, and whoever asks meanwhile shares the end of that look. Only
+    // after it does the answer take the whole wait.
+    const looks = () => t.world.calls.filter(({ service, state }) => service === 'emby' && state);
+    await t.until(() => held.hits > 0 && looks().every(({ state }) => state !== 'open'));
+    t.later(31 * MINUTE);
+    const body = { seen: t.seen('fenwick') };
+    expect(await waited(t.ask('POST /api/work/:id/check', body, { id }))).toMatchObject({
+      status: 202,
+      body: {
+        state: 'checking',
+        steps: [{ state: 'unknown', refusal: { code: 'media_offline' } }],
+      },
+    });
+    lost.remove();
+    held.remove();
   });
 });
 

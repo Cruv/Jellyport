@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'vite';
@@ -24,21 +25,26 @@ it('signs in through the Vite proxy only with the browser origin and session CSR
 
   // Keep Vite's proxy semantics, substituting only the isolated server's port.
   const proxy = config.server!.proxy!['/api'];
+  // A server of ours listens for it: Vite's own first tries its port on every address of the machine.
+  const web = createHttpServer((request, response) => vite.middlewares(request, response));
   const vite = await createServer({
     root: join(root, 'ui'),
     configFile: false,
     envDir: false,
     optimizeDeps: { noDiscovery: true },
     server: {
-      host,
-      port: 0,
+      middlewareMode: { server: web },
       hmr: false,
       proxy: { '/api': typeof proxy === 'string' ? target : { ...proxy, target } },
     },
   });
   onTestFinished(() => vite.close());
-  await vite.listen();
-  const address = vite.httpServer!.address();
+  await new Promise<void>((resolve) => web.listen(0, host, resolve));
+  onTestFinished(() => {
+    web.closeAllConnections();
+    web.close();
+  });
+  const address = web.address();
   if (!address || typeof address === 'string') throw new Error('Missing Vite port');
   const origin = `http://${host}:${address.port}`;
   const session = await fetch(`${origin}/api/session`);

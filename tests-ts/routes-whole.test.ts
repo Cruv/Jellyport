@@ -1,6 +1,6 @@
 // Longer ways through the whole app: the first setup, a backup without a result, held work, and a
 // copy that was not clean (task 3.2).
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import type { NewWork, Occasion } from '../server/contracts.js';
 import type { Need } from '../server/http/answers.js';
 import {
@@ -12,8 +12,26 @@ import {
   type RoutesOptions,
 } from './fixtures/routes.js';
 
+/** A question as it would be if it named the pairs without offering to copy them. */
+const without = vi.hoisted(() => ({ copy: false }));
+vi.mock(import('../server/people/offers.js'), async (load) => {
+  const real = await load();
+  return {
+    ...real,
+    offers: (...given) => {
+      const { needs, ...rest } = real.offers(...given);
+      const less = <N extends Need>(need: N): N =>
+        without.copy && need.code === 'work_stopped'
+          ? { ...need, answers: need.answers.filter((answer) => answer !== 'copy') }
+          : need;
+      return { ...rest, needs: needs.map(less) };
+    },
+  };
+});
+
 let t: Routes;
 afterEach(async () => {
+  without.copy = false;
   await t.close();
 });
 const start = async (options: RoutesOptions = {}) => {
@@ -110,6 +128,19 @@ it('leaves the questions of several people at once, each with a result', async (
   expect(left.body.results.map(({ refusal }) => refusal?.code ?? null)).toEqual([null, 'changed']);
   expect((await t.page('juniper')).needs.map(({ code }) => code)).not.toContain('lost_plan');
 
+  // Owed accounts, and asked about on their own page: but nobody held anything back for them.
+  expect((await t.page('pepper_moth')).needs).toMatchObject([
+    { code: 'accounts_owed', facts: { held: false } },
+  ]);
+  const alone = await t.ask('POST /api/group', {
+    request_id: uuid(),
+    people: people('pepper_moth'),
+    question: 'many_new',
+    answer: 'leave',
+  });
+  expect(alone.body.results).toMatchObject([{ refusal: { code: 'changed' } }]);
+  expect((await t.page('pepper_moth')).needs).toHaveLength(1);
+
   // Automation held work back for a newcomer. Whoever is owed accounts without that is not in it.
   t.make({
     kind: 'make',
@@ -157,7 +188,7 @@ it('copies again exactly the pairs of a copy that was not clean', async () => {
     emby: t.account('emby', 'juniper').id,
     jellyfin: t.account('jellyfin', 'juniper').id,
   };
-  const first = await t.tap('POST /api/people/:id/move', 'juniper', { pairs: [pair] });
+  const first = await t.onceOffered('POST /api/people/:id/move', 'juniper', { pairs: [pair] });
   await t.until(() => t.work(first.body.id).state === 'stopped', 20_000);
   fault.remove();
   const [need] = (await t.page('juniper')).needs;
@@ -170,4 +201,65 @@ it('copies again exactly the pairs of a copy that was not clean', async () => {
   expect(again).toMatchObject({ status: 202, body: { kind: 'copy' } });
   expect(await t.ended(again.body.id)).toMatchObject({ state: 'done' });
   expect((await t.page('juniper')).needs).toEqual([]);
+}, 60_000);
+
+it('copies by the answer of a question exactly the pairs that it names, not fewer and not more', async () => {
+  await start({
+    helper: true,
+    repeats: true,
+    prepare: (_change, world) => world.files.makeEmby(),
+  });
+  await t.signIn();
+  await t.everybody();
+  for (const file of ['jellyfin', 'emby_history'] as const)
+    await t.until(async () => {
+      const status = (await t.ask('GET /api/settings')).body.backups.status[file];
+      if (!status.last_good_at && !status.running) await t.ask('POST /api/backups/run', { file });
+      return status.last_good_at !== null;
+    }, 20_000);
+  const fault = t.world.inject({
+    service: 'jellyfin',
+    call: 'set_marks',
+    times: 50,
+    fault: { kind: 'status', status: 500 },
+  });
+  const emby = (name: string) => t.account('emby', name).id;
+  const made = (slot: number) => ({ slot, typed_name: null });
+  const jellyfin = t.account('jellyfin', 'fenwick').id;
+  const first = await t.onceOffered('POST /api/people/:id/move', 'fenwick', {
+    pairs: [
+      { emby: emby('fenwick_2'), jellyfin: made(2) },
+      { emby: emby('fenwick'), jellyfin },
+    ],
+  });
+  expect(first.status).toBe(202);
+  await t.until(() => t.work(first.body.id).state === 'stopped', 20_000);
+  fault.remove();
+  const page = await t.page('fenwick');
+  const need = page.needs.find((each) => each.code === 'work_stopped');
+  if (need?.code !== 'work_stopped') throw new Error('It does not ask.');
+  const named = need.facts.to_copy.map((pair) => ({
+    emby: pair.emby.id,
+    jellyfin: pair.jellyfin.id,
+  }));
+  expect(named).toHaveLength(2);
+  const saved = t.saved();
+  t.writes();
+  const move = (pairs: unknown) => t.tap('POST /api/people/:id/move', 'fenwick', { pairs });
+  for (const pairs of [
+    named.slice(0, 1),
+    named.slice(1),
+    [...named, { emby: emby('fenwick_3'), jellyfin: made(3) }],
+  ])
+    expect(await move(pairs)).toMatchObject({ status: 409, body: { code: 'changed' } });
+  // Nor when the question does not have that answer. Today it always has it when it names pairs to
+  // copy, so this is held for a day when it does not.
+  without.copy = true;
+  expect(await move(named)).toMatchObject({ status: 409, body: { code: 'changed' } });
+  without.copy = false;
+  expect(t.saved()).toEqual(saved);
+  expect(t.writes()).toEqual([]);
+  const again = await move([...named].reverse());
+  expect(again).toMatchObject({ status: 202, body: { kind: 'copy' } });
+  expect(await t.ended(again.body.id)).toMatchObject({ state: 'done' });
 }, 60_000);

@@ -45,6 +45,8 @@ import {
 } from './world.js';
 
 export const MINUTE = 60_000;
+/** Read now: the world takes every `JELLYPORT_` variable away while it runs. */
+const outside_log = process.env.JELLYPORT_OUTSIDE_LOG;
 export const uuid = () => randomUUID();
 /** A time that automation or a question goes by, so long ago. */
 export const ago = (ms: number) => new Date(Date.now() - ms).toISOString() as Occasion;
@@ -105,6 +107,15 @@ export function connect(change: RecordsChange, world: World): void {
     plans: [plan('sloop', 1), plan('brigantine', 2), plan('galleon', 3)],
   });
   change.saveSetting('folders', world.folder_pairs);
+  // Far from now, or a test at that time of day, or one that moves the clock, has a night in it that it
+  // does not expect. The schedule goes by `TZ`, and by UTC without it.
+  const night = (hours: number) => {
+    const time = new Date(Date.now() + hours * 60 * MINUTE);
+    return process.env.TZ
+      ? { hour: time.getHours(), minute: time.getMinutes() }
+      : { hour: time.getUTCHours(), minute: time.getUTCMinutes() };
+  };
+  change.saveSetting('backups', { jellyfin: night(6), emby_history: night(8), keep: 7 });
 }
 
 const RealDate = Date;
@@ -148,6 +159,10 @@ export async function startRoutes(options: RoutesOptions = {}) {
       execArgv: ['--import', 'tsx'],
       stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
       env: {
+        // The guard that keeps every test on this machine, as `no-outside-setup.ts` set it. A process
+        // with an `env` of its own does not get it by itself.
+        NODE_OPTIONS: process.env.NODE_OPTIONS,
+        JELLYPORT_OUTSIDE_LOG: outside_log,
         PATH: process.env.PATH,
         TMPDIR: process.env.TMPDIR,
         JELLYPORT_SNAPSHOT_DIR: world.folders.snapshots,
@@ -313,6 +328,18 @@ export async function startRoutes(options: RoutesOptions = {}) {
       return self.ask(route, sent, { id: self.person(name).id }) as Promise<
         Answer<WorkFact & Refusal>
       >;
+    },
+    /**
+     * The same, as soon as the page offers it. The status calls a Jellyfin backup good once it was
+     * made, which is before it was read and can be copied from. Until then the tap is `changed` and saves nothing. Any other refusal is one.
+     */
+    onceOffered(route: Route, name: string, body: object) {
+      return self.until(async () => {
+        const answer = await self.tap(route, name, body);
+        if (answer.status === 202) return answer;
+        if (answer.body.code !== 'changed') throw new Error(`${route} was refused: ${answer.text}`);
+        return false;
+      }, 20_000);
     },
 
     /** Whether this login works on the pretend Jellyfin. */

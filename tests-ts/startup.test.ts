@@ -1,15 +1,22 @@
 import { expect, it } from 'vitest';
 import { createServer } from 'node:net';
 import { spawn } from 'node:child_process';
-import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { startupFailureDetail } from '../server/startup.js';
 
-async function runStartup(environment: Record<string, string>) {
-  const child = spawn(process.execPath, ['--import', 'tsx', 'server/index.ts'], {
-    cwd: process.cwd(),
-    env: { ...process.env, JELLYPORT_DEMO: 'false', ...environment },
+async function runStartup(
+  environment: Record<string, string>,
+  at = { cwd: process.cwd(), script: 'server/index.ts', root: process.cwd() },
+) {
+  // Without a folder the start must refuse, so nothing of the person who runs the tests is passed on.
+  const { JELLYPORT_DATA_DIR: _theirs, ...inherited } = process.env;
+  const tsx = pathToFileURL(join(at.root, 'node_modules/tsx/dist/loader.mjs')).href;
+  const child = spawn(process.execPath, ['--import', tsx, at.script], {
+    cwd: at.cwd,
+    env: { ...inherited, JELLYPORT_DEMO: 'false', ...environment },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';
@@ -99,23 +106,8 @@ it.each([
   expect(detail).not.toContain(path);
 });
 
-it.each([
-  [
-    'The Jellyport database has no encryption key. Restore secret.key from the same backup.',
-    'missing its encryption key',
-  ],
-  [
-    'Invalid Jellyport encryption key. Restore the original secret.key from backup.',
-    'encryption key is invalid',
-  ],
-  [
-    'Saved Jellyport secrets could not be decrypted. Restore the matching database and secret.key.',
-    'Restore the matching database and secret.key',
-  ],
-])('reports a recognized encryption failure safely', (message, expected) => {
-  expect(startupFailureDetail(new Error(message))).toContain(expected);
-});
-
+// The key that is missing or does not fit is a code now, not a text (`db-first-start.test.ts`); each
+// code has its fixed sentence, which `startup-messages.test.ts` goes through.
 it.each([
   new Error('private-token-in-error-message at /private/server/path'),
   Object.assign(new Error('private-token-in-error-message'), { code: 'UNKNOWN_SECRET_CODE' }),
@@ -167,3 +159,62 @@ it('closes the application and exits when its HTTP port is already occupied', as
     rmSync(directory, { force: true, recursive: true });
   }
 });
+
+it('refuses to start without a data folder, and makes none of its own', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'jellyport-no-folder-'));
+  const root = process.cwd();
+  try {
+    for (const JELLYPORT_DATA_DIR of [null, '', '  ']) {
+      const { code, output } = await runStartup(
+        {
+          HOST: '127.0.0.1',
+          PORT: '0',
+          ...(JELLYPORT_DATA_DIR !== null && { JELLYPORT_DATA_DIR }),
+        },
+        { cwd: directory, script: join(root, 'server/index.ts'), root },
+      );
+      expect(code).toBe(1);
+      expect(output).toContain('JELLYPORT_DATA_DIR is not set');
+      expect(output).not.toContain(directory);
+    }
+    expect(readdirSync(directory)).toEqual([]);
+  } finally {
+    rmSync(directory, { force: true, recursive: true });
+  }
+}, 20_000);
+
+it('ends when it is told to, and has closed its records', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'jellyport-signal-'));
+  const { JELLYPORT_DATA_DIR: _theirs, ...inherited } = process.env;
+  const child = spawn(process.execPath, ['--import', 'tsx', 'server/index.ts'], {
+    env: {
+      ...inherited,
+      HOST: '127.0.0.1',
+      PORT: '0',
+      JELLYPORT_DEMO: 'true',
+      JELLYPORT_DATA_DIR: directory,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const deadline = setTimeout(() => child.kill('SIGKILL'), 12_000);
+  let output = '';
+  child.stderr.on('data', (value) => (output += String(value)));
+  try {
+    const ended = new Promise<number | null>((resolve) => child.once('close', resolve));
+    await new Promise<void>((resolve, reject) => {
+      child.once('close', () => reject(new Error('It ended by itself. ' + output)));
+      child.stdout.on('data', (value) => {
+        if (String(value).includes('listening')) resolve();
+      });
+    });
+    child.kill('SIGTERM');
+    expect(await ended).toBe(0);
+    // SQLite removes both when the last connection closes.
+    const left = readdirSync(directory).filter((name) => /-(wal|shm)$/.test(name));
+    expect(left).toEqual([]);
+  } finally {
+    clearTimeout(deadline);
+    child.kill('SIGKILL');
+    rmSync(directory, { force: true, recursive: true });
+  }
+}, 15_000);

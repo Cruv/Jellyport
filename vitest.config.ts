@@ -6,8 +6,6 @@ export default defineConfig({
     include: ['tests-ts/**/*.test.ts', 'frontend/src/**/*.test.tsx'],
     exclude: [
       ...configDefaults.exclude,
-      'tests-ts/startup.test.ts', // until task 3.2
-      'tests-ts/dev-proxy.test.ts', // until task 3.2
       'tests-ts/ci-runtime.test.ts', // until task 4.5
       'frontend/src/AuthScreen.test.tsx', // until task 4.1
     ],

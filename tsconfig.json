@@ -14,8 +14,6 @@
   "exclude": [
     "node_modules",
     "dist",
-    "tests-ts/startup.test.ts", // until task 3.2
-    "tests-ts/dev-proxy.test.ts", // until task 3.2
     "tests-ts/ci-runtime.test.ts" // until task 4.5
   ]
 }

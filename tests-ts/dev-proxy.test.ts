@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'vite';
@@ -24,28 +25,33 @@ it('signs in through the Vite proxy only with the browser origin and session CSR
 
   // Keep Vite's proxy semantics, substituting only the isolated server's port.
   const proxy = config.server!.proxy!['/api'];
+  // A server of ours listens for it: Vite's own first tries its port on every address of the machine.
+  const web = createHttpServer((request, response) => vite.middlewares(request, response));
   const vite = await createServer({
     root: join(root, 'ui'),
     configFile: false,
     envDir: false,
     optimizeDeps: { noDiscovery: true },
     server: {
-      host,
-      port: 0,
+      middlewareMode: { server: web },
       hmr: false,
       proxy: { '/api': typeof proxy === 'string' ? target : { ...proxy, target } },
     },
   });
   onTestFinished(() => vite.close());
-  await vite.listen();
-  const address = vite.httpServer!.address();
+  await new Promise<void>((resolve) => web.listen(0, host, resolve));
+  onTestFinished(() => {
+    web.closeAllConnections();
+    web.close();
+  });
+  const address = web.address();
   if (!address || typeof address === 'string') throw new Error('Missing Vite port');
   const origin = `http://${host}:${address.port}`;
   const session = await fetch(`${origin}/api/session`);
   expect(session.status).toBe(200);
   const cookie = session.headers.get('set-cookie')!.split(';')[0];
-  const { csrf_token } = (await session.json()) as { csrf_token: string };
-  const login = (source: string, token = csrf_token) =>
+  const { token: given } = (await session.json()) as { token: string };
+  const login = (source: string, token = given) =>
     fetch(`${origin}/api/login`, {
       method: 'POST',
       headers: {
@@ -54,15 +60,18 @@ it('signs in through the Vite proxy only with the browser origin and session CSR
         'x-csrf-token': token,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ username: 'admin', password: 'demo-jellyport' }),
+      body: JSON.stringify({ name: 'admin', password: 'demo-jellyport' }),
     });
 
-  expect((await login('https://untrusted.example')).status).toBe(403);
-  expect((await login(target)).status).toBe(403);
-  const invalid = await login(origin, 'wrong-token');
-  expect(invalid.status).toBe(403);
-  expect(await invalid.json()).toMatchObject({ detail: expect.stringContaining('CSRF') });
+  for (const wrong of [
+    await login('https://untrusted.example'),
+    await login(target),
+    await login(origin, 'wrong-token'),
+  ]) {
+    expect(wrong.status).toBe(403);
+    expect(await wrong.json()).toEqual({ code: 'cross_site', facts: {} });
+  }
   const response = await login(origin);
   expect(response.status).toBe(200);
-  expect(await response.json()).toMatchObject({ authenticated: true });
+  expect(await response.json()).toMatchObject({ signed_in: true });
 });

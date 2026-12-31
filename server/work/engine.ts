@@ -330,7 +330,10 @@ type Answer = Result<Work, 'not_found' | 'changed' | 'busy' | 'observe_only' | '
 export interface Engine {
   /** There may be work to do. Also the start: it settles what an earlier process left. */
   readonly run: RunWork;
-  /** "Check": reads now what came of a step that is not known. Resolves when it has read. */
+  /**
+   * "Check": reads now what came of a step that is not known. Resolves when it has read, in a look
+   * that began after this call, and after `CHECK_ANSWERS_WITHIN_MS` at the latest.
+   */
   check(id: WorkId): Promise<Answer>;
   /** "Try again": the same work goes on from its first step that is not done. */
   again(id: WorkId, names: readonly NewAccount[] | null): Answer;
@@ -351,6 +354,12 @@ const READ_AGAIN_MS = 30_000;
 /** An unknown result is read again after about as long as it has been open, within these. */
 const CHECK_AFTER_MS = 5_000;
 const CHECK_AT_LEAST_EVERY_MS = 5 * 60_000;
+/**
+ * "Check" is answered by then, with the work as it stands, and the look goes on. It can wait for two
+ * looks, and a silent server takes 30 s of each for every step that is not known. This stays below
+ * `IDLE_MS` in `server/main.ts`, after which the app cuts the connection and the owner gets no answer.
+ */
+export const CHECK_ANSWERS_WITHIN_MS = 60_000;
 /** So often a check starts again because our own records changed during it. */
 const LOOKS = 5;
 
@@ -1013,39 +1022,68 @@ class WorkEngine implements Engine {
   }
 
   async check(id: WorkId): Promise<Answer> {
-    try {
-      return await this.readNow(id);
-    } catch (error) {
-      return this.noAnswer('check', error, id);
-    }
+    const failed = (error: unknown) => this.noAnswer('check', error, id);
+    let limit: NodeJS.Timeout | undefined;
+    const late = new Promise<void>((resolve) => {
+      limit = setTimeout(resolve, CHECK_ANSWERS_WITHIN_MS);
+    }).then(() => this.asItStands(id));
+    // Each ends in an answer, also the one that comes second and that nobody waits for any more.
+    const answer = await Promise.race([this.readNow(id).catch(failed), late.catch(failed)]);
+    clearTimeout(limit);
+    return answer;
   }
+  /** A tap is answered by a look that began after it, so that one after a repair sees the repair. */
   private async readNow(id: WorkId): Promise<Answer> {
     const found = this.find(id);
     if (!found.ok) return found;
-    const changed = this.changed();
-    if (!this.known(found.value) || this.closed) return changed;
-    this.not_before.delete(id);
-    this.read_after.delete(id);
-    if (found.value.state === 'checking') {
-      await (this.flying.get(id)?.done ?? this.fly(found.value, () => this.readAgain(id)));
-      return this.find(id);
+    const { state } = found.value;
+    if (!this.known(found.value) || this.closed || !this.canLook(found.value))
+      return this.changed();
+    const before = this.flying.get(id);
+    if (before) {
+      await before.done;
+      // Asked first: once the app is closing the records may be closed too.
+      if (this.closed) return this.changed();
+      const now = this.find(id);
+      // Another step of it goes on, by that look or by "Try again". This tap waits for no step, but
+      // the app then looks as soon as that one is through, and not when the old look had said.
+      if (now.ok && (now.value.state === 'waiting' || now.value.state === 'running'))
+        this.read_after.delete(id);
+      // That look has settled it. DECISION: or the owner has left it since this tap. That is his last
+      // word, and a look could open the work again.
+      if (!now.ok || now.value.state !== state || !this.canLook(now.value)) return now;
     }
-    if (found.value.state !== 'stopped') return changed;
+    // Whoever waited here first begins the next look, and the others share it: it is new to them too.
+    await (this.flying.get(id)?.done ?? this.lookNow(found.value));
+    return this.asItStands(id);
+  }
+  private asItStands(id: WorkId): Answer {
+    return this.closed ? this.changed() : this.find(id);
+  }
+
+  /** Whether a look can still tell anything about this work. */
+  private canLook(work: Work): boolean {
+    if (work.state !== 'stopped') return work.state === 'checking';
     // The owner had left it. The person is free, so he may have asked for something else meanwhile.
-    const flying = this.flying.get(id);
-    if (flying) await flying.done;
-    else {
-      const { finished_at } = found.value;
-      const unknown = this.notKnown(this.records, found.value);
-      const settledSince = this.records
+    const { id, finished_at } = work;
+    const unknown = this.notKnown(this.records, work);
+    // A make that was left is never settled again: its slot and its name were given free (D).
+    if (unknown.some((step) => step.action === 'make_account')) return false;
+    return (
+      unknown.length > 0 ||
+      this.records
         .steps(id)
-        .some((step) => step.settled_at !== null && step.settled_at > finished_at);
-      // A make that was left is never settled again: its slot and its name were given free (D).
-      if (unknown.some((step) => step.action === 'make_account')) return changed;
-      if (!unknown.length && !settledSince) return changed;
-      await this.fly(found.value, () => this.readStopped(id));
-    }
-    return this.find(id);
+        .some((step) => step.settled_at !== null && step.settled_at > finished_at)
+    );
+  }
+
+  private lookNow(work: Work): Promise<void> {
+    // Not at the tap: the look before this one may have said when to look again, and that is over now.
+    this.not_before.delete(work.id);
+    this.read_after.delete(work.id);
+    return this.fly(work, () =>
+      work.state === 'checking' ? this.readAgain(work.id) : this.readStopped(work.id),
+    );
   }
 
   /** Reads first, then settles, opens and maybe ends the work in one change. */

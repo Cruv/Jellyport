@@ -161,10 +161,10 @@ const MOST_BYTES = 64 * 1024;
 const ARRIVES_WITHIN_MS = 30_000;
 /**
  * Longer than any route waits for a silent server, so that it can still say so. The longest are
- * saving Emby, which asks twice, and "Try again" after Discord failed, which reads every member:
- * up to 60 s each.
+ * saving Emby, which asks twice, "Try again" after Discord failed, which reads every member, and
+ * "Check", which has a limit of its own (`CHECK_ANSWERS_WITHIN_MS`): up to 60 s each.
  */
-const IDLE_MS = 75_000;
+export const IDLE_MS = 75_000;
 
 export async function createApp(options: AppOptions = {}): Promise<JellyportApp> {
   const { env } = process;

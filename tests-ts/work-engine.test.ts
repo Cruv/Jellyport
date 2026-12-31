@@ -50,6 +50,8 @@ function script() {
     send: new Map<string, SwitchEnded>(),
     settle: new Map<string, Ended<'turn_off'>['outcome']>(),
     settle_stops: new Map<string, Ended<'turn_off'>['stops']>(),
+    /** What happens during a look, between what it has seen and its end. */
+    during_look: null as (() => void | Promise<void>) | null,
     /** The same for what the send, or a check that found it so already, says. */
     stops: new Map<string, Ended<'turn_off'>['stops']>(),
     may_try_again: true,
@@ -70,6 +72,8 @@ function script() {
   };
   const sent: string[] = [];
   const checked: string[] = [];
+  /** Every look at a request without a result, by the name of the account. */
+  const looked: string[] = [];
   const stops: unknown[] = [];
 
   const accountsOf = (records: { account(id: AccountId): Account | null }, asked: unknown) => {
@@ -118,14 +122,21 @@ function script() {
         },
       };
     },
-    settle: async ({ target }) => ({
-      how: 'ended',
-      ...(says.settle_stops.has(target.name) ? { stops: says.settle_stops.get(target.name)! } : {}),
-      outcome: says.settle.get(target.name) ?? {
-        state: 'unknown',
-        refusal: refuse('result_unknown'),
-      },
-    }),
+    async settle({ target }) {
+      looked.push(target.name);
+      const seen: Ended<'turn_off'> = {
+        how: 'ended',
+        ...(says.settle_stops.has(target.name)
+          ? { stops: says.settle_stops.get(target.name)! }
+          : {}),
+        outcome: says.settle.get(target.name) ?? {
+          state: 'unknown',
+          refusal: refuse('result_unknown'),
+        },
+      };
+      await says.during_look?.();
+      return seen;
+    },
   };
   const copy: StepRules<'copy'> = {
     lane: 'copying',
@@ -200,7 +211,7 @@ function script() {
     },
   };
   const rules: AllStepRules = { turn_off, copy };
-  return { says, sent, checked, stops, more: () => ({ plans, rules }) };
+  return { says, sent, checked, looked, stops, more: () => ({ plans, rules }) };
 }
 
 const turnOff = (person: string, ...accounts: AccountId[]): WorkId =>
@@ -1416,6 +1427,422 @@ describe('"Check" on work that was left', () => {
     expect(work.steps(id)).toEqual(['turn_off done', 'turn_off done']);
     expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'changed' });
     expect(sent).toEqual(['Aunt Rosalind', 'blank_page']);
+  });
+});
+
+describe('"Check" looks anew', () => {
+  const KNOWN = ['turn_off done'];
+  const NOT_KNOWN = ['turn_off unknown result_unknown'];
+
+  /** A turn-off whose answer was lost, maybe one of another account after it. Nothing is under way. */
+  async function lost(another = false) {
+    const scripted = script();
+    const { says, more } = scripted;
+    await start({ more });
+    says.send.set('Aunt Rosalind', { throws: true });
+    says.check.set('blank_page', EMBY_DOWN);
+    const { a, b } = names();
+    const id = turnOff('shut_door', ...(another ? [a, b] : [a]));
+    await work.settle();
+    says.check.clear();
+    // The app has looked once by itself, and looks again only after a while.
+    expect(work.work(id).state).toBe('checking');
+    scripted.looked.length = 0;
+    return { ...scripted, id };
+  }
+  /** The next look has seen what there is, and does not end before `end`. Later ones are not held. */
+  function hold({ says }: Pick<ReturnType<typeof script>, 'says'>) {
+    let end = () => {};
+    const ended = new Promise<void>((resolve) => (end = resolve));
+    const begun = new Promise<void>((resolve) => {
+      says.during_look = () => {
+        says.during_look = null;
+        resolve();
+        return ended;
+      };
+    });
+    return { begun, end };
+  }
+  /** The app looks by itself, and that look is under way. */
+  async function looking() {
+    const lost_one = await lost();
+    const { begun, end } = hold(lost_one);
+    const own = work.later(6 * MINUTE);
+    await begun;
+    expect(lost_one.looked).toHaveLength(1);
+    return { ...lost_one, own, end };
+  }
+
+  it('settles by one tap what was repaired while the app looked at a silent server', async () => {
+    await start();
+    const { jellyfin } = work.world;
+    // It was made, its answer was lost, and nothing about it can be read.
+    work.world.inject({ service: 'jellyfin', call: 'make_account', fault: { kind: 'lost' } });
+    const down = work.world.inject({
+      service: 'jellyfin',
+      call: 'accounts',
+      when: () => [...jellyfin.state.accounts.values()].some(({ name }) => name === 'pepper_moth'),
+      times: Infinity,
+      fault: { kind: 'status', status: 503 },
+    });
+    const id = work.make('pepper_moth', 1);
+    await work.settle();
+    expect(work.steps(id)).toEqual(['make_account unknown media_offline']);
+    // Now it takes the request and says nothing, until the app gives up.
+    down.remove();
+    const silent = work.world.inject({
+      service: 'jellyfin',
+      call: 'accounts',
+      fault: { kind: 'hold' },
+    });
+    const own = work.later(6 * MINUTE);
+    await silent.met;
+    // It answers again from here on, and the owner taps once.
+    const writes = work.world.writes.length;
+    expect(await work.engine.check(id)).toMatchObject({ ok: true, value: { id } });
+    expect(work.steps(id)[0]).toBe('make_account done');
+    // The proof signs in and out again. A look writes nothing.
+    expect(work.world.writes.slice(writes).map(({ call }) => call)).toEqual([
+      'sign_in',
+      'sign_out',
+    ]);
+    await own;
+    await work.engine.idle();
+    expect(work.work(id).state).toBe('done');
+    expect(work.arrived('make_account')).toBe(1);
+  });
+
+  it('reads by itself, when no look is due', async () => {
+    const { says, looked, sent, id } = await lost();
+    says.settle.set('Aunt Rosalind', OFF);
+    expect(await work.engine.check(id)).toMatchObject({ ok: true, value: { id } });
+    expect(looked).toHaveLength(1);
+    expect(work.steps(id)).toEqual(KNOWN);
+    await work.engine.idle();
+    expect(work.work(id).state).toBe('done');
+    expect(sent).toEqual(['Aunt Rosalind']);
+  });
+
+  it('once for everybody who taps during a look', async () => {
+    const { looked, sent, id, own, end } = await looking();
+    const taps = [work.engine.check(id), work.engine.check(id), work.engine.check(id)];
+    // The look that is under way is not broken off, and none begins beside it.
+    expect(looked).toHaveLength(1);
+    end();
+    for (const tap of await Promise.all(taps)) expect(tap).toMatchObject({ ok: true });
+    await own;
+    // Not known even now, so nothing but the sharing keeps it at one more.
+    expect(work.steps(id)).toEqual(NOT_KNOWN);
+    expect(looked).toHaveLength(2);
+    expect(sent).toEqual(['Aunt Rosalind']);
+  });
+
+  it('once more for a tap during the look of another tap', async () => {
+    const { says, looked, id, own, end } = await looking();
+    const tap = work.engine.check(id);
+    const next = hold({ says });
+    end();
+    await next.begun;
+    const late = work.engine.check(id);
+    says.settle.set('Aunt Rosalind', OFF);
+    next.end();
+    await Promise.all([tap, late, own]);
+    expect(looked).toHaveLength(3);
+    expect(work.steps(id)).toEqual(KNOWN);
+  });
+
+  it('not again when the look that was under way has settled it', async () => {
+    const { says, looked, id } = await lost();
+    says.settle.set('Aunt Rosalind', OFF);
+    const { begun, end } = hold({ says });
+    const own = work.later(6 * MINUTE);
+    await begun;
+    const tap = work.engine.check(id);
+    end();
+    expect(await tap).toMatchObject({ ok: true, value: { id } });
+    await own;
+    expect(looked).toHaveLength(1);
+    expect(work.work(id).state).toBe('done');
+  });
+
+  it('not when the app begins to close while the tap waits', async () => {
+    const { looked, id, own, end } = await looking();
+    const taps = [work.engine.check(id), work.engine.check(id)];
+    const closed = work.engine.close();
+    const after = work.engine.check(id);
+    end();
+    for (const tap of [...taps, after])
+      expect(await tap).toMatchObject({ ok: false, refusal: { code: 'changed' } });
+    await Promise.all([closed, own]);
+    expect(looked).toHaveLength(1);
+    expect(work.steps(id)).toEqual(NOT_KNOWN);
+    // The lost answer, and nothing since.
+    expect(work.log).toEqual([`unexpected work/turn_off ${id} Error`]);
+  });
+
+  it.each(['the app looks since before that', 'an earlier tap looks'])(
+    'also at work that the owner has left, while %s',
+    async (how) => {
+      const { says, looked, sent, id } = await lost();
+      const { begun, end } = hold({ says });
+      const by_tap = how === 'an earlier tap looks';
+      if (by_tap) leave(id);
+      const first = by_tap ? work.engine.check(id) : work.later(6 * MINUTE);
+      await begun;
+      if (!by_tap) leave(id);
+      const taps = [work.engine.check(id), work.engine.check(id)];
+      says.settle.set('Aunt Rosalind', OFF);
+      expect(looked).toHaveLength(1);
+      end();
+      for (const tap of await Promise.all(taps)) expect(tap).toMatchObject({ ok: true });
+      expect(looked).toHaveLength(2);
+      expect(work.steps(id)).toEqual(KNOWN);
+      await first;
+      await work.engine.idle();
+      expect(work.work(id).state).toBe('done');
+      expect(sent).toEqual(['Aunt Rosalind']);
+    },
+  );
+
+  it('not when the owner has left the work since the tap', async () => {
+    const { says, looked, id, own, end } = await looking();
+    const tap = work.engine.check(id);
+    leave(id);
+    says.settle.set('Aunt Rosalind', OFF);
+    end();
+    expect(await tap).toMatchObject({ ok: true, value: { state: 'stopped' } });
+    await own;
+    expect(looked).toHaveLength(1);
+    expect(work.work(id)).toMatchObject({ state: 'stopped', code: 'result_unknown' });
+  });
+
+  it('and the app looks by itself again after a while, neither at once nor never', async () => {
+    const { looked, id, own, end } = await looking();
+    const tap = work.engine.check(id);
+    end();
+    await Promise.all([tap, own]);
+    expect(looked).toHaveLength(2);
+    await work.settle();
+    await work.later(MINUTE);
+    expect(looked).toHaveLength(2);
+    await work.later(5 * MINUTE);
+    expect(looked).toHaveLength(3);
+  });
+
+  it('and the work goes on at once, also when the look before it had failed', async () => {
+    const { says, looked, sent, id } = await lost(true);
+    const { begun, end } = hold({ says });
+    const own = work.later(6 * MINUTE);
+    await begun;
+    // What that look has found cannot be saved, so the app would leave this work alone for a while.
+    work.failing.add('change');
+    says.settle.set('Aunt Rosalind', OFF);
+    const tap = work.engine.check(id);
+    says.during_look = () => {
+      work.failing.clear();
+      says.during_look = null;
+    };
+    end();
+    expect(await tap).toMatchObject({ ok: true });
+    await own;
+    expect(looked).toHaveLength(2);
+    expect(sent).toEqual(['Aunt Rosalind', 'blank_page']);
+    expect(work.work(id).state).toBe('done');
+  });
+
+  it('as soon as another step is through that goes on after the look before it', async () => {
+    const { says, looked, sent, id } = await lost(true);
+    const { begun, end } = hold({ says });
+    const own = work.later(6 * MINUTE);
+    await begun;
+    says.settle.set('Aunt Rosalind', OFF);
+    const tap = work.engine.check(id);
+    end();
+    // The tap does not wait for the other step.
+    expect(await tap).toMatchObject({ ok: true, value: { state: 'running' } });
+    expect(looked).toHaveLength(1);
+    await own;
+    // The clock was not moved since the tap.
+    expect(looked).toEqual(['Aunt Rosalind', 'Aunt Rosalind']);
+    expect(work.work(id).state).toBe('done');
+    expect(sent).toEqual(['Aunt Rosalind', 'blank_page']);
+  });
+
+  it('also when that step has to wait for the work of somebody else', async () => {
+    const { says, looked, sent, id } = await lost(true);
+    const { begun, end } = hold({ says });
+    const own = work.later(6 * MINUTE);
+    await begun;
+    says.settle.set('Aunt Rosalind', OFF);
+    const tap = work.engine.check(id);
+    // It holds the lane when the look ends.
+    turnOff('fenwick', names().c);
+    work.engine.run();
+    end();
+    expect(await tap).toMatchObject({ ok: true, value: { state: 'waiting' } });
+    expect(looked).toHaveLength(1);
+    await own;
+    // The clock was not moved since the tap.
+    expect(looked).toEqual(['Aunt Rosalind', 'Aunt Rosalind']);
+    expect(work.work(id).state).toBe('done');
+    expect(sent).toEqual(['Aunt Rosalind', 'shut_door', 'blank_page']);
+  });
+
+  it('and the app does so soon when what the tap has found could not be saved', async () => {
+    const { says, looked, id } = await lost();
+    await work.later(40 * MINUTE);
+    looked.length = 0;
+    // The app has just looked, and by itself it would do so again in five minutes.
+    says.settle.set('Aunt Rosalind', OFF);
+    says.during_look = () => void work.failing.add('change');
+    expect(await work.engine.check(id)).toMatchObject({ ok: true, value: { state: 'checking' } });
+    says.during_look = null;
+    work.failing.clear();
+    await work.later(MINUTE);
+    expect(looked).toHaveLength(2);
+    expect(work.work(id).state).toBe('done');
+  });
+
+  it('not when the app is closing already', async () => {
+    const { looked, id } = await lost();
+    await work.engine.close();
+    expect(await work.engine.check(id)).toEqual({ ok: false, refusal: CHANGED });
+    expect(looked).toEqual([]);
+  });
+
+  it('and says "changed" to everybody when the app begins to close during the look of a tap', async () => {
+    const { says, looked, id, own, end } = await looking();
+    const taps = [work.engine.check(id), work.engine.check(id)];
+    const next = hold({ says });
+    end();
+    await next.begun;
+    taps.push(work.engine.check(id));
+    const closed = work.engine.close();
+    // By now they may be closed.
+    work.failing.add('work');
+    next.end();
+    for (const tap of taps) expect(await tap).toEqual({ ok: false, refusal: CHANGED });
+    await Promise.all([closed, own]);
+    work.failing.clear();
+    expect(looked).toHaveLength(2);
+    expect(work.log).toEqual([`unexpected work/turn_off ${id} Error`]);
+  });
+
+  describe('and answers within a minute', () => {
+    afterEach(async () => {
+      // A test that failed can leave a look under way, for which closing would wait.
+      if (vi.isFakeTimers()) await pass(4 * MINUTE);
+      vi.useRealTimers();
+    });
+    const SECOND = 1_000;
+    const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+
+    /** Each request without a result takes this long at a silent server, and a look has just begun. */
+    async function silent(unknown: 1 | 2, each = 30 * SECOND) {
+      const lost_one = await lost(unknown === 2);
+      const { says, looked, id } = lost_one;
+      if (unknown === 2) {
+        says.send.set('blank_page', { throws: true });
+        await work.later(6 * MINUTE);
+      }
+      expect(work.steps(id)).toEqual(Array(unknown).fill(NOT_KNOWN[0]));
+      looked.length = 0;
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      says.during_look = () => new Promise((resolve) => setTimeout(resolve, each));
+      const own = work.later(6 * MINUTE);
+      await pass(0);
+      expect(looked).toHaveLength(1);
+      const repaired = () => {
+        for (const name of ['Aunt Rosalind', 'blank_page']) says.settle.set(name, OFF);
+      };
+      return { ...lost_one, own, repaired };
+    }
+    /** What this tap is answered, as soon as it is. */
+    function tapped(id: WorkId) {
+      const tap: { answer: unknown } = { answer: null };
+      void work.engine.check(id).then((answer) => (tap.answer = answer));
+      return tap;
+    }
+
+    it.each([1, 2] as const)('while the look goes on, with %i not known', async (unknown) => {
+      const { looked, sent, id, own, repaired } = await silent(unknown);
+      const tap = tapped(id);
+      // Right before the look that begins after the tap.
+      await pass(unknown * 30 * SECOND - 1);
+      repaired();
+      await pass((2 - unknown) * 30 * SECOND);
+      expect(tap.answer).toBeNull();
+      await pass(1);
+      expect(tap.answer).toMatchObject({ ok: true, value: { id, state: 'checking' } });
+      // What it finds is saved all the same.
+      await pass(unknown * 30 * SECOND);
+      await own;
+      expect(looked).toHaveLength(2 * unknown);
+      expect(work.steps(id)).toEqual(Array(unknown).fill(KNOWN[0]));
+      expect(work.work(id).state).toBe('done');
+      expect(sent).toHaveLength(unknown);
+      await work.engine.close();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('also a tap after one that was answered so, and it gets a look of its own', async () => {
+      const { looked, sent, id, own, repaired } = await silent(2);
+      const first = tapped(id);
+      await pass(61 * SECOND);
+      expect(first.answer).not.toBeNull();
+      const second = tapped(id);
+      repaired();
+      await pass(58 * SECOND);
+      expect([looked.length, second.answer]).toEqual([4, null]);
+      await pass(2 * SECOND);
+      expect(second.answer).toMatchObject({ ok: true, value: { id } });
+      await pass(60 * SECOND);
+      await own;
+      expect(work.work(id).state).toBe('done');
+      expect(sent).toHaveLength(2);
+    });
+
+    it('also while the app closes, which ends then as always', async () => {
+      const { looked, id, own } = await silent(1, 100 * SECOND);
+      const tap = tapped(id);
+      await pass(10 * SECOND);
+      let ended = false;
+      const closed = work.engine.close().then(() => (ended = true));
+      // By now they may be closed.
+      work.failing.add('work');
+      await pass(50 * SECOND);
+      expect([tap.answer, ended]).toEqual([{ ok: false, refusal: CHANGED }, false]);
+      await pass(40 * SECOND);
+      await Promise.all([closed, own]);
+      work.failing.clear();
+      expect(looked).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('and leaves no time running when the app closes before that', async () => {
+      const { id, own } = await silent(2);
+      const taps = [tapped(id), tapped(id)];
+      await pass(10 * SECOND);
+      const closed = work.engine.close();
+      await pass(20 * SECOND);
+      await closed;
+      expect(vi.getTimerCount()).toBe(0);
+      await own;
+      for (const { answer } of taps) expect(answer).toEqual({ ok: false, refusal: CHANGED });
+    });
+
+    it('also when the work cannot be read then, or when the look has ended', async () => {
+      const { id, own } = await silent(1, 100 * SECOND);
+      const tap = tapped(id);
+      work.failing.add('work');
+      await pass(60 * SECOND);
+      expect(tap.answer).toEqual({ ok: false, refusal: refuse('unexpected') });
+      // The look ends, and what this tap finds then fails too. Nobody waits for that any more.
+      await pass(40 * SECOND);
+      await own;
+      work.failing.clear();
+      expect(work.log.filter((line) => line.startsWith('unexpected work/check'))).toHaveLength(2);
+    });
   });
 });
 

@@ -18,9 +18,17 @@ const COPY_FOLDER = 'jellyport-1.tmp-';
 const SQLITE_SUFFIXES = ['', '-wal', '-shm', '-journal'];
 
 export interface DataFiles {
+  /**
+   * Whoever walks through it and opens what is there passes `lock` over: opening and closing that
+   * file frees the lock without a word. A test keeps the name and the property out of all other
+   * files, but it cannot see a walk that opens whatever it finds, nor `cpSync` or `rmSync` of the
+   * whole folder.
+   */
   readonly folder: string;
   readonly database: string;
   readonly key: string;
+  /** Always empty. Only `lock.ts` may open it, and nothing may write into it. */
+  readonly lock: string;
   /** The new database until it is complete. */
   readonly unfinished: string;
   /** The start of the name of a folder for copies. */
@@ -36,6 +44,7 @@ export function dataFiles(data_dir: string): DataFiles {
     folder,
     database: join(folder, DATABASE),
     key: join(folder, 'jellyport-1.key'),
+    lock: join(folder, 'jellyport-1.lock'),
     unfinished: join(folder, `${DATABASE}.new`),
     copyFolder: join(folder, COPY_FOLDER),
     oldDatabase: join(folder, 'jellyport.db'),

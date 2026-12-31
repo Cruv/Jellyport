@@ -220,6 +220,7 @@ describe.each(VARIANTS)('the first start on the %s volume', (variant) => {
     expect(ours().filter((name) => !/-(wal|shm)$/.test(name))).toEqual([
       'jellyport-1.db',
       'jellyport-1.key',
+      'jellyport-1.lock',
     ]);
     for (const name of ours()) expect(statSync(join(folder, name)).mode & 0o777).toBe(0o600);
 
@@ -485,6 +486,7 @@ describe('a stop during the first start', () => {
     expect(ours()).toEqual([
       ...(step === 9 ? ['jellyport-1.db'] : []),
       ...(step >= 2 ? ['jellyport-1.key'] : []),
+      'jellyport-1.lock',
     ]);
     const key = step >= 2 ? readFileSync(join(folder, 'jellyport-1.key'), 'utf8') : null;
 
@@ -530,6 +532,7 @@ describe('a stop during the first start', () => {
       expect(ours().filter((name) => !/-(wal|shm)$/.test(name))).toEqual([
         'jellyport-1.db',
         'jellyport-1.key',
+        'jellyport-1.lock',
       ]);
     }
     folder = root;
@@ -583,7 +586,7 @@ describe('a start that is refused', () => {
         if (step === 4) appendFileSync(join(folder, name), ' ');
       };
       await expect(start({ after: change })).rejects.toMatchObject({ code: 'files_changed' });
-      expect(ours()).toEqual(['jellyport-1.key']);
+      expect(ours()).toEqual(['jellyport-1.key', 'jellyport-1.lock']);
     },
   );
 
@@ -610,7 +613,7 @@ describe('a start that is refused', () => {
     await expect(start({ after: hold }).finally(() => holder?.close())).rejects.toMatchObject({
       code: 'ERR_SQLITE_ERROR',
     });
-    expect(ours()).toEqual(['jellyport-1.key']);
+    expect(ours()).toEqual(['jellyport-1.key', 'jellyport-1.lock']);
     expect(allSettings(await start())).toEqual(expected(manifest));
     expect(originals()).toEqual(before);
   });

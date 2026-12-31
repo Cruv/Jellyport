@@ -1985,10 +1985,12 @@ describe('secrets', () => {
       'jellyport-1.db-shm',
       'jellyport-1.db-wal',
       'jellyport-1.key',
+      'jellyport-1.lock',
     ]);
     for (const secret of Object.values(secrets)) {
       expect(readable).not.toContain(secret);
-      for (const name of files)
+      // Reading the lock of the folder in this process would free it.
+      for (const name of files.filter((name) => name !== 'jellyport-1.lock'))
         expect(readFileSync(join(folder, name)).includes(secret)).toBe(false);
     }
     for (const name of files) expect(statSync(join(folder, name)).mode & 0o777).toBe(0o600);
@@ -2232,6 +2234,7 @@ describe('a later upgrade', () => {
     expect(records.view()).toEqual(before);
     expect(statSync(copy).mtimeMs).toBe(time);
     // The code of version 1 does not open it any more.
+    records.close();
     await expect(openRecords({ data_dir: folder, observe_only: false })).rejects.toMatchObject({
       code: 'database_too_new',
     });

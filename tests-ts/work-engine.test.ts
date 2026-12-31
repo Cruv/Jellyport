@@ -1668,6 +1668,26 @@ describe('"Check" looks anew', () => {
     expect(sent).toEqual(['Aunt Rosalind', 'blank_page']);
   });
 
+  it('also when that step has to wait for the work of somebody else', async () => {
+    const { says, looked, sent, id } = await lost(true);
+    const { begun, end } = hold({ says });
+    const own = work.later(6 * MINUTE);
+    await begun;
+    says.settle.set('Aunt Rosalind', OFF);
+    const tap = work.engine.check(id);
+    // It holds the lane when the look ends.
+    turnOff('fenwick', names().c);
+    work.engine.run();
+    end();
+    expect(await tap).toMatchObject({ ok: true, value: { state: 'waiting' } });
+    expect(looked).toHaveLength(1);
+    await own;
+    // The clock was not moved since the tap.
+    expect(looked).toEqual(['Aunt Rosalind', 'Aunt Rosalind']);
+    expect(work.work(id).state).toBe('done');
+    expect(sent).toEqual(['Aunt Rosalind', 'shut_door', 'blank_page']);
+  });
+
   it('and the app does so soon when what the tap has found could not be saved', async () => {
     const { says, looked, id } = await lost();
     await work.later(40 * MINUTE);

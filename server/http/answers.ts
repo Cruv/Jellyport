@@ -625,8 +625,9 @@ export interface Named {
 }
 
 /**
- * A chosen role (E, F). `name` is null when no whole reading was made since the app started, or when
- * the role is gone from Discord. From S1. For the screens.
+ * A chosen role (E, F). `name` is what the last whole reading since the app started called it, and
+ * null if none had it. A role that was deleted since keeps its name until then, because a reading
+ * without a chosen role is not whole. From S1. For the screens.
  */
 export interface RoleName {
   readonly id: DiscordId;

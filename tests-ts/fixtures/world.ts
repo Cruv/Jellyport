@@ -1510,9 +1510,8 @@ export async function startWorld(options: WorldOptions = {}) {
     rest.api = door.url + '/api';
 
     const roleId = (role: PretendRole) => stand.ids[role];
-    // Without a space, or `structure.test.ts` takes the name of a role in an answer for a sentence.
     for (const [role, name] of Object.entries(PRETEND_ROLES))
-      facts.roleNames.set(roleId(role as PretendRole), name.replaceAll(' ', '_'));
+      facts.roleNames.set(roleId(role as PretendRole), name);
     const memberIds = new Map<string, string>();
     for (const member of servers.people.filter((one) => one.in_server)) {
       const id = stand.join(member.username, member.roles.map(roleId), {

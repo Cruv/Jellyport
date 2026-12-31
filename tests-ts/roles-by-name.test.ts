@@ -54,10 +54,10 @@ describe('what a screen is told', () => {
     });
   }
   const roles = (app: App) => app.world.discord.roles;
-  /** `Verified_Crewmember` and `Blackbeard_ToS`, in the order of the settings. */
+  /** `Verified Crewmember` and `Blackbeard ToS`, in the order of the settings. */
   const both = (app: App, [verified, tos]: readonly [boolean, boolean]) => [
-    { id: roles(app).verified, name: 'Verified_Crewmember', has: verified },
-    { id: roles(app).tos, name: 'Blackbeard_ToS', has: tos },
+    { id: roles(app).verified, name: 'Verified Crewmember', has: verified },
+    { id: roles(app).tos, name: 'Blackbeard ToS', has: tos },
   ];
 
   it('names every required role for everybody, and says who has it', async () => {
@@ -86,8 +86,8 @@ describe('what a screen is told', () => {
     // In no other order than that of the settings, whatever comes first in Discord.
     const [verified, tos] = await app.setup();
     expect([verified, tos]).toEqual([
-      { id: roles(app).verified, name: 'Verified_Crewmember' },
-      { id: roles(app).tos, name: 'Blackbeard_ToS' },
+      { id: roles(app).verified, name: 'Verified Crewmember' },
+      { id: roles(app).tos, name: 'Blackbeard ToS' },
     ]);
     app.records().change((change) => {
       const plans = change.setting('plans');
@@ -141,13 +141,13 @@ describe('what a screen is told', () => {
       await app.ask('POST /api/refresh');
       return (await app.setup())[0]!.name !== null;
     });
-    expect(unnamed(await app.setup())).toEqual(['Verified_Crewmember', 'Blackbeard_ToS']);
+    expect(unnamed(await app.setup())).toEqual(['Verified Crewmember', 'Blackbeard ToS']);
 
     // Renamed: seen with the next whole reading, and the page is told that something changed.
     app.world.discord.renameRole('tos', 'House rules');
     gateway.faults.incompleteRoster = true;
     await app.ask('POST /api/refresh');
-    expect(unnamed(await app.setup())).toEqual(['Verified_Crewmember', 'Blackbeard_ToS']);
+    expect(unnamed(await app.setup())).toEqual(['Verified Crewmember', 'Blackbeard ToS']);
     const { seen } = await app.state();
     gateway.faults.incompleteRoster = false;
     await app.until(async () => {
@@ -166,7 +166,7 @@ describe('what a screen is told', () => {
     expect(await services()).toMatchObject({
       services: { discord: { refusal: { code: 'role_missing' } } },
     });
-    expect(unnamed(await app.setup())).toEqual(['Verified_Crewmember', 'House rules']);
+    expect(unnamed(await app.setup())).toEqual(['Verified Crewmember', 'House rules']);
   }, 60_000);
 
   it('tells nobody who is not signed in', async () => {
@@ -188,7 +188,7 @@ describe('what a screen is told', () => {
     await app.roles('juniper', 'sloop', 'verified');
     const line = async (name: string) =>
       (await app.page(name)).history.find(({ code }) => code === 'plan_changed')?.facts;
-    expect(await line('juniper')).toMatchObject({ qualifies: false, missing: ['Blackbeard_ToS'] });
+    expect(await line('juniper')).toMatchObject({ qualifies: false, missing: ['Blackbeard ToS'] });
     // The line keeps the name of its time.
     app.world.discord.renameRole('tos', 'House rules');
     await app.roles('juniper', 'sloop');
@@ -197,7 +197,7 @@ describe('what a screen is told', () => {
     const { history } = await app.page('juniper');
     expect(
       history.flatMap((one) => (one.code === 'plan_changed' ? [one.facts.missing] : [])).at(-1),
-    ).toEqual(['Blackbeard_ToS']);
+    ).toEqual(['Blackbeard ToS']);
 
     const [account] = (await app.page('old_tide')).person.accounts;
     expect(account).toMatchObject({ is_on: true, off: null, off_since: null });

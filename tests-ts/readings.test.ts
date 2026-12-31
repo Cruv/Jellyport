@@ -653,7 +653,7 @@ describe('Discord: a change that was seen', () => {
       },
       cobalt: {
         code: 'plan_changed',
-        facts: { ...FACTS, qualifies: false, missing: ['Blackbeard_ToS'] },
+        facts: { ...FACTS, qualifies: false, missing: ['Blackbeard ToS'] },
       },
     });
     history();

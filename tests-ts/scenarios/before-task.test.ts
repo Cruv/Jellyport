@@ -1,7 +1,12 @@
-// The findings F1 to F16 of the first design review, each run against the whole app (task 3.4). F15
-// is about the build plan alone. See docs/rewrite/design/05-architecture-attack.md, and section 7 of
-// the design for the rule that closed each of them.
-import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+// The findings F1 to F16 of the first design review, each run against the whole app (task 3.4), but for
+// two. F15 is about the build plan alone. F11 asks what Jellyport's own copy is good for: that is seen
+// in the file and not from outside, so `own-copy.test.ts` shows it ("is whole, can be used with the
+// saved key", "can be read by nobody else"), and `routes-joined.test.ts` that the clock makes one. See
+// docs/rewrite/design/05-architecture-attack.md, and section 7 of the design for the rule that closed
+// each of them.
+import { spawn } from 'node:child_process';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -20,6 +25,7 @@ import {
 let s: Scenario;
 afterEach(async () => {
   await s.close();
+  delete process.env.JELLYPORT_SNAPSHOT_DIR;
 });
 const start = async (options: ScenarioOptions = {}) => {
   s = await startScenario(options);
@@ -51,9 +57,10 @@ describe('F1. A lost plan', () => {
     await s.switchOn('turn_off');
     s.roles('juniper');
     await s.pass(5);
-    await s.pass(9);
+    // One minute less than a quarter of an hour is not enough.
+    await s.pass(14);
     expect(s.wrote()).toEqual([]);
-    await s.pass(6);
+    await s.pass(2);
     expect(s.wrote()).toEqual(['jellyfin set_policy juniper', 'emby set_policy juniper']);
     expect(await s.asked('juniper')).toEqual([]);
   }, 30_000);
@@ -113,6 +120,32 @@ describe('F3. The pause', () => {
     for (const minutes of [5, 16]) await s.pass(minutes);
     expect(s.wrote()).toEqual([]);
     expect((await s.state()).needs.map(({ code }) => code)).not.toContain('lost_plan');
+  }, 30_000);
+
+  it('holds one more while a single one is still held, although two in a day are not many', async () => {
+    await start(withCrew(5));
+    await s.switchOn('turn_off');
+    const [left, ...back] = crew(4);
+    const other = 'crew_5';
+    for (const name of crew(4)) s.roles(name);
+    await s.pass(5);
+    await s.pass(16);
+    // The role bot was wrong about three of them, so only one is held now.
+    for (const name of back) s.roles(name, 'sloop');
+    await s.pass(5);
+    const held = () =>
+      s.t
+        .records()
+        .view()
+        .work.filter(({ state }) => state === 'held')
+        .map(({ person_id }) => person_id);
+    expect(held()).toEqual([s.t.person(left!).id]);
+    s.roles(other);
+    await s.pass(5);
+    await s.pass(16);
+    expect(s.wrote()).toEqual([]);
+    expect(held()).toEqual([s.t.person(left!).id, s.t.person(other).id]);
+    expect(s.isOn('jellyfin', other)).toBe(true);
   }, 30_000);
 });
 
@@ -264,8 +297,9 @@ describe('F9. A move', () => {
     expect(s.world.jellyfin.state.find('bramble')).toBeUndefined();
   }, 40_000);
 
-  it('has a file every night, asked for from the first start on', async () => {
+  it('has a file every night, made by the clock from the first start on', async () => {
     await start({ empty: true, helper: true });
+    s.world.files.makeEmby();
     await s.t.session();
     const { url, key, template_id } = s.world.jellyfin;
     await s.ask('POST /api/setup/connect', { url, key });
@@ -284,14 +318,32 @@ describe('F9. A move', () => {
       keep: 7,
     });
     expect(backups.status.jellyfin.next_run_at).not.toBeNull();
-    expect(backups.status.emby_history.next_run_at).not.toBeNull();
-  }, 30_000);
+    expect(backups.status.emby_history).toMatchObject({ last_good_at: null });
+    // Nobody asks for it by hand. At its time the clock does. The helper has to show that it is alive
+    // every few seconds, so the last seconds before the night are no part of the long jump.
+    const night = Date.parse(backups.status.emby_history.next_run_at!);
+    await s.pass((night - 10_000 - Date.now()) / MINUTE);
+    const status = async () => (await s.settings()).backups.status;
+    await s.t.until(async () => (await status()).helper, 12_000);
+    expect((await status()).emby_history.last_good_at).toBeNull();
+    s.later(Math.max(0, night - Date.now()));
+    await s.t.until(async () => (await status()).emby_history.last_good_at !== null, 20_000);
+    expect(s.answers.map(({ route }) => route)).not.toContain('POST /api/backups/run');
+  }, 40_000);
 });
 
-describe('F10. A nightly Jellyfin backup without the helper', () => {
+describe.each([
+  ['the shared folder', false],
+  ['the helper behind the shared folder', true],
+])('F10. A nightly Jellyfin backup without %s', (_part, folder) => {
   it('is made each night, counts as made, and holds up neither the next one nor the owner', async () => {
-    // The second night asks for the same as the first.
-    await start({ repeats: true });
+    await start({
+      // The second night asks for the same as the first.
+      repeats: true,
+      prepare: (_change, { folders }) => {
+        if (folder) process.env.JELLYPORT_SNAPSHOT_DIR = folders.snapshots;
+      },
+    });
     const made = () => s.world.writes.filter(({ call }) => call === 'make_backup').length;
     const status = async () => (await s.settings()).backups.status;
     for (const night of [1, 2, 3]) {
@@ -305,11 +357,44 @@ describe('F10. A nightly Jellyfin backup without the helper', () => {
       expect(jellyfin.last_read_at).toBeNull();
     }
     expect((await s.state()).needs.map(({ code }) => code)).not.toContain('backup_stuck');
-    expect(await status()).toMatchObject({ helper: false });
+    expect(await status()).toMatchObject({ helper: false, folder });
   }, 60_000);
 });
 
 describe('F12. A container that is killed during the first start', () => {
+  /** A first start on this folder in a process of its own, which is killed after this step of it. */
+  async function killedAfter(step: number, folder: string): Promise<void> {
+    const place = mkdtempSync(join(tmpdir(), 'jellyport-killed-'));
+    try {
+      const { href } = new URL('../../server/db/open.ts', import.meta.url);
+      writeFileSync(
+        join(place, 'start.mts'),
+        `import { writeSync } from 'node:fs';
+         import { openDataFolder } from ${JSON.stringify(href)};
+         await openDataFolder({ data_dir: process.argv[2]!, observe_only: false }, {
+           after: (step) => {
+             if (step !== ${step}) return;
+             writeSync(1, 'inside');
+             Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+           },
+         });`,
+      );
+      const child = spawn(
+        process.execPath,
+        ['--import', import.meta.resolve('tsx'), join(place, 'start.mts'), folder],
+        { stdio: ['ignore', 'pipe', 'inherit'] },
+      );
+      const gone = new Promise((resolve) => child.once('exit', resolve));
+      const inside = new Promise((resolve) => child.stdout.once('data', resolve));
+      const first = await Promise.race([inside, gone.then(() => null)]);
+      child.kill('SIGKILL');
+      await gone;
+      if (first === null) throw new Error('This start never came to that step.');
+    } finally {
+      rmSync(place, { recursive: true, force: true });
+    }
+  }
+
   it('still finds the old connections at the next one', async () => {
     await start({ empty: true });
     const { data } = s.world.folders;
@@ -317,14 +402,17 @@ describe('F12. A container that is killed during the first start', () => {
     for (const name of readdirSync(data)) rmSync(join(data, name), { recursive: true });
     materializeOldVolume('full', data);
     pointAt(s.world, data);
-    // What the first start had written until then: its key, and a database without its last step.
-    writeFileSync(join(data, 'jellyport-1.key'), Buffer.alloc(32, 7).toString('base64url'), {
-      mode: 0o600,
-    });
-    writeFileSync(join(data, 'jellyport-1.db.new'), 'half a database', { mode: 0o600 });
-    const old = readdirSync(data).filter((name) => !name.startsWith('jellyport-1'));
+    const old = readdirSync(data);
     const bytes = () => old.map((name) => readFileSync(join(data, name)).toString('base64'));
     const before = bytes();
+    const ours = () => readdirSync(data).filter((name) => !old.includes(name));
+    // Three times one after the other: with an empty database, while the old one is read, and with
+    // everything read and nothing saved. What is there never has the name of finished records.
+    for (const step of [2, 6, 8]) {
+      await killedAfter(step, data);
+      expect(ours()).toEqual(expect.arrayContaining(['jellyport-1.key', 'jellyport-1.db.new']));
+      expect(ours()).not.toContain('jellyport-1.db');
+    }
 
     await s.t.joined.start();
     s.t.forget();
@@ -343,6 +431,7 @@ describe('F12. A container that is killed during the first start', () => {
     });
     await s.t.until(async () => (await s.state()).services.emby.last_read_at !== null);
     expect(bytes()).toEqual(before);
+    expect(ours().filter((name) => /\.new|\.tmp-/.test(name))).toEqual([]);
   }, 40_000);
 });
 

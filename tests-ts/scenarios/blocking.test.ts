@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { PretendRole } from '../../server/demo.js';
 import type { DiscordId } from '../../server/http/answers.js';
-import { startScenario, uuid, type Scenario, type ScenarioOptions } from './scenario.js';
+import { HOUR, startScenario, uuid, type Scenario, type ScenarioOptions } from './scenario.js';
 
 let s: Scenario;
 afterEach(async () => {
@@ -19,6 +19,7 @@ const start = async (options: ScenarioOptions = {}) => {
 const made = () => s.world.writes.filter(({ call }) => call === 'make_account').length;
 
 describe('B1. A make without an answer, and then a restart', () => {
+  // A container that is killed has no time to write down that it does not know what came of it.
   it('ends with one account, whose login works and arrives', async () => {
     await start();
     const { data } = s.world.folders;
@@ -32,10 +33,14 @@ describe('B1. A make without an answer, and then a restart', () => {
       accounts,
     });
     await answer.met;
-    await s.t.joined.stop();
+    await s.kill();
     // Jellyfin made it, and nobody here knows yet. What only we know is in the files, unreadable.
     expect(s.world.jellyfin.state.find('pepper_moth')).toBeDefined();
-    expect(s.t.records().steps(body.id)[0]!.state).not.toBe('done');
+    expect(s.t.work(body.id).state).toBe('running');
+    expect(s.t.records().steps(body.id)[0]).toMatchObject({
+      action: 'make_account',
+      state: 'sent',
+    });
     const files = readdirSync(data)
       .filter((name) => name.startsWith('jellyport-1.db'))
       .map((name) => readFileSync(join(data, name)));
@@ -57,6 +62,9 @@ describe('B1. A make without an answer, and then a restart', () => {
   }, 30_000);
 });
 
+// This proves what comes of it, and not each lock: that no login is asked about, that none is sent
+// and the order of the steps hold the same door. Each has its own test: `people-questions`, the table
+// of `login_undelivered`, and `work-login`, "because its account has no template yet".
 describe('B2. An account whose template failed', () => {
   it('offers no login before it is set up, and "Try again" finishes the same account', async () => {
     // The permissions that failed are sent again by the second try.
@@ -101,6 +109,13 @@ describe('B2. An account whose template failed', () => {
   }, 30_000);
 });
 
+// These too prove what comes of it, and not each lock. Any one of these is enough by itself, and has a
+// test of its own: an occasion that was used, in automation (`automation-once`, "the three loops");
+// the same occasion, the request ID and the unique index in the records (`db-records`, "accepts a make
+// and a turn-off for one occasion, and neither twice" and "refuses a second piece of work for one
+// person, kind and occasion by itself"); what the owner is still asked about (`automation-day`,
+// "before the change makes it his while it is still asked about"); and an account that is missing still
+// counts as theirs (`automation`, the table with "on", "off" and "missing").
 describe('B3. Automatic work happens once for one change', () => {
   it('asks Jellyfin once for a make that fails, and then the owner', async () => {
     await start();
@@ -372,6 +387,22 @@ describe('B7. A stranger with the name of somebody else’s account', () => {
     expect(alone.body.results).toMatchObject([{ refusal: null }]);
     expect(s.wrote()).toEqual([]);
   }, 30_000);
+
+  it('is one for good who joined after the first complete reading, however long ago', async () => {
+    await start();
+    await s.pass(5 * 24 * 60);
+    // Both joined more than a day ago: one before the app read the server at all, and one after it.
+    for (const name of ['old_salt', 'late_salt']) s.world.emby.state.add({ name });
+    await s.member('old_salt');
+    s.world.discord.gateway.join('late_salt', [], {
+      joined_at: new Date(Date.now() - 3 * 24 * HOUR).toISOString(),
+    });
+    await s.pass(5);
+    const { same_name, guesses } = (await s.ask('GET /api/matches')).body;
+    expect(same_name.map(({ account }) => account.name)).toEqual(['old_salt']);
+    expect(guesses.map(({ account }) => account.name)).toEqual(['late_salt']);
+    expect(guesses[0]!.reasons).toContain('newcomer');
+  }, 30_000);
 });
 
 describe('B8. Readings that overlap, and accounts that changed', () => {
@@ -399,6 +430,35 @@ describe('B8. Readings that overlap, and accounts that changed', () => {
     expect(changes.map(({ facts }) => facts)).toEqual([
       { qualifies: true, was: 'sloop', plan: 'galleon' },
     ]);
+  }, 30_000);
+
+  it('saves nothing of a list that was asked for before the roles were changed', async () => {
+    await start();
+    const members = { service: 'discord', call: 'members', fault: { kind: 'hold' } } as const;
+    const older = s.world.inject(members);
+    const reading = s.ask('POST /api/refresh');
+    await older.met;
+    const newer = s.world.inject(members);
+    const { seen, required_role_ids, plans } = (await s.settings()).plans;
+    const saved = await s.ask('PUT /api/settings/plans', {
+      seen,
+      required_role_ids: required_role_ids.slice(0, 1),
+      plans,
+    });
+    expect(saved.status).toBe(200);
+    const before = s.t.records().view().readings.discord;
+    older.release();
+    // It is asked for again, and until that one is here nothing was read with these roles.
+    await newer.met;
+    expect(s.t.records().view().readings.discord).toEqual(before);
+    expect(await s.switch('make', true)).toMatchObject({
+      status: 409,
+      body: { code: 'no_baseline' },
+    });
+    newer.release();
+    await reading;
+    await s.t.until(async () => (await s.switch('make', true)).status === 200);
+    expect(s.wrote()).toEqual([]);
   }, 30_000);
 
   it('keeps a renamed account, and touches neither a missing one nor an administrator', async () => {

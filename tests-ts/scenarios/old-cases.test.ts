@@ -1,7 +1,7 @@
 // What the lists of old cases ask of the whole app and no other test shows whole (task 3.4). The
 // table with a test for each of their safety items is in the report of the task.
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import type { Route } from '../../server/http/answers.js';
+import { ROUTES, type Route } from '../../server/http/answers.js';
 import { startScenario, uuid, type Scenario } from './scenario.js';
 
 let s: Scenario;
@@ -40,6 +40,7 @@ it('no route takes a field too few, too many or of another type, or repeats or r
   const time = { hour: 3, minute: 0 };
   const { plans, required_role_ids } = (await s.settings()).plans;
   const RIGHT: Partial<Record<Route, Body>> = {
+    'POST /api/login': { name: 'admin', password: 'a-wrong-password' },
     'POST /api/people': { request_id: uuid(), name: 'aunt_iris' },
     'POST /api/people/:id/make-accounts': { ...work, accounts: [{ slot: 1, typed_name: null }] },
     'POST /api/people/:id/move': { ...work, pairs },
@@ -78,9 +79,21 @@ it('no route takes a field too few, too many or of another type, or repeats or r
     'PUT /api/settings/switches': { seen, switch: 'turn_off', on: true },
     'POST /api/settings/emby/disconnect': { seen },
     'POST /api/settings/emby/forget': { seen, server_id: s.world.emby.state.id },
+    'POST /api/settings/discord/look': { token: s.world.discord.token, server_id: null },
     'POST /api/backups/run': { file: 'jellyfin' },
     'POST /api/backups/release': { attempt: 'an-attempt' },
   };
+  // Every route that changes something is in this table, or has a reason here.
+  const others: readonly Route[] = [
+    // These have no body.
+    'POST /api/logout',
+    'POST /api/refresh',
+    // These are over once there is an owner. `auth` tries wrong bodies on them before that.
+    'POST /api/setup/connect',
+    'POST /api/setup/complete',
+  ];
+  const changing = ROUTES.filter((route) => !route.startsWith('GET '));
+  expect([...Object.keys(RIGHT), ...others].sort()).toEqual([...changing].sort());
   const saved = s.t.saved();
   const before = s.world.calls.length;
   let tried = 0;

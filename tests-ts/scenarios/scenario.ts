@@ -11,9 +11,21 @@
  *   expect(s.wrote()).toEqual([]);
  *   await s.close();
  */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  ftruncateSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { format } from 'node:util';
 import { vi } from 'vitest';
 import type { Work } from '../../server/contracts.js';
 import type {
@@ -64,6 +76,19 @@ function watchClocks() {
   };
 }
 
+/** What anything in this process writes with `console`, which no log that is handed in would see. */
+function listen() {
+  const said: string[] = [];
+  const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((how) => {
+    const real = console[how].bind(console);
+    return vi.spyOn(console, how).mockImplementation((...words: unknown[]) => {
+      said.push(format(...words));
+      real(...words);
+    });
+  });
+  return { said, forget: () => spies.forEach((spy) => spy.mockRestore()) };
+}
+
 /** The clock of every process that is started from here on. The guard stays the first thing in it. */
 function otherProcesses() {
   const folder = mkdtempSync(join(tmpdir(), 'jellyport-clock-'));
@@ -78,6 +103,8 @@ function otherProcesses() {
       shift += ms;
       writeFileSync(file, String(shift));
     },
+    /** Every line that the helper and the workers wrote, as `later.mjs` kept it. */
+    said: () => (existsSync(`${file}.said`) ? readFileSync(`${file}.said`, 'utf8') : ''),
     forget(): void {
       if (before === undefined) delete process.env.NODE_OPTIONS;
       else process.env.NODE_OPTIONS = before;
@@ -94,8 +121,10 @@ export interface ScenarioOptions extends RoutesOptions {
 export async function startScenario({ unanswered, ...options }: ScenarioOptions = {}) {
   const clock = watchClocks();
   const others = otherProcesses();
+  const spoken = listen();
   const forget = () => {
     clock.forget();
+    spoken.forget();
     others.forget();
   };
   const t = await startRoutes(options).catch((error: unknown) => {
@@ -105,9 +134,21 @@ export async function startScenario({ unanswered, ...options }: ScenarioOptions 
   const { world } = t;
   const { gateway } = world.discord;
   const answers: { readonly route: string; readonly status: number; readonly text: string }[] = [];
+  const sessions = new Set<string>();
+  /** The cookies and the request token of the owner, as they are at this moment. */
+  const noteSession = () => {
+    const { cookie, 'x-csrf-token': token } = t.mine();
+    for (const pair of cookie.split('; ')) {
+      const value = pair.slice(pair.indexOf('=') + 1);
+      for (const form of [value, decodeURIComponent(value)]) if (form) sessions.add(form);
+    }
+    if (token) sessions.add(token);
+  };
   const { ask } = t;
   t.ask = async (route, ...given) => {
+    noteSession();
     const answer = await ask(route, ...given);
+    noteSession();
     answers.push({ route, status: answer.status, text: answer.text });
     return answer;
   };
@@ -123,6 +164,10 @@ export async function startScenario({ unanswered, ...options }: ScenarioOptions 
     world,
     /** Everything the app ever answered. */
     answers,
+    /** Every cookie and request token that the owner ever had. */
+    sessions,
+    /** What was written with `console` here, and by the helper and all workers in any way. */
+    said: () => [...spoken.said, others.said()].filter(Boolean),
     // --- what the owner does ---
     ask: t.ask,
     async settings(): Promise<SettingsAnswer> {
@@ -292,14 +337,39 @@ export async function startScenario({ unanswered, ...options }: ScenarioOptions 
       t.forget();
       await t.signIn();
     },
-    /** Until this file is there and can be used, asked for whenever nothing else is being read. */
+    /**
+     * Ends the app as a killed container ends: whatever it saves while it stops is taken back, so the
+     * next start finds its records as they are at this moment.
+     */
+    async kill(): Promise<void> {
+      const { data } = world.folders;
+      const then = readdirSync(data)
+        .filter((name) => name.startsWith('jellyport-1.db'))
+        .map((name) => [join(data, name), readFileSync(join(data, name))] as const);
+      await t.joined.stop();
+      for (const [path, bytes] of then) {
+        // Into the same file, which `records` may have open, and never shorter in between.
+        const file = openSync(path, existsSync(path) ? 'r+' : 'w', 0o600);
+        writeSync(file, bytes, 0, bytes.length, 0);
+        ftruncateSync(file, bytes.length);
+        closeSync(file);
+      }
+    },
+    /**
+     * Until this file is there and can be used, asked for whenever nothing else is being read. A
+     * Jellyfin backup is read some time after it was made, and until then no second one is made.
+     */
     async file(which: NightlyFile, after = 0): Promise<void> {
+      const { last_made_at: before } = (await s.settings()).backups.status.jellyfin;
       await t.until(async () => {
         const { status } = (await s.settings()).backups;
-        const read =
-          which === 'jellyfin' ? status.jellyfin.last_read_at : status[which].last_good_at;
+        const { jellyfin } = status;
+        const read = which === 'jellyfin' ? jellyfin.last_read_at : status[which].last_good_at;
         if (Date.parse(read ?? '') > after) return true;
-        if (!status[which].running) await t.ask('POST /api/backups/run', { file: which });
+        const isMade =
+          which === 'jellyfin' && (jellyfin.last_made_at !== before || jellyfin.attempt !== null);
+        if (!status[which].running && !isMade)
+          await t.ask('POST /api/backups/run', { file: which });
         await pause(80);
         return false;
       }, 30_000);

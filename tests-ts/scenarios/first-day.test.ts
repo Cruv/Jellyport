@@ -76,6 +76,24 @@ function wrote(...expected: string[]): void {
   expect(s.wrote()).toEqual(expected);
   asked.push(...expected);
 }
+/** The marks of this account by title, only what is set, so that both servers can be compared. */
+const marksOf = (server: MediaServer, name: string) => {
+  const { titles } = s.world[server].state;
+  return Object.fromEntries(
+    [...s.world[server].state.get(name).marks]
+      .map(([id, { Played = false, IsFavorite = false }]) => {
+        const title = titles.find(({ Id }) => Id === id);
+        return [String(title?.Name), { Played, IsFavorite }] as const;
+      })
+      .filter(([, { Played, IsFavorite }]) => Played || IsFavorite)
+      .sort(([a], [b]) => (a < b ? -1 : 1)),
+  );
+};
+/** What Jellyfin and Emby allow this person, all of it. */
+const policies = (name: string) => ({
+  emby: { ...s.world.emby.state.get(name).policy },
+  jellyfin: { ...s.world.jellyfin.state.get(name).policy },
+});
 const madeAccount = (name: string) => [
   `jellyfin make_account ${name}`,
   `jellyfin set_policy ${name}`,
@@ -284,6 +302,7 @@ async function makesByItself(): Promise<void> {
 }
 
 async function turnsOffByItself(): Promise<void> {
+  const { emby, jellyfin } = policies('juniper');
   const { body } = await setSwitch('turn_off', true);
   expect(body.switches.turn_off.on_since).not.toBeNull();
   s.roles('juniper');
@@ -293,6 +312,11 @@ async function turnsOffByItself(): Promise<void> {
   wrote();
   await s.pass(16);
   wrote('jellyfin set_policy juniper', 'emby set_policy juniper');
+  // The switch, and nothing else that they may do.
+  expect(policies('juniper')).toEqual({
+    emby: { ...emby, IsDisabled: true },
+    jellyfin: { ...jellyfin, IsDisabled: true },
+  });
   for (const server of ['emby', 'jellyfin'] as const)
     expect(await account('juniper', server)).toMatchObject({ is_on: false, off: 'plan' });
   expect(await needs('juniper')).toEqual([]);
@@ -309,6 +333,7 @@ async function turnsOffByItself(): Promise<void> {
   for (const server of ['emby', 'jellyfin'] as const)
     expect(await account('juniper', server)).toMatchObject({ is_on: true });
   wrote('jellyfin set_policy juniper', 'emby set_policy juniper');
+  expect(policies('juniper')).toEqual({ emby, jellyfin });
 }
 
 /** Nothing else was written on the whole day, nothing twice, and no secret can be read. */
@@ -332,6 +357,7 @@ function endsTheDay(secrets: ReturnType<typeof watchSecrets>): void {
   expect(secrets.columns()).toEqual([]);
   expect(secrets.files()).toEqual([]);
   expect(secrets.log()).toEqual([]);
+  expect(secrets.shared()).toEqual([]);
   expect(secrets.answers()).toEqual([]);
   expect(s.t.log).toEqual([]);
 }
@@ -364,23 +390,22 @@ describe('the first day', () => {
     const move = await tap('POST /api/people/:id/move', 'bramble', { pairs: [{ emby, jellyfin }] });
     expect(move.state).toBe('done');
     expect(s.logins('bramble')).toEqual(['bramble']);
+    /** What is marked on Emby, of the titles that Jellyfin has once, exactly as it is marked. */
     const history = () => {
       const there = s.world.jellyfin.state.titles.map(({ Name }) => Name);
-      const once = (title: string) => there.filter((name) => name === title).length === 1;
-      return s.watched('emby', 'bramble').filter(once);
+      const once = ([title]: [string, object]) =>
+        there.filter((name) => name === title).length === 1;
+      return Object.fromEntries(Object.entries(marksOf('emby', 'bramble')).filter(once));
     };
-    expect(history().length).toBeGreaterThan(6);
-    expect(s.watched('jellyfin', 'bramble')).toEqual(history());
-    const steps = s.wrote();
-    const marks = (list: readonly string[]) =>
-      list.filter((write) => write === 'jellyfin set_marks bramble').length;
-    expect(steps.filter((write) => write !== 'jellyfin set_marks bramble')).toEqual([
+    const titles = Object.keys(history());
+    expect(titles.length).toBeGreaterThan(6);
+    expect(marksOf('jellyfin', 'bramble')).toEqual(history());
+    // One write for each of these titles, and no more.
+    wrote(
       ...madeAccount('bramble'),
+      ...titles.map(() => 'jellyfin set_marks bramble'),
       'discord send_message bramble',
-    ]);
-    // One write for each title that is on both servers, and no more.
-    expect(marks(steps)).toBeGreaterThanOrEqual(history().length);
-    asked.push(...steps);
+    );
 
     // Then Emby ends for them, after the last copy that the next night's file allows.
     await offered('bramble', 'end_emby');
@@ -395,7 +420,7 @@ describe('the first day', () => {
     );
     expect(await needs('bramble')).toEqual([]);
     expect(codes((await page('bramble')).next)).toEqual([]);
-    expect(s.watched('jellyfin', 'bramble')).toEqual(history());
+    expect(marksOf('jellyfin', 'bramble')).toEqual(history());
     wrote('emby set_policy bramble', 'discord send_message bramble');
 
     await givesFreeAccess();

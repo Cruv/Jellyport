@@ -1445,7 +1445,7 @@ describe('"Check" looks anew', () => {
     const id = turnOff('shut_door', ...(another ? [a, b] : [a]));
     await work.settle();
     says.check.clear();
-    // The app has looked once by itself, and looks again only minutes later.
+    // The app has looked once by itself, and looks again only after a while.
     expect(work.work(id).state).toBe('checking');
     scripted.looked.length = 0;
     return { ...scripted, id };
@@ -1648,6 +1648,181 @@ describe('"Check" looks anew', () => {
     expect(looked).toHaveLength(2);
     expect(sent).toEqual(['Aunt Rosalind', 'blank_page']);
     expect(work.work(id).state).toBe('done');
+  });
+
+  it('as soon as another step is through that goes on after the look before it', async () => {
+    const { says, looked, sent, id } = await lost(true);
+    const { begun, end } = hold({ says });
+    const own = work.later(6 * MINUTE);
+    await begun;
+    says.settle.set('Aunt Rosalind', OFF);
+    const tap = work.engine.check(id);
+    end();
+    // The tap does not wait for the other step.
+    expect(await tap).toMatchObject({ ok: true, value: { state: 'running' } });
+    expect(looked).toHaveLength(1);
+    await own;
+    // The clock was not moved since the tap.
+    expect(looked).toEqual(['Aunt Rosalind', 'Aunt Rosalind']);
+    expect(work.work(id).state).toBe('done');
+    expect(sent).toEqual(['Aunt Rosalind', 'blank_page']);
+  });
+
+  it('and the app does so soon when what the tap has found could not be saved', async () => {
+    const { says, looked, id } = await lost();
+    await work.later(40 * MINUTE);
+    looked.length = 0;
+    // The app has just looked, and by itself it would do so again in five minutes.
+    says.settle.set('Aunt Rosalind', OFF);
+    says.during_look = () => void work.failing.add('change');
+    expect(await work.engine.check(id)).toMatchObject({ ok: true, value: { state: 'checking' } });
+    says.during_look = null;
+    work.failing.clear();
+    await work.later(MINUTE);
+    expect(looked).toHaveLength(2);
+    expect(work.work(id).state).toBe('done');
+  });
+
+  it('not when the app is closing already', async () => {
+    const { looked, id } = await lost();
+    await work.engine.close();
+    expect(await work.engine.check(id)).toEqual({ ok: false, refusal: CHANGED });
+    expect(looked).toEqual([]);
+  });
+
+  it('and says "changed" to everybody when the app begins to close during the look of a tap', async () => {
+    const { says, looked, id, own, end } = await looking();
+    const taps = [work.engine.check(id), work.engine.check(id)];
+    const next = hold({ says });
+    end();
+    await next.begun;
+    taps.push(work.engine.check(id));
+    const closed = work.engine.close();
+    // By now they may be closed.
+    work.failing.add('work');
+    next.end();
+    for (const tap of taps) expect(await tap).toEqual({ ok: false, refusal: CHANGED });
+    await Promise.all([closed, own]);
+    work.failing.clear();
+    expect(looked).toHaveLength(2);
+    expect(work.log).toEqual([`unexpected work/turn_off ${id} Error`]);
+  });
+
+  describe('and answers within a minute', () => {
+    afterEach(async () => {
+      // A test that failed can leave a look under way, for which closing would wait.
+      if (vi.isFakeTimers()) await pass(4 * MINUTE);
+      vi.useRealTimers();
+    });
+    const SECOND = 1_000;
+    const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+
+    /** Each request without a result takes this long at a silent server, and a look has just begun. */
+    async function silent(unknown: 1 | 2, each = 30 * SECOND) {
+      const lost_one = await lost(unknown === 2);
+      const { says, looked, id } = lost_one;
+      if (unknown === 2) {
+        says.send.set('blank_page', { throws: true });
+        await work.later(6 * MINUTE);
+      }
+      expect(work.steps(id)).toEqual(Array(unknown).fill(NOT_KNOWN[0]));
+      looked.length = 0;
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      says.during_look = () => new Promise((resolve) => setTimeout(resolve, each));
+      const own = work.later(6 * MINUTE);
+      await pass(0);
+      expect(looked).toHaveLength(1);
+      const repaired = () => {
+        for (const name of ['Aunt Rosalind', 'blank_page']) says.settle.set(name, OFF);
+      };
+      return { ...lost_one, own, repaired };
+    }
+    /** What this tap is answered, as soon as it is. */
+    function tapped(id: WorkId) {
+      const tap: { answer: unknown } = { answer: null };
+      void work.engine.check(id).then((answer) => (tap.answer = answer));
+      return tap;
+    }
+
+    it.each([1, 2] as const)('while the look goes on, with %i not known', async (unknown) => {
+      const { looked, sent, id, own, repaired } = await silent(unknown);
+      const tap = tapped(id);
+      // Right before the look that begins after the tap.
+      await pass(unknown * 30 * SECOND - 1);
+      repaired();
+      await pass((2 - unknown) * 30 * SECOND);
+      expect(tap.answer).toBeNull();
+      await pass(1);
+      expect(tap.answer).toMatchObject({ ok: true, value: { id, state: 'checking' } });
+      // What it finds is saved all the same.
+      await pass(unknown * 30 * SECOND);
+      await own;
+      expect(looked).toHaveLength(2 * unknown);
+      expect(work.steps(id)).toEqual(Array(unknown).fill(KNOWN[0]));
+      expect(work.work(id).state).toBe('done');
+      expect(sent).toHaveLength(unknown);
+      await work.engine.close();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('also a tap after one that was answered so, and it gets a look of its own', async () => {
+      const { looked, sent, id, own, repaired } = await silent(2);
+      const first = tapped(id);
+      await pass(61 * SECOND);
+      expect(first.answer).not.toBeNull();
+      const second = tapped(id);
+      repaired();
+      await pass(58 * SECOND);
+      expect([looked.length, second.answer]).toEqual([4, null]);
+      await pass(2 * SECOND);
+      expect(second.answer).toMatchObject({ ok: true, value: { id } });
+      await pass(60 * SECOND);
+      await own;
+      expect(work.work(id).state).toBe('done');
+      expect(sent).toHaveLength(2);
+    });
+
+    it('also while the app closes, which ends then as always', async () => {
+      const { looked, id, own } = await silent(1, 100 * SECOND);
+      const tap = tapped(id);
+      await pass(10 * SECOND);
+      let ended = false;
+      const closed = work.engine.close().then(() => (ended = true));
+      // By now they may be closed.
+      work.failing.add('work');
+      await pass(50 * SECOND);
+      expect([tap.answer, ended]).toEqual([{ ok: false, refusal: CHANGED }, false]);
+      await pass(40 * SECOND);
+      await Promise.all([closed, own]);
+      work.failing.clear();
+      expect(looked).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('and leaves no time running when the app closes before that', async () => {
+      const { id, own } = await silent(2);
+      const taps = [tapped(id), tapped(id)];
+      await pass(10 * SECOND);
+      const closed = work.engine.close();
+      await pass(20 * SECOND);
+      await closed;
+      expect(vi.getTimerCount()).toBe(0);
+      await own;
+      for (const { answer } of taps) expect(answer).toEqual({ ok: false, refusal: CHANGED });
+    });
+
+    it('also when the work cannot be read then, or when the look has ended', async () => {
+      const { id, own } = await silent(1, 100 * SECOND);
+      const tap = tapped(id);
+      work.failing.add('work');
+      await pass(60 * SECOND);
+      expect(tap.answer).toEqual({ ok: false, refusal: refuse('unexpected') });
+      // The look ends, and what this tap finds then fails too. Nobody waits for that any more.
+      await pass(40 * SECOND);
+      await own;
+      work.failing.clear();
+      expect(work.log.filter((line) => line.startsWith('unexpected work/check'))).toHaveLength(2);
+    });
   });
 });
 

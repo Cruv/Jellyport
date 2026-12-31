@@ -332,7 +332,7 @@ export interface Engine {
   readonly run: RunWork;
   /**
    * "Check": reads now what came of a step that is not known. Resolves when it has read, in a look
-   * that began after this call.
+   * that began after this call, and after `CHECK_ANSWERS_WITHIN_MS` at the latest.
    */
   check(id: WorkId): Promise<Answer>;
   /** "Try again": the same work goes on from its first step that is not done. */
@@ -354,6 +354,12 @@ const READ_AGAIN_MS = 30_000;
 /** An unknown result is read again after about as long as it has been open, within these. */
 const CHECK_AFTER_MS = 5_000;
 const CHECK_AT_LEAST_EVERY_MS = 5 * 60_000;
+/**
+ * "Check" is answered by then, with the work as it stands, and the look goes on. It can wait for two
+ * looks, and a silent server takes 30 s of each for every step that is not known. This stays below
+ * `IDLE_MS` in `server/main.ts`, after which the app cuts the connection and the owner gets no answer.
+ */
+export const CHECK_ANSWERS_WITHIN_MS = 60_000;
 /** So often a check starts again because our own records changed during it. */
 const LOOKS = 5;
 
@@ -1016,11 +1022,15 @@ class WorkEngine implements Engine {
   }
 
   async check(id: WorkId): Promise<Answer> {
-    try {
-      return await this.readNow(id);
-    } catch (error) {
-      return this.noAnswer('check', error, id);
-    }
+    const failed = (error: unknown) => this.noAnswer('check', error, id);
+    let limit: NodeJS.Timeout | undefined;
+    const late = new Promise<void>((resolve) => {
+      limit = setTimeout(resolve, CHECK_ANSWERS_WITHIN_MS);
+    }).then(() => this.asItStands(id));
+    // Each ends in an answer, also the one that comes second and that nobody waits for any more.
+    const answer = await Promise.race([this.readNow(id).catch(failed), late.catch(failed)]);
+    clearTimeout(limit);
+    return answer;
   }
   /** A tap is answered by a look that began after it, so that one after a repair sees the repair. */
   private async readNow(id: WorkId): Promise<Answer> {
@@ -1035,13 +1045,20 @@ class WorkEngine implements Engine {
       // Asked first: once the app is closing the records may be closed too.
       if (this.closed) return this.changed();
       const now = this.find(id);
+      // Another step of it goes on, by that look or by "Try again". This tap waits for no step, but
+      // the app then looks as soon as that one is through, and not when the old look had said.
+      if (now.ok && (now.value.state === 'waiting' || now.value.state === 'running'))
+        this.read_after.delete(id);
       // That look has settled it. DECISION: or the owner has left it since this tap. That is his last
       // word, and a look could open the work again.
       if (!now.ok || now.value.state !== state || !this.canLook(now.value)) return now;
     }
     // Whoever waited here first begins the next look, and the others share it: it is new to them too.
     await (this.flying.get(id)?.done ?? this.lookNow(found.value));
-    return this.find(id);
+    return this.asItStands(id);
+  }
+  private asItStands(id: WorkId): Answer {
+    return this.closed ? this.changed() : this.find(id);
   }
 
   /** Whether a look can still tell anything about this work. */

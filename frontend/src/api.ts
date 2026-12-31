@@ -82,8 +82,8 @@ export function createApi(session: Session, changed: () => void) {
    * and free access again, the third is no double tap: joined to the first, it would be called done
    * and the plan would stay. `seen` does not tell them apart, because it is the old one again once the
    * facts are. The cost: a tap that hangs, another change and the first tap again are two requests.
-   * Questions do not count, and neither do `refresh` and `lookInDiscord`, which only look: they are
-   * never joined, because what was put right since the first began is only in the next.
+   * Questions do not count, and neither do `refresh`, `lookInDiscord` and `checkWork`, which only
+   * look: they are never joined, because what was put right since the first began is only in the next.
    */
   function oneAtATime<T>() {
     interface UnderWay {
@@ -191,7 +191,9 @@ export function createApi(session: Session, changed: () => void) {
     loginReceived: onPerson('POST /api/people/:id/login/received'),
 
     // Work, and several people at once.
-    checkWork: onWork('POST /api/work/:id/check'),
+    /** Never joined, like `refresh`: a server that was repaired since is only seen by the next look. */
+    checkWork: (id: WorkId, sent: RouteBodies['POST /api/work/:id/check']) =>
+      change('POST /api/work/:id/check', id, JSON.stringify(sent), session.life()),
     tryAgain: onWork('POST /api/work/:id/again'),
     stopWork: onWork('POST /api/work/:id/stop'),
     group: tapAlone('POST /api/group'),

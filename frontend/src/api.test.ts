@@ -403,7 +403,7 @@ describe('a change that creates no work', () => {
 });
 
 it('joins a double tap on every route that changes something', () => {
-  // `refresh` and `lookInDiscord` only look, and have tests of their own.
+  // `refresh`, `lookInDiscord` and `checkWork` only look, and have tests of their own.
   const others = [
     'session',
     'login',
@@ -413,6 +413,7 @@ it('joins a double tap on every route that changes something', () => {
     'setupComplete',
     'refresh',
     'lookInDiscord',
+    'checkWork',
   ];
   const changes = Object.entries(EACH).flatMap(([name, send]) => {
     const before = server.calls.length;
@@ -428,6 +429,7 @@ it('joins a double tap on every route that changes something', () => {
     'POST /api/logout',
     'POST /api/refresh',
     'POST /api/settings/discord/look',
+    'POST /api/work/:id/check',
   ];
   expect(changes.sort()).toEqual(
     ROUTES.filter(
@@ -450,6 +452,18 @@ it('looks in Discord anew each time, also while a look is under way', () => {
   const look = () => api.lookInDiscord({ token: key, server_id: '10000' as DiscordId });
   expect(look()).not.toBe(look());
   expect(server.to('POST /api/settings/discord/look')).toHaveLength(2);
+});
+
+it('checks work anew each time, also while a check is under way', async () => {
+  // A server that was repaired since the first began is only seen by the next look.
+  const taps = [EACH.checkWork(), EACH.checkWork()];
+  const calls = server.to('POST /api/work/:id/check');
+  expect(calls).toHaveLength(2);
+  const answers = [refusal('busy', { work_id: 1 }), refusal('busy', { work_id: 2 })];
+  calls.forEach((call, nth) => call.answer(answers[nth], 409));
+  expect(await Promise.all(taps)).toEqual(
+    answers.map((each) => ({ how: 'refused', refusal: each })),
+  );
 });
 
 it('reads an empty field for a key as "keep the saved one"', () => {

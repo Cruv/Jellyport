@@ -3,6 +3,8 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import { MINUTE, startRoutes, uuid, type Routes } from './fixtures/routes.js';
 import type { Injected } from './fixtures/world.js';
 import type { Need, NewAccount, WorkId } from '../server/http/answers.js';
+import { IDLE_MS } from '../server/main.js';
+import { CHECK_ANSWERS_WITHIN_MS } from '../server/work/engine.js';
 
 let t: Routes;
 beforeEach(async () => {
@@ -75,6 +77,11 @@ it('checks an answer that never came, without sending it again', async () => {
         ...about('pepper_moth', id, route === 'again' ? { names: null } : {}),
       ),
     ).toMatchObject({ status: 409, code: 'changed' });
+});
+
+it('answers a check before the app cuts a connection that is silent', () => {
+  // The route itself needs some of the time: it asks who is signed in, and reads the page.
+  expect(IDLE_MS - CHECK_ANSWERS_WITHIN_MS).toBeGreaterThanOrEqual(10_000);
 });
 
 it('takes another name, for the slots that were refused and no other', async () => {

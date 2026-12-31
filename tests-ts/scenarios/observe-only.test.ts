@@ -9,7 +9,8 @@
 // `media-gate-observe`, `nightly-files`, `discord` and `db-records`.
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  cpSync,
+  constants,
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -186,7 +187,9 @@ it('changes nothing outside, whatever waits, and writes only its own records', a
   // The files of the old app lie beside ours, as after a swap.
   const old = mkdtempSync(join(tmpdir(), 'jellyport-old-'));
   materializeOldVolume('full', old);
-  cpSync(old, data, { recursive: true, errorOnExist: true, force: false });
+  // File by file, and none may be there already. Since Node 24 `cpSync` refuses a folder that exists.
+  for (const name of readdirSync(old))
+    copyFileSync(join(old, name), join(data, name), constants.COPYFILE_EXCL);
   rmSync(old, { recursive: true });
   const files = filesOf(data);
   const { snapshots } = world.folders;

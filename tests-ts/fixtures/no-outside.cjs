@@ -221,6 +221,20 @@ if (!globalThis[KEY]) {
     }
     return send.apply(this, args);
   };
+  // Since Node 24 a datagram socket no longer asks `dns.lookup` about an address of its own family,
+  // so an address is refused here, as `connect` of a stream socket is, before the socket has a peer.
+  const connectDatagram = dgram.Socket.prototype.connect;
+  dgram.Socket.prototype.connect = function (port, address, callback) {
+    if (typeof address === 'string' && net.isIP(address) && !isLocal(address)) {
+      note('connect', address);
+      process.nextTick(() => {
+        if (typeof callback === 'function') callback(notFound(address));
+        else this.emit('error', notFound(address));
+      });
+      return;
+    }
+    return connectDatagram.apply(this, arguments);
+  };
   const datagramArguments = ([type, ...rest]) => [withCheckedLookup('send', type), ...rest];
   const createSocket = dgram.createSocket;
   dgram.createSocket = (...args) => createSocket(...datagramArguments(args));

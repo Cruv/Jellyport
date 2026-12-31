@@ -108,11 +108,33 @@ describe('a name or an address that is not this machine', () => {
     expect(tried()).toEqual([`send ${ADDRESS}`]);
     await unknown(send(NAME));
     expect(tried()).toEqual([`lookup ${NAME}`]);
+  });
+
+  // Node 24 does not look up an address of the socket's own family, so this is refused at `connect`.
+  it('gets no datagram socket connected to it', async () => {
     const socket = dgram.createSocket('udp4');
     socket.connect(9, ADDRESS);
     expect(await failure(socket)).toBe('ENOTFOUND');
     socket.close();
-    expect(tried()).toEqual([`lookup ${ADDRESS}`]);
+    expect(tried()).toEqual([`connect ${ADDRESS}`]);
+    const told = dgram.createSocket('udp4');
+    const error = await new Promise<NodeJS.ErrnoException>((resolve) =>
+      told.connect(9, ADDRESS, resolve as () => void),
+    );
+    expect(error.code).toBe('ENOTFOUND');
+    told.close();
+    expect(tried()).toEqual([`connect ${ADDRESS}`]);
+    const named = dgram.createSocket('udp4');
+    named.connect(9, NAME);
+    expect(await failure(named)).toBe('ENOTFOUND');
+    named.close();
+    expect(tried()).toEqual([`lookup ${NAME}`]);
+    const here = dgram.createSocket('udp4');
+    await new Promise<void>((resolve, reject) =>
+      here.connect(9, '127.0.0.1', (failed?: Error) => (failed ? reject(failed) : resolve())),
+    );
+    here.close();
+    expect(tried()).toEqual([]);
   });
 });
 

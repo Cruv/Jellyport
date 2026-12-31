@@ -11,6 +11,7 @@ import { parseArgs } from 'node:util';
 import type { Records, RecordsChange } from './contracts.js';
 import { dataFiles } from './db/files.js';
 import { openRecords } from './db/index.js';
+import { refuseDemoData } from './demo.js';
 import type { PlainText } from './http/answers.js';
 import { JellyfinAuthError, normalizeJellyfinUrl } from './jellyfin-auth.js';
 import { refuse } from './refuse.js';
@@ -235,7 +236,13 @@ try {
       'The secret.key of the earlier version is missing, so its connections could not be read. Restore secret.key from the same backup as jellyport.db and try again. Nothing was changed.',
     );
   // It creates no work, so it is given the stricter answer.
-  records = await openRecords({ data_dir, observe_only: true });
+  records = await openRecords({
+    data_dir,
+    observe_only: true,
+    once_held: () => {
+      refuseDemoData(data_dir);
+    },
+  });
   // This run made the database, so there is nothing to reset or to forget. The new key is never
   // named: if it was there before, it can be the only one that opens the nightly copies (I).
   if (first && nothingCarried(records))

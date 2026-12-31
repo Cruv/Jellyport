@@ -356,7 +356,9 @@ export async function startRoutes(options: RoutesOptions = {}) {
       return beside;
     },
     async open(): Promise<void> {
-      beside ??= await openRecords({ data_dir: world.folders.data, observe_only: false });
+      // The app holds the lock of the folder. This is no second app, so it opens them without.
+      const { openBeside } = await import('./db-lock.js');
+      beside ??= openBeside(world.folders.data);
     },
     person(name: string): Person {
       const found = self

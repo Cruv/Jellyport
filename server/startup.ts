@@ -29,6 +29,8 @@ const startFailures: Readonly<Record<StartFailureCode, string>> = {
     'JELLYPORT_DEMO, JELLYPORT_OBSERVE_ONLY and JELLYPORT_SECURE_COOKIE must be true or false. One of them has another value, so Jellyport did not start.',
   already_running:
     'Another Jellyport is already using this data directory. Only one can use it at a time. Stop the other one, or wait until it has stopped, and start again. Nothing was changed.',
+  lock_unusable:
+    'jellyport-1.lock in the data directory is not the empty file that Jellyport keeps there. Stop every Jellyport that uses this directory, move jellyport-1.lock out of it (Jellyport keeps nothing in that file) and start again. Nothing was changed.',
   data_dir_missing:
     'JELLYPORT_DATA_DIR is not set. Set it to the directory that holds the Jellyport database.',
   allowed_hosts_invalid:
@@ -50,7 +52,7 @@ export function startupFailureDetail(error: unknown): string {
     case 'EPERM':
       if (namesOldFile(error))
         return 'Permission denied. The files of the earlier version, secret.key and jellyport.db, must be readable for the configured container user and group. They are only read, never changed.';
-      return 'Permission denied. Make the mounted data directory and its existing jellyport-1.db, journal files and jellyport-1.key owned by the configured container user and group.';
+      return 'Permission denied. Make the mounted data directory and its existing jellyport-1.db, journal files, jellyport-1.key and jellyport-1.lock owned by the configured container user and group.';
     case 'EROFS':
       return 'The data volume is read-only. Mount the Jellyport data directory with write access.';
     case 'ENOSPC':

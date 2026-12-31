@@ -1,80 +1,63 @@
+/**
+ * Proves that a fresh start, which is no demo, waits for its owner and lets nobody else in:
+ * `node scripts/smoke-setup.mjs <address> [--secure-cookie]`. It pairs nothing and asks for no
+ * media server: the one address it sends is refused before anybody is asked.
+ */
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
+import {
+  browser,
+  checkCookie,
+  checkPage,
+  checkSignedOut,
+  fits,
+  isMain,
+  localAddress,
+  untilHealthy,
+} from './smoke.mjs';
 
-const base = new URL(process.argv[2] ?? 'http://127.0.0.1:8000');
-const secureCookie = process.argv.includes('--secure-cookie');
-assert(['localhost', '127.0.0.1', '[::1]'].includes(base.hostname));
-let response;
-for (let attempt = 0; attempt < 150; attempt++) {
-  try {
-    response = await fetch(new URL('/api/session', base), { signal: AbortSignal.timeout(1000) });
-    if (response.ok) break;
-  } catch {
-    /* Wait for the owned, fresh container. */
-  }
-  await delay(200);
-}
-assert(response?.ok, 'Fresh server did not start without an admin password environment variable.');
-const session = await response.json();
-assert.equal(session.demo, false);
-assert.equal(session.authenticated, false);
-assert.equal(session.setup_required, true);
-assert.equal(session.setup_connected, false);
-assert.equal(session.secure_cookie, secureCookie);
-const setCookies = response.headers.getSetCookie();
-const expectedCookie = secureCookie ? 'jellyport_setup_session' : 'jellyport_session';
-const sessionCookie = setCookies.find((value) => value.startsWith(`${expectedCookie}=`));
-assert(sessionCookie, 'Fresh setup must issue the cookie accepted by its wizard.');
-assert.match(sessionCookie, /;\s*HttpOnly(?:;|$)/i);
-assert.match(sessionCookie, /;\s*SameSite=Strict(?:;|$)/i);
-assert(!/;\s*Secure(?:;|$)/i.test(sessionCookie), 'Local setup must work over LAN HTTP.');
-assert.match(sessionCookie, secureCookie ? /;\s*Path=\/api(?:;|$)/i : /;\s*Path=\/(?:;|$)/i);
-assert(!/;\s*Domain=/i.test(sessionCookie), 'Setup cookies must remain host-only.');
-if (secureCookie) {
-  assert(
-    !setCookies.some((value) => value.startsWith('jellyport_session=')),
-    'Local setup must not downgrade the normal administrator cookie.',
+async function smokeSetup(base, secure_cookie) {
+  await untilHealthy(base);
+  await checkPage(base);
+  await checkSignedOut(base);
+
+  const { send, ask, withoutToken } = browser(base);
+  const { status, cookies, body: session } = await send('GET', '/api/session');
+  assert.equal(status, 200);
+  const { token, ...rest } = session;
+  assert.equal(typeof token, 'string');
+  // Nobody is signed in, so nothing is said about the build either.
+  const nobody = { signed_in: false, demo: false, setup: 'needed', carried: null };
+  const names = Object.keys({ ...nobody, build_revision: null }).join(', ');
+  const told = `What a visitor is told is not as it must be: ${names}.`;
+  fits(rest, { ...nobody, build_revision: null }, told);
+
+  // Until Jellyfin is paired the owner may come over plain HTTP from the same network. With secure
+  // cookies on, that needs a cookie of its own, for the interface alone.
+  checkCookie(
+    cookies,
+    secure_cookie ? 'jellyport_setup_session' : 'jellyport_session',
+    secure_cookie ? { secure: false, path: '/api' } : { secure: false, path: '/' },
+  );
+  assert.equal(cookies.length, 1, 'The cookie of a signed-in owner must not be set yet.');
+  const again = await ask('GET', '/api/session');
+  assert(again.token === token, 'A browser must keep its session through the setup.');
+  await ask('GET', '/api/setup');
+
+  const demo = await send('POST', '/api/login', { name: 'admin', password: 'demo-jellyport' });
+  assert.equal(demo.status, 403, 'The demo sign-in must not work here.');
+  const { signed_in } = await ask('GET', '/api/session');
+  fits(signed_in, false, 'signed_in must still be false after the demo sign-in.');
+
+  withoutToken();
+  const connection = { url: 'http://127.0.0.1:9', key: 'invented-key' };
+  const connect = await send('POST', '/api/setup/connect', connection);
+  assert.equal(connect.status, 403, 'Pairing needs the token of the session.');
+
+  const cookie = secure_cookie ? 'a cookie of its own beside secure cookies' : 'the usual cookie';
+  console.log(
+    `Setup smoke passed: the page and its policy, a session for every route, ${cookie}, the token for pairing, and no demo sign-in.`,
   );
 }
-const cookie = sessionCookie.split(';')[0];
-const resumed = await fetch(new URL('/api/session', base), { headers: { Cookie: cookie } });
-assert.equal(resumed.status, 200);
-assert.equal(
-  (await resumed.json()).csrf_token,
-  session.csrf_token,
-  'A browser must be able to retain its local wizard session.',
-);
-assert(!Object.hasOwn(session, 'setup_protection'), 'Setup must use Jellyfin directly.');
-assert(
-  !Object.hasOwn(session, 'setup_code'),
-  'Direct Jellyfin setup must not require a local bootstrap code.',
-);
-assert.equal((await fetch(new URL('/api/settings', base))).status, 401);
-assert.equal((await fetch(new URL('/api/account-roles', base))).status, 401);
-assert.equal((await fetch(new URL('/api/discord/members?query=alex', base))).status, 401);
-const setupWithoutCsrf = await fetch(new URL('/api/setup/connect', base), {
-  method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({
-    jellyfin_url: 'http://jellyfin:8096',
-    api_key: 'fixture-pre-created-api-key',
-  }),
-});
-assert.equal(setupWithoutCsrf.status, 403, 'Direct Jellyfin setup must retain CSRF protection.');
-const login = await fetch(new URL('/api/login', base), {
-  method: 'POST',
-  headers: {
-    Cookie: cookie,
-    'X-CSRF-Token': session.csrf_token,
-    'Content-Type': 'application/json',
-  },
-  body: JSON.stringify({ username: 'admin', password: 'demo-jellyport' }),
-});
-assert.equal(
-  login.status,
-  403,
-  'Fresh production instances must require setup, without demo login.',
-);
-console.log(
-  `Fresh-container smoke passed: manual Jellyfin API-key setup, ${secureCookie ? 'separate local setup cookie with secure administrator cookies enabled' : 'ordinary HTTP cookie'}, no local password or code, CSRF protection, and no demo sign-in.`,
-);
+
+if (isMain(import.meta.url))
+  await smokeSetup(localAddress(process.argv[2]), process.argv.includes('--secure-cookie'));

@@ -939,6 +939,15 @@ export interface Records extends RecordsRead {
 export type OpenRecords = (options: {
   readonly data_dir: PlainText;
   readonly observe_only: boolean;
+  /**
+   * Called once, when the folder is held for this process alone and before anything else in it is
+   * read, written or removed. What it throws ends the opening, and the folder is free again. Here
+   * `server/main.ts` decides whether the folder is a demo's (7, "One process per data folder"): done
+   * before the folder is held, a demo and a real first start at the same moment could both pass.
+   * It answers at once: `undefined` and not `void`, so that an `async` function, whose refusal would
+   * come after the records are open, is no value of it.
+   */
+  readonly once_held?: () => undefined;
 }) => Promise<Records>;
 
 // =============================================================================================
@@ -1674,6 +1683,8 @@ export interface CreateAppOptions {
   readonly secureCookie?: boolean;
   readonly allowedHosts?: string[];
   readonly staticDir?: string;
+  /** In tests, in place of what the build wrote into `dist/build-revision.txt`. */
+  readonly buildRevision?: string | null;
   /** Only `server/main.ts` reads it, and gives it to each part that could write (J). */
   readonly observeOnly?: boolean;
   readonly clientFactory?: ClientFactory;

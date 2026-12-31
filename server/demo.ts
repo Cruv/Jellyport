@@ -68,8 +68,10 @@ const refuseFolder = () => refuseWith('demo_folder_refused');
 
 /**
  * Lets demo mode use a folder, or throws the `StartFailure` `demo_folder_refused` before anything
- * is written. Call it before the records are opened, and `seal` once they are open. This, `seal` and
- * `refuseDemoData` are the only place that says which start may use a folder.
+ * but the lock of the folder is written. Call it once the folder is held (`once_held` of
+ * `openRecords`): before that, a real first start at the same moment could get a demo's mark. Call
+ * `seal` once the records are open. This, `seal` and `refuseDemoData` are the only place that says
+ * which start may use a folder.
  *
  * DECISION: the design says that a folder with a real database is refused, not how a demo knows its
  * own database again after a restart. A folder without any database gets a mark. `seal` writes the
@@ -102,7 +104,9 @@ export function claimDemoFolder(folder: string): { seal(): void } {
   }
   return {
     seal() {
-      writeFileSync(mark, sha256(readFileSync(key)), { mode: 0o600 });
+      const fits = sha256(readFileSync(key));
+      // Writing empties the file first, and a demo that dies between the two is refused for good.
+      if (readFileSync(mark, 'utf8') !== fits) writeFileSync(mark, fits, { mode: 0o600 });
     },
   };
 }
@@ -143,11 +147,12 @@ function startsSigned(cipher: SecretCipher, value: string): boolean {
 }
 
 /**
- * Refuses the folder of a demo with the `StartFailure` `demo_data_found`, before anything is opened
- * or written. Every start that is not a demo calls it before it opens the records. A demo's records
- * hold invented people and connections to servers that do not exist, so they are never used for
- * real, and a folder never changes sides: a demo refuses a real one, and this refuses a demo's.
- * The mark alone decides, whatever it is and whatever else is there.
+ * Refuses the folder of a demo with the `StartFailure` `demo_data_found`, before anything but the
+ * lock of the folder is opened or written. Every start that is not a demo calls it once the folder
+ * is held (`once_held` of `openRecords`). A demo's records hold invented people and connections to
+ * servers that do not exist, so they are never used for real, and a folder never changes sides: a
+ * demo refuses a real one, and this refuses a demo's. The mark alone decides, whatever it is and
+ * whatever else is there.
  */
 export function refuseDemoData(folder: string): void {
   if (lstatSync(join(folder, DEMO_MARK), { throwIfNoEntry: false })) refuseWith('demo_data_found');

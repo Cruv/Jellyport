@@ -33,6 +33,7 @@ import {
   setAsideStrayJournal,
   type DataFiles,
 } from './files.js';
+import { takeLock, type Lock } from './lock.js';
 import { databaseVersion, migrate, MIGRATIONS, type Migration } from './migrations.js';
 import { isDamage, newInstallation, readOldConnections } from './old-connections.js';
 import { SqliteRecords } from './records.js';
@@ -58,9 +59,34 @@ export async function openDataFolder(
   if (!options.data_dir?.trim()) throw new StartError('data_dir_missing');
   const files = dataFiles(options.data_dir);
   mkdirSync(files.folder, { recursive: true, mode: 0o700 });
-  const migrations = hooks.migrations ?? MIGRATIONS;
-  if (!existsSync(files.database)) await firstStart(files, migrations, hooks);
-  return openDatabase(files, migrations, options.observe_only);
+  // Before anything in the folder is looked at, because another process may be changing it.
+  const lock = takeLock(files.lock);
+  try {
+    options.once_held?.();
+    const migrations = hooks.migrations ?? MIGRATIONS;
+    if (!existsSync(files.database)) await firstStart(files, migrations, hooks);
+    return openDatabase(files, migrations, options.observe_only, lock);
+  } catch (error) {
+    lock.close();
+    throw error;
+  }
+}
+
+/** The records with the lock of their folder, which is free once they are closed. */
+class LockedRecords extends SqliteRecords {
+  constructor(
+    db: DatabaseSync,
+    vault: Vault,
+    observeOnly: boolean,
+    private readonly lock: Lock,
+  ) {
+    super(db, vault, observeOnly);
+  }
+
+  override close(): void {
+    super.close();
+    this.lock.close();
+  }
 }
 
 // --- every start -----------------------------------------------------------------------------
@@ -69,6 +95,7 @@ function openDatabase(
   files: DataFiles,
   migrations: readonly Migration[],
   observeOnly: boolean,
+  lock: Lock,
 ): Records {
   if (!existsSync(files.key)) throw new StartError('key_missing');
   const vault = new Vault(newKey(files));
@@ -85,7 +112,7 @@ function openDatabase(
       copyBeforeUpgrade(files, db, from);
       migrate(db, migrations);
     }
-    return new SqliteRecords(db, vault, observeOnly);
+    return new LockedRecords(db, vault, observeOnly, lock);
   } catch (error) {
     db.close();
     throw error;

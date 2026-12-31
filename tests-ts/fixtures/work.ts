@@ -501,7 +501,8 @@ export async function startWork(options: WorkOptions = {}) {
     /** No password, key or token stands anywhere in the files of the database, or in the log. */
     secretsInTheOpen(): string[] {
       const files = readdirSync(world.folders.data, { recursive: true, withFileTypes: true })
-        .filter((file) => file.isFile())
+        // Reading the lock of the folder in this process would free it.
+        .filter((file) => file.isFile() && file.name !== 'jellyport-1.lock')
         .map((file) => join(file.parentPath, file.name));
       return files
         .filter((file) => secrets().some((secret) => readFileSync(file).includes(secret)))

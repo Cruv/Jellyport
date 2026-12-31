@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -30,7 +31,9 @@ import type {
   ServerId,
   Time,
 } from '../server/http/answers.js';
+import { createApp } from '../server/main.js';
 import { refuse } from '../server/refuse.js';
+import { startupFailureDetail, StartError } from '../server/startup.js';
 import { runCommand } from './fixtures/command.js';
 import { materializeOldVolume, VOLUME_FILES } from './fixtures/old-volume/index.js';
 
@@ -395,10 +398,17 @@ describe('disconnecting Jellyfin', () => {
     ]);
   });
 
-  it('works while the app has the database open, and the app sees it at once', async () => {
+  it('is refused while the app has the database open, and works once it is closed', async () => {
     const { directory, person } = await existingInstallation();
-    const app = await open(directory);
+    const running = await open(directory);
+    const before = everything(running);
+    const refused = reset(directory);
+    expect(refused).toMatchObject({ status: 1, stdout: '' });
+    expect(refused.stderr).toContain('Another Jellyport is already using this data directory.');
+    expect(everything(running)).toEqual(before);
+    running.close();
     expect(reset(directory).status).toBe(0);
+    const app = await open(directory);
     expect(app.setting('signin')).toEqual({ state: 'pending' });
     expect(app.connections().jellyfin).toMatchObject({ state: 'not_connected', key: null });
     app.change((change) => change.setKeep(person, 'free'));
@@ -621,6 +631,36 @@ describe('the data folder', () => {
       expect(result.stderr).toContain('no Jellyport database');
     }
     expect(readdirSync(empty)).toEqual(['other']);
+  });
+
+  it.each([
+    ['', false],
+    [' into which files of the old app were put', true],
+  ])('of a demo%s is refused, and nothing in it changes', async (_title, old) => {
+    const directory = folder();
+    if (old) {
+      // As a demo that stopped before it had records leaves it.
+      writeFileSync(join(directory, 'jellyport-demo'), '');
+      const volume = folder();
+      materializeOldVolume('full', volume);
+      for (const name of VOLUME_FILES)
+        writeFileSync(join(directory, name), readFileSync(join(volume, name)));
+    } else await (await createApp({ dataDir: directory, demo: true, log: () => {} })).close();
+    const files = () =>
+      readdirSync(directory)
+        .filter((name) => name !== 'jellyport-1.lock')
+        .map((name) => [
+          name,
+          lstatSync(join(directory, name)).mtimeMs,
+          readFileSync(join(directory, name)),
+        ]);
+    const before = files();
+    for (const args of [[], ['--forget-server', 'some-server']]) {
+      const { status, stdout, stderr } = reset(directory, ...args);
+      expect({ status, stdout }).toEqual({ status: 1, stdout: '' });
+      expect(stderr).toContain(startupFailureDetail(new StartError('demo_data_found')));
+      expect(files()).toEqual(before);
+    }
   });
 
   it('is left as it is without its key', async () => {

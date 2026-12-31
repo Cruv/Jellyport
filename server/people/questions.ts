@@ -34,6 +34,7 @@ import type {
   Slot,
   SlotsCovered,
   SlotToMake,
+  Switch,
   Time,
   WorkId,
 } from '../http/answers.js';
@@ -54,6 +55,8 @@ import {
 const MINUTE = 60_000;
 /** Two readings this far apart must both show a loss (F, "Turn off"). */
 const CONFIRMED_AFTER = 15 * MINUTE;
+/** How long a switch acts by itself on a change after it was seen (7, "3.1 and 3.2 reviews"). */
+const ACTS_WITHIN = 24 * 60 * MINUTE;
 const CHECKING_TOO_LONG = 30 * MINUTE;
 const FILE_TOO_OLD = 48 * 60 * MINUTE;
 const NAME_CODES: readonly WorkCode[] = [
@@ -1048,16 +1051,58 @@ const hasGuessOfTheirOwn = (it: Situation) =>
     it.world.matches.guesses.filter((guess) => guess.person_id === it.person.id),
   );
 
+/**
+ * Whether a switch still acts by itself on a change that was seen at this time: it was turned on
+ * before the change, and the change is less than a day old (7, "3.1 and 3.2 reviews"). Automation
+ * and `lost_plan` both ask this, so that one of them always has the change, and never both.
+ *
+ * A switch whose start time cannot be read acts on nobody. DECISION: that is every text that does not
+ * begin like the times that are saved, because `Date.parse` takes `0` for a year.
+ */
+export function stillActs({ records, now }: World, which: Switch, seen_at: Time): boolean {
+  const { on_since } = records.settings.switches[which];
+  return (
+    on_since !== null &&
+    /^\d{4}-\d\d-\d\dT/.test(on_since) &&
+    between(on_since, seen_at) > 0 &&
+    between(seen_at, now) < ACTS_WITHIN
+  );
+}
+
+/**
+ * Whether this change of a person is used up: there is automatic work of that kind for it, or for a
+ * newer one (7, "3.1 and 3.2 reviews"). What was decided about a newer change is not undone because
+ * of an older one that comes back into view. Work of the owner's has no occasion and uses up none.
+ * Asked by automation and by `lost_plan`, like `stillActs`.
+ */
+export const isUsed = (work: readonly Work[], which: Switch, seen_at: Time): boolean =>
+  work.some(
+    ({ kind, occasion }) => kind === which && occasion !== null && between(seen_at, occasion) >= 0,
+  );
+
+/**
+ * Whether the owner's "leave it" for `lost_plan` uses this change of a person up: it had been seen when
+ * he answered, whichever loss the answer was about (7, "3.1 and 3.2 reviews"). A plan that became
+ * smaller is hidden while a required role is missing, and comes into view when the role is back. Then
+ * he is asked. What is seen after his answer is new. Asked by automation and by `lost_plan`.
+ *
+ * DECISION: seen is the time at which the reading began, as for every change. What a reading finds that
+ * was under way when he answered counts as seen, so he is asked about it and nothing is turned off.
+ */
+export const isAnswered = ({ answers }: World, person_id: PersonId, seen_at: Time): boolean =>
+  (answers.get(person_id) ?? []).some(
+    ({ question, at }) => question === 'lost_plan' && between(seen_at, at) >= 0,
+  );
+
 /** Why `lost_plan` is asked now, or null while it is not. */
 function whyAsked(it: Situation, loss: Loss) {
   if (loss.why === 'roles_changed') return 'roles_changed';
   if (isHeld(it, 'turn_off')) return 'held';
-  const { on_since } = it.world.records.settings.switches.turn_off;
-  // Switch 2 acts once on each change it saw after it was turned on (F, "An occasion").
+  // Switch 2 acts once on each change (F, "An occasion").
   const automaticActs =
-    on_since !== null &&
-    loss.since > on_since &&
-    !it.work.some((work) => work.kind === 'turn_off' && work.occasion === loss.since);
+    stillActs(it.world, 'turn_off', loss.since) &&
+    !isUsed(it.work, 'turn_off', loss.since) &&
+    !isAnswered(it.world, it.person.id, loss.since);
   return loss.confirmed && !automaticActs ? 'late' : null;
 }
 

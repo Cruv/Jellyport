@@ -39,6 +39,7 @@ import {
   noticesOf,
   questions,
   situationOf,
+  stillActs,
   toTurnOff,
   toTurnOn,
   worldOf,
@@ -558,6 +559,38 @@ describe('paid_but_off', () => {
   });
 });
 
+/** Both switches on, since this. */
+const startedAt = (on_since: string | null) => {
+  const state = { on_since, ever_on: true };
+  return { make: state, turn_off: state };
+};
+
+describe('whether a switch still acts on a change by itself', () => {
+  it.each([
+    ['is on since before it', ago(90), ago(60), true],
+    ['is on since the same moment', ago(60), ago(60), false],
+    ['is on since after it', ago(30), ago(60), false],
+    ['is off', null, ago(60), false],
+    ['saw it a minute less than a day ago', ago(3 * DAY), ago(DAY - 1), true],
+    ['saw it a day ago', ago(3 * DAY), ago(DAY), false],
+    ['has an empty start time', '', ago(60), false],
+    ['has a start time that is a number', '0', ago(60), false],
+    ['has a start time that is no time', 'garbage', ago(60), false],
+    ['has a start time that only begins like one', '2020-99-99T00:00:00.000Z', ago(60), false],
+    ['has a change whose time cannot be read', ago(90), '', false],
+  ])('it %s', (_, on_since, seen_at, acts) => {
+    const world = worldOf(...given({ settings: { switches: startedAt(on_since) } }));
+    expect(stillActs(world, 'make', seen_at)).toBe(acts);
+    expect(stillActs(world, 'turn_off', seen_at)).toBe(acts);
+  });
+
+  it('asks each switch by itself', () => {
+    const world = worldOf(...given({ settings: { switches: switches({ make: 90 }) } }));
+    expect(stillActs(world, 'make', ago(60))).toBe(true);
+    expect(stillActs(world, 'turn_off', ago(60))).toBe(false);
+  });
+});
+
 describe('lost_plan', () => {
   const accounts = [emby(), jellyfin()];
   const three = [
@@ -566,7 +599,7 @@ describe('lost_plan', () => {
     secondJellyfin(),
     secondJellyfin({ id: jellyfinId(22), slot: 3, account_id: onJellyfin('j-river-3') }),
   ];
-  const turnOff = (occasion: Occasion, change = {}) =>
+  const turnOff = (occasion: Occasion | null, change = {}) =>
     work(
       'turn_off',
       { accounts: [embyId(10), jellyfinId(20)], because: 'plan' },
@@ -686,6 +719,127 @@ describe('lost_plan', () => {
         work: [turnOff(seenAgo(80), { state: 'done' })],
       },
       null,
+    ],
+    [
+      'switch 2 has acted on a newer loss, and this one came back into view',
+      {
+        people: [smaller('galleon', 'sloop', 60)],
+        accounts: three,
+        settings: { switches: switches({ turn_off: 90 }) },
+        work: [turnOff(seenAgo(50), { state: 'done' })],
+      },
+      'late',
+      [21, 22],
+    ],
+    [
+      'the owner left another loss after this one was seen',
+      {
+        people: [smaller('galleon', 'sloop', 60)],
+        accounts: three,
+        settings: { switches: switches({ turn_off: 90 }) },
+        answers: [{ ...leave('lost_plan', ago(70)), at: ago(50) }],
+      },
+      'late',
+      [21, 22],
+    ],
+    [
+      'the owner left another loss at the moment this one was seen',
+      {
+        people: [smaller('galleon', 'sloop', 60)],
+        accounts: three,
+        settings: { switches: switches({ turn_off: 90 }) },
+        answers: [{ ...leave('lost_plan', ago(70)), at: ago(60) }],
+      },
+      'late',
+      [21, 22],
+    ],
+    [
+      'the owner left a loss before this one was seen, and switch 2 will act',
+      {
+        people: [smaller('galleon', 'sloop', 60)],
+        accounts: three,
+        settings: { switches: switches({ turn_off: 90 }) },
+        answers: [{ ...leave('lost_plan', ago(70)), at: ago(61) }],
+      },
+      null,
+    ],
+    [
+      'the owner left a loss of somebody else, and switch 2 will act',
+      {
+        people: [smaller('galleon', 'sloop', 60)],
+        accounts: three,
+        settings: { switches: switches({ turn_off: 90 }) },
+        answers: [{ ...leave('lost_plan', ago(70), 2), at: ago(50) }],
+      },
+      null,
+    ],
+    [
+      'the owner left another question, and switch 2 will act',
+      {
+        people: [smaller('galleon', 'sloop', 60)],
+        accounts: three,
+        settings: { switches: switches({ turn_off: 90 }) },
+        answers: [{ ...leave('accounts_owed', '3'), at: ago(50) }],
+      },
+      null,
+    ],
+    [
+      'the owner turned accounts off since, and switch 2 will act',
+      {
+        people: [gone],
+        accounts,
+        settings: { switches: switches({ turn_off: 90 }) },
+        work: [turnOff(null, { state: 'done', by: 'owner' })],
+      },
+      null,
+    ],
+    [
+      'switch 1 has acted since, and switch 2 will act',
+      {
+        people: [gone],
+        accounts,
+        settings: { switches: switches({ make: 90, turn_off: 90 }) },
+        work: [
+          work(
+            'make',
+            { accounts: [{ slot: 1, typed_name: null }] },
+            { by: 'automatic', occasion: seenAgo(50), state: 'done' },
+          ),
+        ],
+      },
+      null,
+    ],
+    [
+      'switch 2 saw the loss a minute less than a day ago and will act',
+      {
+        people: [lapsed(DAY - 1)],
+        accounts,
+        settings: { switches: switches({ turn_off: 2 * DAY }) },
+      },
+      null,
+    ],
+    [
+      'switch 2 saw the loss a day ago and acts on it no more',
+      { people: [lapsed(DAY)], accounts, settings: { switches: switches({ turn_off: 2 * DAY }) } },
+      'late',
+      [10, 20],
+    ],
+    [
+      'held for longer than a day',
+      {
+        people: [lapsed(3 * DAY)],
+        accounts,
+        settings: { switches: switches({ turn_off: 4 * DAY }) },
+        work: [turnOff(seenAgo(3 * DAY), { state: 'held' })],
+      },
+      'held',
+      [10, 20],
+    ],
+    [
+      'the start time of switch 2 cannot be read',
+      { people: [gone], accounts, settings: { switches: startedAt('0') } },
+      'late',
+      [10, 20],
     ],
     [
       'the automatic turn-off is running',

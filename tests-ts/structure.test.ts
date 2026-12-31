@@ -563,6 +563,8 @@ const DEVELOPER: Readonly<Record<string, number>> = {
   'destination-catalog-files.ts': 12,
   'destination-catalog-helper.ts': 2,
   'destination-catalogs.ts': 12,
+  // The name of the pretend Discord server.
+  'discord/demo.ts': 1,
   'emby-snapshot-reader.ts': 4,
   'jellyfin-auth.ts': 4,
   'jellyfin-backup-retention.ts': 1,
@@ -1279,6 +1281,8 @@ const UNTYPED: Readonly<Record<string, readonly string[]>> = {
 const COPIES: Readonly<Record<string, number>> = {
   'demo.ts': 7,
   'destination-catalogs.ts': 1,
+  // What the pretend template account allows, for a pretend account.
+  'discord/demo.ts': 1,
   'matching.ts': 1,
   'media.ts': 3,
   'observe.ts': 1,

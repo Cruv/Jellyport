@@ -632,14 +632,15 @@ async function lostBackup(
   // The latest night that is long over.
   const { next_run_at } = dailyImportSchedule(nightly, undefined, Date.now() - 30 * 3_600_000);
   const night = Date.parse(next_run_at!);
+  // No backup in the list has this name, so nobody can tell which one was made.
   const useless = {
     name: '',
     created_at: '',
-    database: false,
+    database: true,
     metadata: false,
     trickplay: false,
     subtitles: false,
-  };
+  } as const;
   return new Promise((resolve, reject) => {
     const save = (value: JellyfinBackupState) => {
       const state = structuredClone(value);
@@ -659,8 +660,11 @@ async function lostBackup(
         observe_only: false, // Only the pretend Jellyfin is asked.
       },
       {
-        clientFactory: (...given) =>
-          Object.assign(servers.factory(...given), { createJellyfinBackup: async () => useless }),
+        clientFactory: (...given) => {
+          const client = servers.factory(...given);
+          client.createJellyfinBackup = async () => useless;
+          return client;
+        },
       },
     )
       .refresh(true, dailyImportDate(night, nightly.time_zone))

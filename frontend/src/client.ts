@@ -26,6 +26,8 @@ export function createClient(options: { readonly fetch: Fetch; readonly page: Pa
   const { page } = options;
   const session = createSession(createRequest(options.fetch));
   const allowed = () => session.now().how === 'signed_in';
+  // One for each person who was ever asked for. It stays when the session ends, because a screen can
+  // hold it, but empty: nothing is left of a person then but our own ID.
   const people = new Map<PersonId, Watch<PersonAnswer>>();
   const watches = () => [state, ...people.values()];
 
@@ -51,7 +53,6 @@ export function createClient(options: { readonly fetch: Fetch; readonly page: Pa
     const key = now.how === 'signed_in' ? now.key : null;
     if (key === of) return;
     of = key;
-    for (const [id, watch] of people) if (!watch.watched()) people.delete(id);
     for (const watch of watches()) watch.restart();
   });
 

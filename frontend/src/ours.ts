@@ -4,7 +4,7 @@
  * a page or with JSON of its own. What passes here has the type that `answers.ts` gives it.
  *
  * DECISION: the fields of the answer are looked for by name, and what is inside them is not looked
- * at. The table is typed by `answers.ts`, so a field that is added or renamed there is a type error
+ * at, but for the three lists of the state, which the client itself reads. The table is typed by `answers.ts`, so a field that is added or renamed there is a type error
  * here.
  */
 import type {
@@ -42,6 +42,11 @@ const WHOLE_STATE: Fields<Extract<StateAnswer, { unchanged: false }>> = {
   services: true,
   backups: true,
 };
+const STATE_LISTS = [
+  'people',
+  'needs',
+  'work',
+] as const satisfies readonly (keyof typeof WHOLE_STATE)[];
 const PERSON: Fields<PersonAnswer> = {
   person: true,
   slots: true,
@@ -151,7 +156,8 @@ const hasAll = (value: Readonly<Record<string, unknown>>, fields: object): boole
 /** The answer of this route. The one place that gives an answer its type. */
 export function isAnswer<R extends UsedRoute>(route: R, body: unknown): body is RouteAnswers[R] {
   if (!isRecord(body) || !hasAll(body, FIELDS[route])) return false;
-  return FIELDS[route] !== STATE || body.unchanged === true || hasAll(body, WHOLE_STATE);
+  if (FIELDS[route] !== STATE || body.unchanged === true) return true;
+  return hasAll(body, WHOLE_STATE) && STATE_LISTS.every((field) => Array.isArray(body[field]));
 }
 
 const CODES: ReadonlySet<unknown> = new Set([...ROUTE_CODES, ...SHARED_CODES]);

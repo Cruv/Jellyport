@@ -2,7 +2,13 @@
 import { afterEach, beforeEach, expect, expectTypeOf, it, vi } from 'vitest';
 import type { Refusal, Seen, StateAnswer } from '../../server/http/answers.js';
 import { ROUTE_CODES, SHARED_CODES, WORK_CODES, type RouteCode } from '../../server/http/codes.js';
-import { pretendServer, refusal, state, visitor, type PretendServer } from './pretend-server.js';
+import {
+  pretendServer,
+  refusal,
+  state,
+  visitor,
+  type PretendServer,
+} from './pretend-server.test-helper.js';
 import { createRequest, type Outcome, type Request } from './request.js';
 
 let server: PretendServer;
@@ -55,10 +61,20 @@ it.each([
   ['a code that no route has', 409, JSON.stringify(refusal(WORK_CODES[0]))],
   ['a code of somebody else', 401, '{"code":"login_required","facts":{}}'],
   ['a code without facts', 401, '{"code":"signed_out"}'],
+  ['a code with facts that are none', 409, '{"code":"changed","facts":null}'],
+  ['a code with a list of facts', 409, '{"code":"changed","facts":[]}'],
+  ['a code with a sentence for facts', 409, '{"code":"changed","facts":"seen"}'],
+  ['a redirect, of which a browser says nothing', 0, ''],
+  ['a redirect', 302, ''],
+  ['a redirect that looks like a refusal', 302, JSON.stringify(refusal('signed_out'))],
+  ['no content', 204, ''],
+  ['a state without a list of people', 200, JSON.stringify(state('one', { people: {} }))],
+  ['a state without a list of questions', 200, JSON.stringify(state('one', { needs: 'none' }))],
+  ['a state without a list of work', 200, JSON.stringify(state('one', { work: null }))],
 ])('does not take for ours: %s', async (_what, status, text) => {
   const asked = request('GET /api/state');
   server.last('GET /api/state').answerText(text, status);
-  expect(await asked).toEqual({ how: 'unreached' });
+  expect(await asked).toEqual({ how: 'unreached', why: 'not_ours' });
 });
 
 it('looks for the fields of the route that was asked', async () => {
@@ -66,14 +82,14 @@ it('looks for the fields of the route that was asked', async () => {
   for (const body of [{ status: 'ok' }, state('one'), without]) {
     const asked = request('GET /api/session');
     server.last('GET /api/session').answer(body);
-    expect(await asked).toEqual({ how: 'unreached' });
+    expect(await asked).toEqual({ how: 'unreached', why: 'not_ours' });
   }
 });
 
 it('says nothing but that it did not reach the server, and never the text of an error', async () => {
   const asked = request('GET /api/state');
   server.last('GET /api/state').fail();
-  expect(await asked).toEqual({ how: 'unreached' });
+  expect(await asked).toEqual({ how: 'unreached', why: 'no_answer' });
 });
 
 it.each([
@@ -86,25 +102,28 @@ it.each([
   await vi.advanceTimersByTimeAsync(ms - 1);
   expect(end).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(1);
-  expect(end).toHaveBeenCalledWith({ how: 'unreached' });
+  expect(end).toHaveBeenCalledWith({ how: 'unreached', why: 'no_answer' });
   expect(server.last(route).init.signal.aborted).toBe(true);
 });
 
 it('gives up when the answer begins and does not end', async () => {
-  const asked = createRequest(async () => ({ ok: true, text: () => new Promise(() => {}) }))(
+  const asked = createRequest(async () => ({ status: 200, text: () => new Promise(() => {}) }))(
     'GET /api/state',
   );
   await vi.advanceTimersByTimeAsync(20_000);
-  expect(await asked).toEqual({ how: 'unreached' });
+  expect(await asked).toEqual({ how: 'unreached', why: 'no_answer' });
 });
 
 it('ends when it is told to, and is not sent when it was told before', async () => {
   const stop = new AbortController();
   const asked = request('GET /api/state', { signals: [undefined, stop.signal] });
   stop.abort();
-  expect(await asked).toEqual({ how: 'unreached' });
+  expect(await asked).toEqual({ how: 'unreached', why: 'no_answer' });
   expect(server.last('GET /api/state').init.signal.aborted).toBe(true);
-  expect(await request('GET /api/state', { signals: [stop.signal] })).toEqual({ how: 'unreached' });
+  expect(await request('GET /api/state', { signals: [stop.signal] })).toEqual({
+    how: 'unreached',
+    why: 'no_answer',
+  });
   expect(server.calls).toHaveLength(1);
 });
 
@@ -138,7 +157,7 @@ it('writes the address and the body as the server reads them', async () => {
     expect(init).toMatchObject({
       cache: 'no-store',
       credentials: 'same-origin',
-      redirect: 'error',
+      redirect: 'manual',
     });
   await vi.advanceTimersByTimeAsync(90_000);
 });

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PersonId, Seen } from '../../server/http/answers.js';
 import { createClient, type Client } from './client.js';
 import type { Outcome } from './request.js';
-import { createWatch, isOpen } from './poll.js';
+import { createWatch, FAST_MS, isOpen } from './poll.js';
 import {
   owner,
   person,
@@ -16,7 +16,7 @@ import {
   work,
   type Call,
   type PretendServer,
-} from './pretend-server.js';
+} from './pretend-server.test-helper.js';
 
 const STATE = 'GET /api/state';
 const PERSON = 'GET /api/people/:id';
@@ -93,6 +93,27 @@ describe('how often', () => {
     await askedAfter(20_000);
   });
 
+  it('has a pause in it when the server says both that somebody is signed in and not', async () => {
+    const before = server.calls.length;
+    server.on(STATE, (call) => {
+      // It stops answering at some time, so that this test fails without the pause and does not hang.
+      if (server.calls.length - before < 500) call.answer(refusal('signed_out'), 401);
+    });
+    watchState();
+    // One round at once: the state, who is signed in, the state.
+    await pass(FAST_MS - 1);
+    expect(server.calls.slice(before).map(({ route }) => route)).toEqual([
+      STATE,
+      'GET /api/session',
+      STATE,
+    ]);
+    await pass(1);
+    expect(server.calls.length - before).toBe(5);
+    await pass(60_000 - FAST_MS);
+    expect(server.calls.length - before).toBeLessThanOrEqual(45);
+    expect(server.calls.length - before).toBeGreaterThan(20);
+  });
+
   it('never has two requests of a kind at once, however long one takes', async () => {
     watchState();
     watchState();
@@ -126,7 +147,7 @@ describe('what is read', () => {
     await pass(3_000);
     server.last(STATE).fail();
     await pass(0);
-    const old = { trouble: { how: 'unreached' }, old_since: good };
+    const old = { trouble: { how: 'unreached', why: 'no_answer' }, old_since: good };
     expect(client.state.now()).toMatchObject({ value: { seen: 'one' }, ...old });
     // Slowly now, although work is open, and still from the last good answer.
     await askedAfter(20_000);
@@ -157,7 +178,69 @@ describe('what is read', () => {
     watchState();
     server.last(STATE).fail();
     await pass(0);
-    expect(client.state.now()).toEqual({ ...nothing, trouble: { how: 'unreached' } });
+    expect(client.state.now()).toEqual({
+      ...nothing,
+      trouble: { how: 'unreached', why: 'no_answer' },
+    });
+  });
+
+  it('is read on after an answer with something else where a list should be', async () => {
+    watchState();
+    watchPerson();
+    await answer(STATE, state('one'));
+    await answer(PERSON, person('Marta'));
+    const good = Date.now();
+    await pass(20_000);
+    await answer(STATE, state('two', { work: null }));
+    // The fields of a person are only looked for, so this one is found by reading it.
+    await answer(PERSON, person('Other', { work: [null] }));
+    const old = { trouble: { how: 'unreached', why: 'not_ours' }, old_since: good };
+    expect(client.state.now()).toEqual({ value: state('one'), ...old });
+    expect(client.person(id).now()).toEqual({ value: person('Marta'), ...old });
+    await askedAfter(20_000);
+    expect(server.to(PERSON)).toHaveLength(3);
+    await answer(STATE, state('three'));
+    expect(client.state.now()).toEqual({ value: state('three'), trouble: null, old_since: null });
+  });
+
+  it('is read on when the question itself fails', async () => {
+    const ask = vi.fn(async (): Promise<Outcome<string>> => {
+      throw new Error('a fault of ours');
+    });
+    const watch = createWatch<string>({
+      page: page.page,
+      allowed: () => true,
+      fast: () => true,
+      ask,
+    });
+    leave.push(watch.subscribe(() => {}));
+    await pass(0);
+    expect(watch.now().trouble).toEqual({ how: 'unreached', why: 'not_ours' });
+    await pass(20_000);
+    expect(ask).toHaveBeenCalledTimes(2);
+  });
+
+  it('is told to everybody and read on, also when one who listens throws', async () => {
+    const thrown: (() => void)[] = [];
+    vi.stubGlobal('queueMicrotask', (run: () => void) => thrown.push(run));
+    try {
+      const told = vi.fn();
+      const stop = client.state.subscribe(() => {
+        throw new Error('a screen');
+      });
+      leave.push(client.state.subscribe(told));
+      await answer(STATE, state('one'));
+      expect(told).toHaveBeenCalledTimes(1);
+      // The error is not lost: it is thrown by itself, as any other of a screen.
+      expect(thrown).toHaveLength(1);
+      expect(thrown[0]).toThrow('a screen');
+      // What is shown is right, and it is read again as ever.
+      expect(client.state.now()).toEqual({ value: state('one'), trouble: null, old_since: null });
+      await askedAfter(20_000);
+      stop();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('is dropped when nobody looks any more, and nothing more is asked', async () => {

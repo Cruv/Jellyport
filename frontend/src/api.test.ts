@@ -16,7 +16,7 @@ import {
   type WorkId,
 } from '../../server/http/answers.js';
 import { typedSecret, type Api, type TapOutcome } from './api.js';
-import { createClient } from './client.js';
+import { createClient, type Client } from './client.js';
 import {
   owner,
   pretendPage,
@@ -24,7 +24,7 @@ import {
   refusal,
   visitor,
   type PretendServer,
-} from './pretend-server.js';
+} from './pretend-server.test-helper.js';
 import type { Outcome } from './request.js';
 
 const seen = 'seen-1' as Seen;
@@ -36,10 +36,12 @@ const key = typedSecret('typed')!;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 let server: PretendServer;
+let client: Client;
 let api: Api;
 beforeEach(async () => {
   server = pretendServer();
-  ({ api } = createClient({ fetch: server.fetch, page: pretendPage().page }));
+  client = createClient({ fetch: server.fetch, page: pretendPage().page });
+  ({ api } = client);
   server.on('GET /api/session', (call) => call.answer(owner('the-token')));
   await api.session();
 });
@@ -211,6 +213,65 @@ describe('a tap that creates work', () => {
     // Another tap is another request.
     await tap();
     expect(new Set(bodies()).size).toBe(2);
+  });
+
+  it('that is a double tap is one tap, with one outcome for both', async () => {
+    const both = [tap(), tap()] as const;
+    expect(both[0]).toBe(both[1]);
+    expect(server.to(ROUTE)).toHaveLength(1);
+    server.last(ROUTE).answer(refusal('busy', { work_id: 1 }), 409);
+    expect(await both[0]).toBe(await both[1]);
+    // It has ended, so the next one is another.
+    void tap();
+    expect(new Set(bodies()).size).toBe(2);
+  });
+
+  it('is another tap for another person, other content or another route', () => {
+    void tap();
+    void api.turnOff(13 as PersonId, { seen, accounts: [account] });
+    void api.turnOff(id, { seen, accounts: [emby] });
+    void api.turnOff(id, { seen: 'seen-2' as Seen, accounts: [account] });
+    void api.turnOn(id, { seen, accounts: [account] });
+    expect([server.to(ROUTE).length, server.calls.length]).toEqual([4, 6]);
+  });
+
+  it('is one tap too when it is sent again twice, or tapped anew meanwhile', async () => {
+    server.on(ROUTE, (call) => call.fail());
+    const first = await tap();
+    if (first.how !== 'unreached') throw new Error('It was answered.');
+    server.wait(ROUTE);
+    const again = first.again();
+    expect(first.again()).toBe(again);
+    expect(tap()).toBe(again);
+    expect(server.to(ROUTE)).toHaveLength(2);
+    expect(new Set(bodies()).size).toBe(1);
+  });
+
+  it('of the session before is not joined by one of the next', async () => {
+    const first = tap();
+    let second: Promise<unknown> | null = null;
+    server.on('POST /api/login', (call) => call.answer(owner('somebody-else')));
+    const { session } = client;
+    // At the first moment of the next session, before the calls of the last one were told.
+    session.subscribe(() => {
+      const now = session.now();
+      if (now.how === 'signed_in' && now.key === 2) second ??= tap();
+    });
+    await api.login({ name: 'other', password: key });
+    expect(second).not.toBe(first);
+    expect(await first).toEqual({ how: 'refused', refusal: refusal('signed_out') });
+    expect(server.to(ROUTE).map(({ open }) => open)).toEqual([false, true]);
+  });
+
+  it('can be sent again when something else answered in the place of the app', async () => {
+    server.on(ROUTE, (call) => call.answerText('<title>Sign in</title>'));
+    const first = await tap();
+    expect(first).toEqual({ how: 'unreached', why: 'not_ours', again: expect.any(Function) });
+    if (first.how !== 'unreached') throw new Error('It was answered.');
+    await first.again();
+    expect(new Set(bodies()).size).toBe(1);
+    server.on(ROUTE, (call) => call.fail());
+    expect(await tap()).toMatchObject({ how: 'unreached', why: 'no_answer' });
   });
 
   it('has nothing to send again once the server answered', async () => {

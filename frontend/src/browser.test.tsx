@@ -14,7 +14,7 @@ import {
   state,
   visitor,
   type PretendServer,
-} from './pretend-server.js';
+} from './pretend-server.test-helper.js';
 
 const id = 12 as PersonId;
 const seen = 'seen-1' as Seen;

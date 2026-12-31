@@ -54,7 +54,7 @@ export type Api = ReturnType<typeof createApi>;
 
 /** `changed` is called after every change, however it ended. */
 export function createApi(session: Session, changed: () => void) {
-  const { ask, askAnew, call } = session;
+  const { call } = session;
 
   async function change<R extends BodyRoute | 'POST /api/refresh'>(
     route: R,
@@ -72,28 +72,51 @@ export function createApi(session: Session, changed: () => void) {
   }
   const plain = <R extends PlainRoute>(route: R, id: number | undefined, sent: RouteBodies[R]) =>
     change(route, id, JSON.stringify(sent));
-  function tap<R extends TapRoute>(
-    route: R,
-    id: number | undefined,
-    sent: TapBodies[R],
-  ): Promise<TapOutcome<RouteAnswers[R]>> {
-    const body = JSON.stringify({ ...sent, request_id: newRequestId() });
-    const within = session.life();
-    const send = async (): Promise<TapOutcome<RouteAnswers[R]>> => {
-      const outcome = await change(route, id, body, within);
-      return outcome.how === 'unreached' ? { how: 'unreached', again: send } : outcome;
+  /**
+   * The taps on one route. A second one for the same and with the same content, while the first is
+   * under way, is the same tap: one request, and one outcome for both. That goes for `again` too.
+   */
+  function taps<R extends TapRoute>(route: R) {
+    type Ended = Promise<TapOutcome<RouteAnswers[R]>>;
+    interface UnderWay {
+      readonly within: AbortSignal;
+      readonly ended: Ended;
+    }
+    const under_way = new Map<string, UnderWay>();
+    return (id: number | undefined, sent: TapBodies[R]): Ended => {
+      const content = JSON.stringify([id, sent]);
+      const within = session.life();
+      const same = () => {
+        const there = under_way.get(content);
+        return there?.within === within ? there.ended : null;
+      };
+      const joined = same();
+      if (joined) return joined;
+
+      const body = JSON.stringify({ ...sent, request_id: newRequestId() });
+      const send = (): Ended => {
+        const deliver = async (): Ended => {
+          const outcome = await change(route, id, body, within);
+          // Before anybody hears of the end, so that what they tap then is a new tap.
+          if (under_way.get(content) === mine) under_way.delete(content);
+          return outcome.how === 'unreached' ? { ...outcome, again } : outcome;
+        };
+        const mine: UnderWay = { within, ended: deliver() };
+        under_way.set(content, mine);
+        return mine.ended;
+      };
+      const again = () => same() ?? send();
+      return send();
     };
-    return send();
   }
 
   const onPerson =
     <R extends OnPerson<PlainRoute>>(route: R) =>
     (id: PersonId, sent: RouteBodies[R]) =>
       plain(route, id, sent);
-  const tapOnPerson =
-    <R extends OnPerson<TapRoute>>(route: R) =>
-    (id: PersonId, sent: TapBodies[R]) =>
-      tap(route, id, sent);
+  const tapOnPerson = <R extends OnPerson<TapRoute>>(
+    route: R,
+  ): ((id: PersonId, sent: TapBodies[R]) => Promise<TapOutcome<RouteAnswers[R]>>) => taps(route);
   const onWork =
     <R extends OnWork<PlainRoute>>(route: R) =>
     (id: WorkId, sent: RouteBodies[R]) =>
@@ -102,21 +125,19 @@ export function createApi(session: Session, changed: () => void) {
     <R extends OnNobody<PlainRoute>>(route: R) =>
     (sent: RouteBodies[R]) =>
       plain(route, undefined, sent);
-  const tapAlone =
-    <R extends OnNobody<TapRoute>>(route: R) =>
-    (sent: TapBodies[R]) =>
-      tap(route, undefined, sent);
+  const tapAlone = <R extends OnNobody<TapRoute>>(route: R) => {
+    const tap = taps(route);
+    return (sent: TapBodies[R]) => tap(undefined, sent);
+  };
 
   return {
     // The session and the first setup.
     session: session.look,
-    login: (sent: RouteBodies['POST /api/login']) => askAnew('POST /api/login', sent),
-    logout: () => ask('POST /api/logout'),
-    setup: () => ask('GET /api/setup'),
-    setupConnect: (sent: RouteBodies['POST /api/setup/connect']) =>
-      askAnew('POST /api/setup/connect', sent),
-    setupComplete: (sent: RouteBodies['POST /api/setup/complete']) =>
-      ask('POST /api/setup/complete', sent),
+    login: session.login,
+    logout: session.logout,
+    setup: session.setup,
+    setupConnect: session.setupConnect,
+    setupComplete: session.setupComplete,
 
     // What there is to see.
     state: (seen: Seen | null, signal?: AbortSignal) =>

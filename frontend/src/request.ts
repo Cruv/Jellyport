@@ -15,13 +15,17 @@ export interface RefusedOutcome {
   readonly how: 'refused';
   readonly refusal: Refusal<RouteCode>;
 }
-/**
- * No connection, no answer in time, or an answer that is not ours. A change can have been done all
- * the same.
- */
+/** There is no answer of Jellyport's. A change can have been done all the same. */
 export interface UnreachedOutcome {
   readonly how: 'unreached';
+  /**
+   * `no_answer`: nothing came back, or not in time. `not_ours`: something answered that is not this
+   * app as this page knows it, such as the sign-in of a proxy in front of it, or a newer version.
+   */
+  readonly why: 'no_answer' | 'not_ours';
 }
+export const NO_ANSWER: UnreachedOutcome = { how: 'unreached', why: 'no_answer' };
+export const NOT_OURS: UnreachedOutcome = { how: 'unreached', why: 'not_ours' };
 export type Outcome<T> =
   { readonly how: 'answer'; readonly answer: T } | RefusedOutcome | UnreachedOutcome;
 
@@ -35,9 +39,9 @@ export type Fetch = (
     readonly signal: AbortSignal;
     readonly cache: 'no-store';
     readonly credentials: 'same-origin';
-    readonly redirect: 'error';
+    readonly redirect: 'manual';
   },
-) => Promise<{ readonly ok: boolean; text(): Promise<string> }>;
+) => Promise<{ readonly status: number; text(): Promise<string> }>;
 
 export interface Sent {
   /** For `:id`. */
@@ -69,6 +73,15 @@ function addressOf(route: UsedRoute, { id, query = {} }: Sent): string {
   return asked.length ? `${path}?${asked.join('&')}` : path;
 }
 
+/** Null for what is no JSON: no answer of ours is null. */
+function parsed(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
 export type Request = <R extends UsedRoute>(
   route: R,
   sent?: Sent,
@@ -85,7 +98,7 @@ export const createRequest =
     const cut = new AbortController();
     const stop = () => cut.abort();
     const signals = (sent.signals ?? []).filter((signal) => signal !== undefined);
-    if (signals.some((signal) => signal.aborted)) return { how: 'unreached' };
+    if (signals.some((signal) => signal.aborted)) return NO_ANSWER;
     const timer = setTimeout(stop, change || route === 'GET /api/setup' ? CHANGE_MS : READ_MS);
     for (const signal of signals) signal.addEventListener('abort', stop);
     // A connection can hang although it was told to end, so nobody waits for that.
@@ -100,17 +113,21 @@ export const createRequest =
         signal: cut.signal,
         cache: 'no-store',
         credentials: 'same-origin',
-        // No route of ours sends anybody elsewhere. A sign-in page before the app does.
-        redirect: 'error',
+        // No route of ours sends anybody elsewhere, but a sign-in page before the app does. Nobody
+        // goes there. The browser says only that there was a redirect, with the status 0.
+        redirect: 'manual',
       });
-      const body: unknown = JSON.parse(await response.text());
-      return { ok: response.ok, body };
+      return { status: response.status, text: await response.text() };
     };
     try {
       const got = await Promise.race([read().catch(() => null), given_up]);
-      if (got?.ok && isAnswer(route, got.body)) return { how: 'answer', answer: got.body };
-      if (got && !got.ok && isRefusal(got.body)) return { how: 'refused', refusal: got.body };
-      return { how: 'unreached' };
+      if (!got) return NO_ANSWER;
+      const { status } = got;
+      const body = parsed(got.text);
+      if (status >= 200 && status < 300 && isAnswer(route, body))
+        return { how: 'answer', answer: body };
+      if (status >= 400 && isRefusal(body)) return { how: 'refused', refusal: body };
+      return NOT_OURS;
     } finally {
       clearTimeout(timer);
       for (const signal of signals) signal.removeEventListener('abort', stop);

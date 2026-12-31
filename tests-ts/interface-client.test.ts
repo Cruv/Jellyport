@@ -1,5 +1,7 @@
 // The interface's client against the whole real app, over loopback (task 4.1a, decision E). What a
 // browser does for a page, its cookies, its `Origin` and the address of the app, is done here.
+import { createServer, type RequestListener } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { typedSecret } from '../frontend/src/api.js';
 import { createClient, type Client } from '../frontend/src/client.js';
@@ -13,12 +15,14 @@ let cookies: Map<string, string>;
 let sent: { readonly route: string; readonly body: string | null }[];
 /** The answers to this path are lost on their way, after the server did what it was asked. */
 let losing: string | null;
+/** What stands before the app, once its own sign-in is over. */
+let front: string | null;
 let client: Client;
 const leave: (() => void)[] = [];
 
 const browser: Fetch = async (path, init) => {
   sent.push({ route: `${init.method} ${path}`, body: init.body });
-  const response = await fetch(t.url + path, {
+  const response = await fetch((front ?? t.url) + path, {
     ...init,
     headers: {
       ...init.headers,
@@ -51,6 +55,7 @@ beforeEach(async () => {
   cookies = new Map();
   sent = [];
   losing = null;
+  front = null;
   client = createClient({ fetch: browser, page: { hidden: () => false, onTurn: () => () => {} } });
 });
 afterEach(async () => {
@@ -69,7 +74,7 @@ const plain = {
   signal: new AbortController().signal,
   cache: 'no-store',
   credentials: 'same-origin',
-  redirect: 'error',
+  redirect: 'manual',
 } as const;
 
 it('signs in, reads the state, and signs out', async () => {
@@ -91,7 +96,7 @@ it('signs in, reads the state, and signs out', async () => {
   expect(client.session.now()).toMatchObject({ how: 'signed_out', because: null });
   expect(client.state.now().value).toBeNull();
   // The server has ended it too: the old page asks nothing, and the cookie is good for nothing.
-  expect((await browser('/api/state', { ...plain, method: 'GET' })).ok).toBe(false);
+  expect((await browser('/api/state', { ...plain, method: 'GET' })).status).toBe(401);
 });
 
 it('has every answer that a screen reads for one of ours', async () => {
@@ -150,6 +155,62 @@ it('does a tap once whose answer was lost, when it is sent again', async () => {
     how: 'refused',
     refusal: { code: 'changed' },
   });
+});
+
+it('adds somebody once for a double tap', async () => {
+  await signIn();
+  const add = () => client.api.addSomeone({ name: 'grandpa_joe' });
+  const both = await Promise.all([add(), add()]);
+  expect(both[0]).toMatchObject({ how: 'answer' });
+  expect(both[1]).toBe(both[0]);
+  const added = t
+    .records()
+    .view()
+    .people.filter(({ name }) => name === 'grandpa_joe');
+  expect(added).toHaveLength(1);
+  expect(sent.filter(({ route }) => route === 'POST /api/people')).toHaveLength(1);
+});
+
+it('follows no redirect of a sign-in before the app, and sends nothing elsewhere', async () => {
+  const listen = async (handler: RequestListener) => {
+    const server = createServer(handler);
+    leave.push(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  };
+  await signIn();
+  const { person } = await pageOf('pepper_moth');
+  const elsewhere: string[] = [];
+  const sign_in = await listen((request, response) => {
+    elsewhere.push(`${request.method} ${request.url}`);
+    response.end('{}');
+  });
+  for (const status of [302, 307]) {
+    let asked = 0;
+    front = await listen((request, response) => {
+      asked += 1;
+      request.resume();
+      response.writeHead(status, { location: `${sign_in}/?rd=${request.url}` }).end();
+    });
+    const accounts = [{ slot: 1, typed_name: null }] as const;
+    const ours = { how: 'unreached', why: 'not_ours' };
+    expect(await client.api.state(null)).toEqual(ours);
+    const tap = await client.api.makeAccounts(person.id, { seen: person.seen, accounts });
+    expect(tap).toMatchObject(ours);
+    if (tap.how !== 'unreached') throw new Error('It was answered.');
+    await tap.again();
+    // Each once, and what is read again after a change is read only while a screen shows it.
+    expect(asked).toBe(3);
+  }
+  expect(elsewhere).toEqual([]);
+  expect(client.session.now().how).toBe('signed_in');
+  // Nothing at all there is something else.
+  front = null;
+  losing = '/api/matches';
+  expect(await client.api.matches()).toEqual({ how: 'unreached', why: 'no_answer' });
 });
 
 it('ends when the server does not know the session any more, and the next sign-in works', async () => {

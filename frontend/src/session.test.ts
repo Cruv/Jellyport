@@ -12,12 +12,13 @@ import {
   state,
   visitor,
   type PretendServer,
-} from './pretend-server.js';
+} from './pretend-server.test-helper.js';
 
 const SEEN = 'seen-1' as Seen;
 const PERSON = 12 as PersonId;
 const LOGIN = { name: 'harbour', password: typedSecret('a typed password')! };
 const facts = { demo: false, setup: 'done', carried: null, build_revision: null };
+const ownerFacts = { ...facts, build_revision: 'a'.repeat(40) };
 
 let server: PretendServer;
 let client: Client;
@@ -48,12 +49,70 @@ describe('at the start', () => {
   it('says when it did not reach the server or was refused, and can be asked again', async () => {
     server.on('GET /api/session', (call) => call.fail());
     await client.api.session();
-    expect(now()).toEqual({ how: 'unreached' });
+    expect(now()).toEqual({ how: 'unreached', why: 'no_answer' });
     const away = refusal('media_offline', { server: 'jellyfin' });
     server.on('GET /api/session', (call) => call.answer(away, 502));
     await client.api.session();
     expect(now()).toEqual({ how: 'refused', refusal: away });
     await signedIn();
+  });
+
+  it('hands the token to nobody, whatever is called', async () => {
+    const setup = { session: visitor('TOKEN-3'), url: null, templates: [] };
+    server.on('GET /api/session', (call) => call.answer(visitor('TOKEN-1')));
+    server.on('POST /api/login', (call) => call.answer(owner('TOKEN-2')));
+    server.on('POST /api/logout', (call) => call.answer(visitor('TOKEN-3')));
+    server.on('GET /api/setup', (call) => call.answer(setup));
+    server.on('POST /api/setup/connect', (call) => call.answer(setup));
+    server.on('POST /api/setup/complete', (call) => call.answer(visitor('TOKEN-3')));
+    const { api } = client;
+    const key = typedSecret('key')!;
+    const outcomes = {
+      session: await api.session(),
+      login: await api.login(LOGIN),
+      logout: await api.logout(),
+      setup: await api.setup(),
+      connect: await api.setupConnect({ url: 'http://127.0.0.1:1', key }),
+      complete: await api.setupComplete({ template_id: null, public_url: null }),
+    };
+    for (const [name, outcome] of Object.entries(outcomes)) {
+      expect([name, outcome.how]).toEqual([name, 'answer']);
+      expect(JSON.stringify(outcome)).not.toMatch(/token/i);
+    }
+    expect(outcomes.login).toEqual({ how: 'answer', answer: { signed_in: true, ...ownerFacts } });
+    expect(outcomes.setup).toEqual({
+      how: 'answer',
+      answer: { session: { signed_in: false, ...facts }, url: null, templates: [] },
+    });
+    // Never called: the type check is the test.
+    const wrong = async () => {
+      const { session, login, setup: first } = outcomes;
+      // @ts-expect-error There is no token.
+      if (session.how === 'answer') return session.answer.token;
+      // @ts-expect-error There is no token.
+      if (login.how === 'answer') return login.answer.token;
+      // @ts-expect-error There is no token.
+      return first.how === 'answer' && first.answer.session.token;
+    };
+    expect(wrong).toBeTypeOf('function');
+  });
+
+  it('tells everybody, also when one of them throws, whose error is then seen', async () => {
+    const thrown: (() => void)[] = [];
+    vi.stubGlobal('queueMicrotask', (run: () => void) => thrown.push(run));
+    try {
+      const told = vi.fn();
+      client.session.subscribe(() => {
+        throw new Error('a screen');
+      });
+      client.session.subscribe(told);
+      await signedIn();
+      expect(told).toHaveBeenCalledTimes(1);
+      expect(thrown).toHaveLength(1);
+      expect(thrown[0]).toThrow('a screen');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('asks once when it is asked twice at the same time', async () => {
@@ -89,7 +148,7 @@ describe('signing in', () => {
 
   it('sends no password when the server is not there', async () => {
     server.on('GET /api/session', (call) => call.fail());
-    expect(await client.api.login(LOGIN)).toEqual({ how: 'unreached' });
+    expect(await client.api.login(LOGIN)).toEqual({ how: 'unreached', why: 'no_answer' });
     expect(server.to('POST /api/login')).toEqual([]);
   });
 
@@ -199,7 +258,7 @@ describe('the end of a session', () => {
   it('is not said when signing out did not reach the server: the cookie is still good', async () => {
     await withEverything();
     server.on('POST /api/logout', (call) => call.fail());
-    expect(await client.api.logout()).toEqual({ how: 'unreached' });
+    expect(await client.api.logout()).toEqual({ how: 'unreached', why: 'no_answer' });
     expect(now().how).toBe('signed_in');
   });
 
@@ -220,6 +279,55 @@ describe('the end of a session', () => {
     await vi.waitFor(() => expect(now()).toMatchObject({ how: 'signed_in', key: 2 }));
     expectNothingLeft();
     expect(server.to('PUT /api/settings/switches')).toHaveLength(1);
+  });
+
+  it('leaves nothing with a screen that holds on to a person from session to session', async () => {
+    await signedIn();
+    const held = client.person(PERSON);
+    server.on('POST /api/logout', (call) => call.answer(visitor('v')));
+    await client.api.logout();
+    await signedIn('owner-2');
+    held.subscribe(() => {});
+    server.last('GET /api/people/:id').answer(person('Marta'));
+    await vi.waitFor(() => expect(held.now().value).not.toBeNull());
+    await client.api.logout();
+    expect(held.now()).toEqual(nothing);
+    expect(client.person(PERSON)).toBe(held);
+  });
+
+  it('forgets the token too: nothing is sent with it any more', async () => {
+    await withEverything();
+    server.on('GET /api/session', (call) => call.fail());
+    const asked = client.api.matches();
+    server.last('GET /api/matches').answer(refusal('signed_out'), 401);
+    await asked;
+    void client.api.logout();
+    await vi.waitFor(() => server.last('POST /api/logout'));
+    expect(server.last('POST /api/logout').token).toBeUndefined();
+    // Nobody could say who is signed in now, and nobody asks again by itself.
+    expect(now()).toEqual({ how: 'signed_out', facts: null, because: 'signed_out' });
+  });
+
+  it('is not undone by an answer about the session that was under way', async () => {
+    await withEverything();
+    server.wait('GET /api/session');
+    const asked = client.api.session();
+    await vi.waitFor(() => expect(server.last('GET /api/session').open).toBe(true));
+    const early = server.last('GET /api/session');
+    const hows: string[] = [];
+    client.session.subscribe(() => hows.push(now().how));
+    const ending = client.api.matches();
+    server.last('GET /api/matches').answer(refusal('not_admin'), 403);
+    await ending;
+    server.on('GET /api/session', (call) => call.answer(visitor('v')));
+    early.answer(owner('owner-1'));
+    // Whoever asked gets the answer to the same question asked anew.
+    expect(await asked).toEqual({ how: 'answer', answer: { signed_in: false, ...facts } });
+    await vi.waitFor(() =>
+      expect(now()).toEqual({ how: 'signed_out', facts, because: 'not_admin' }),
+    );
+    expect(new Set(hows)).toEqual(new Set(['signed_out']));
+    expectNothingLeft();
   });
 
   it('does not come from an outage, nor from a refusal of any other kind', async () => {

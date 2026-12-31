@@ -31,7 +31,7 @@ export function pretendServer() {
       let done = false;
       const answerText = (text: string, status = 200) => {
         done = true;
-        resolve({ ok: status >= 200 && status < 300, text: async () => text });
+        resolve({ status, text: async () => text });
       };
       const call: Call = {
         route: `${init.method} ${path.replace(/\?.*$/, '').replace(/\/\d+(?=\/|$)/, '/:id')}`,

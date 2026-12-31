@@ -27,6 +27,8 @@ const startFailures: Readonly<Record<StartFailureCode, string>> = {
     'This data directory was made by demo mode and holds invented people. Jellyport does not use it for real: choose another directory, or empty this one and start again. Nothing was changed.',
   flag_invalid:
     'JELLYPORT_DEMO, JELLYPORT_OBSERVE_ONLY and JELLYPORT_SECURE_COOKIE must be true or false. One of them has another value, so Jellyport did not start.',
+  already_running:
+    'Another Jellyport is already using this data directory. Only one can use it at a time. Stop the other one, or wait until it has stopped, and start again. Nothing was changed.',
   data_dir_missing:
     'JELLYPORT_DATA_DIR is not set. Set it to the directory that holds the Jellyport database.',
   allowed_hosts_invalid:

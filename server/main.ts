@@ -24,6 +24,7 @@ import type {
   RunWork,
   SavedState,
 } from './contracts.js';
+import { createAutomation } from './automation.js';
 import { ImportCoordinator } from './daily-import-schedule.js';
 import { openRecords } from './db/index.js';
 import { claimDemoFolder, DemoServers, refuseDemoData } from './demo.js';
@@ -85,9 +86,10 @@ export interface AutomationParts {
 
 export interface AppOptions extends CreateAppOptions {
   /**
-   * CONTRACT: automation (task 3.1) is joined here, and until then nothing is automatic. It is
-   * called after each complete reading that an event or the clock began, never twice at once, and
-   * not at all in an observe-only start.
+   * In tests a stand-in for automation. Without it the app makes the real one (F), before the
+   * readings start, so that a Discord reading of before this start begins nothing. It is called
+   * after each complete reading that an event or the clock began, never twice at once, and is
+   * neither made nor called in an observe-only start.
    */
   readonly automation?: (parts: AutomationParts) => RunAutomation;
   /**
@@ -266,9 +268,19 @@ export async function createApp(options: AppOptions = {}): Promise<JellyportApp>
     }));
 
     // --- automation ---
+    const makeAutomation =
+      options.automation ??
+      ((given: AutomationParts) =>
+        createAutomation({
+          records: given.records,
+          observe_only,
+          run_work: given.run_work,
+          unanswered: given.unanswered,
+          log: given.log,
+        }));
     const automation = observe_only
       ? null
-      : (options.automation?.({ records, read, run_work: engine.run, unanswered, log }) ?? null);
+      : makeAutomation({ records, read, run_work: engine.run, unanswered, log });
     // DECISION: it is asked after a reading of `on_read` alone. Whatever it could act on is seen by
     // a reading first, and the clock of the readings brings one even when nothing happens.
     let wanted = false;

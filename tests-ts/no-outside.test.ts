@@ -72,6 +72,23 @@ describe('a name or an address that is not this machine', () => {
     expect(tried()).toEqual([`connect ${ADDRESS}`]);
   });
 
+  it.each(['126.255.255.255', '128.0.0.1', '::2', '::ffff:7eff:ffff'])(
+    'is not connected to just beside the addresses of this machine: %s',
+    async (host) => {
+      expect(await failure(net.connect(9, host))).toBe('ENOTFOUND');
+      expect(tried()).toEqual([`connect ${host}`]);
+    },
+  );
+
+  it.each(['127.300.1.1', '127.999.1.1', '::ffff:127.999.1.1'])(
+    'is not what only looks like an address of this machine: %s',
+    async (host) => {
+      await unknown(lookup(host));
+      expect(await failure(net.connect(9, host))).toBe('ENOTFOUND');
+      expect(tried()).toEqual([`lookup ${host}`]);
+    },
+  );
+
   it('is not connected to in its mapped form, nor by a WebSocket', async () => {
     expect(await failure(net.connect(9, `::ffff:${ADDRESS}`))).toBe('ENOTFOUND');
     expect(tried()).toEqual([`connect ::ffff:${ADDRESS}`]);
@@ -207,6 +224,9 @@ describe('what a test starts has the guard too', () => {
   const probe = join(folder, 'probe.cjs');
   writeFileSync(probe, `require('node:dns').lookup('${NAME}', () => {});`);
   const node = process.execPath;
+  /** The same as a program that needs no arguments. */
+  const probeProgram = join(folder, 'probe');
+  writeFileSync(probeProgram, `#!/bin/sh\nexec "${node}" "${probe}"\n`, { mode: 0o700 });
   const line = `"${node}" "${probe}"`;
   const ended = async (child: ChildProcess) => void (await once(child, 'close'));
   /** An environment of its own, in which nothing of this one is left. */
@@ -232,6 +252,42 @@ describe('what a test starts has the guard too', () => {
     expect(tried()).toEqual([`lookup ${NAME}`]);
     await start({});
     expect(tried()).toEqual([`lookup ${NAME}`]);
+  });
+
+  it('a process that is started without options, or with what Node passes over', () => {
+    vi.stubEnv('NODE_OPTIONS', '');
+    const { execFileSync, execSync, spawnSync } = childProcess;
+    const nothing = (() => {}) as never;
+    try {
+      for (const start of [
+        () => spawnSync(node, [probe]),
+        () => execSync(line),
+        () => execSync(line, nothing),
+        () => execFileSync(node, [probe]),
+        () => execFileSync(node, [probe], null as never),
+        () => execFileSync(node, [probe], nothing),
+        () => execFileSync(probeProgram),
+        () => execFileSync(probeProgram, nothing),
+      ]) {
+        start();
+        expect(tried(), String(start)).toEqual([`lookup ${NAME}`]);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('leaves it to Node to refuse wrong arguments', () => {
+    const wrong = 'x' as never;
+    const refused = expect.objectContaining({ code: 'ERR_INVALID_ARG_TYPE' });
+    for (const start of [childProcess.spawnSync, childProcess.execFileSync]) {
+      expect(() => start(node, wrong)).toThrow(refused);
+      expect(() => start(node, [probe], wrong)).toThrow(refused);
+      expect(() => start(node, [probe], [] as never)).toThrow(refused);
+    }
+    expect(() => childProcess.spawnSync(node, [probe], null as never)).toThrow(refused);
+    expect(() => childProcess.execSync(undefined as never)).toThrow(refused);
+    expect(tried()).toEqual([]);
   });
 
   it('a process that a process with an environment of its own starts with another', () => {
@@ -279,9 +335,40 @@ it('answers a name ending in .localhost itself', async () => {
   expect(tried()).toEqual([]);
 });
 
-it('lets this machine through', async () => {
-  await expect(lookup('localhost')).resolves.toMatchObject({ family: expect.any(Number) });
-  expect(tried()).toEqual([]);
+describe('this machine is let through', () => {
+  it('by its name', async () => {
+    await expect(lookup('localhost')).resolves.toMatchObject({ family: expect.any(Number) });
+    expect(tried()).toEqual([]);
+  });
+
+  it.each([
+    '127.0.0.1',
+    '2130706433',
+    '0x7f000001',
+    '0x7f.1',
+    '[::ffff:127.0.0.1]',
+    '[::ffff:7f00:1]',
+    '[0:0:0:0:0:FFFF:7F00:0001]',
+  ])('by its address, written as %s', async (host) => {
+    const server = http.createServer((_, response) => response.end('here'));
+    await once(server.listen(0, '127.0.0.1'), 'listening');
+    const { port } = server.address() as AddressInfo;
+    try {
+      expect(await (await fetch(`http://${host}:${port}/`)).text()).toBe('here');
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+    expect(tried()).toEqual([]);
+  });
+
+  it.each(['127.255.0.9', '::1', '0:0:0:0:0:0:0:1', '::ffff:127.0.0.1', '::', '0.0.0.0'])(
+    'by its address, also for a look-up: %s',
+    async (host) => {
+      await expect(lookup(host)).resolves.toMatchObject({ address: host });
+      expect(tried()).toEqual([]);
+    },
+  );
 });
 
 it('stays when a test resets or replaces everything that it can', async () => {

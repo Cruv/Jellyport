@@ -20,7 +20,13 @@
  *    `process.execve` puts in the place of this one with an environment of its own;
  *  - Node's own inner parts (`process.binding`, the handle of a socket), native add-ons, and joining
  *    a multicast group;
- *  - an attempt after the run has ended, by a process that outlived it: stopped, but nothing fails.
+ *  - the thread in which hooks of `module.register` run, when a test process itself registers them;
+ *  - a name that Node looks up for its inspector (`inspector.open`, `--inspect=name`);
+ *  - on purpose only: options whose `host` answers differently when it is read again.
+ * It stops, but nothing fails for:
+ *  - an attempt after the run has ended, by a process that outlived it;
+ *  - an attempt in a child with `--permission` that may not write files, so not the note either.
+ * While Vitest watches, an attempt after the last test is reported only when watching ends.
  * Only a lock of the operating system holds for those.
  */
 'use strict';
@@ -86,16 +92,16 @@ if (!globalThis[KEY]) {
   });
 
   const isLocalhostName = (host) => /\.localhost$/i.test(host);
-  const isLocal = (host) =>
-    host === undefined ||
-    host === null ||
-    host === '' ||
-    host === 'localhost' ||
-    host === '::1' ||
-    host === '::' ||
-    host === '0.0.0.0' ||
-    /^127\.\d+\.\d+\.\d+$/.test(host) ||
-    /^::ffff:127\.\d+\.\d+\.\d+$/i.test(host);
+  /** The addresses of this machine, however they are written, also IPv4 mapped into IPv6. */
+  const loopbacks = new net.BlockList();
+  loopbacks.addSubnet('127.0.0.0', 8);
+  loopbacks.addAddress('::1', 'ipv6');
+  /** No name (`undefined`, `null`, empty), `localhost`, "any" address, or one of `loopbacks`. */
+  const isLocal = (host) => {
+    if ([undefined, null, '', 'localhost', '::', '0.0.0.0'].includes(host)) return true;
+    const version = net.isIP(host);
+    return version !== 0 && loopbacks.check(host, `ipv${version}`);
+  };
 
   const note = (how, host) => {
     const what = `${how} ${String(host).replace(/\s/g, '?')}`;
@@ -243,12 +249,19 @@ if (!globalThis[KEY]) {
     }
     return spawn.call(this, options);
   };
+  const isOptions = (one) => typeof one === 'object' && one !== null && !Array.isArray(one);
   for (const name of ['spawnSync', 'execSync', 'execFileSync']) {
     const start = childProcess[name];
-    childProcess[name] = function (file, ...rest) {
-      const options = rest.find((one) => one && typeof one === 'object' && !Array.isArray(one));
-      const env = guarded(options?.env ?? process.env);
-      return start(file, ...rest.filter(Array.isArray), { ...options, env });
+    childProcess[name] = function (...given) {
+      // `execFileSync` passes over these, as if they were left out.
+      const passedOver = (one) => one === null || typeof one === 'function';
+      const args =
+        name === 'execFileSync' ? given.map((one) => (passedOver(one) ? undefined : one)) : given;
+      const at = name === 'execSync' || isOptions(args[1]) ? 1 : 2;
+      // Everything else stays as it came, so that Node refuses what is wrong. `execSync` takes all.
+      if (name === 'execSync' || args[at] === undefined || isOptions(args[at]))
+        args[at] = { ...args[at], env: guarded(args[at]?.env ?? process.env) };
+      return start(...args);
     };
   }
   threads.Worker = new Proxy(threads.Worker, {

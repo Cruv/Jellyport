@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 // `npm run dev` runs this first. A checkout's `data` folder can hold the owner's real
 // database, so development must name another folder in the environment itself: a value
-// that is only in `.env` does not count, because `.env.example` suggests `./data`.
+// that is only in `.env` does not count, because this check does not read that file.
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 function linkTarget(path) {

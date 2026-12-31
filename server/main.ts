@@ -144,10 +144,17 @@ export async function createApp(options: AppOptions = {}): Promise<JellyportApp>
   hostCheck(allowed_hosts);
   const data_dir = options.dataDir ?? env.JELLYPORT_DATA_DIR ?? '';
   if (!data_dir.trim()) throw new StartError('data_dir_missing');
-  const claim = demo ? claimDemoFolder(data_dir) : refuseDemoData(data_dir);
   if (demo) log('start demo');
   if (observe_only) log('start observe_only');
-  const records = await openRecords({ data_dir, observe_only });
+  let claim = undefined as ReturnType<typeof claimDemoFolder> | undefined;
+  const records = await openRecords({
+    data_dir,
+    observe_only,
+    once_held: () => {
+      if (demo) claim = claimDemoFolder(data_dir);
+      else refuseDemoData(data_dir);
+    },
+  });
   /** What has been started so far, for a start that fails half-way too. */
   const parts: Running = { records, log };
   try {

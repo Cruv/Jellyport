@@ -1985,6 +1985,7 @@ describe('secrets', () => {
       'jellyport-1.db-shm',
       'jellyport-1.db-wal',
       'jellyport-1.key',
+      'jellyport-1.lock',
     ]);
     for (const secret of Object.values(secrets)) {
       expect(readable).not.toContain(secret);
@@ -2232,6 +2233,7 @@ describe('a later upgrade', () => {
     expect(records.view()).toEqual(before);
     expect(statSync(copy).mtimeMs).toBe(time);
     // The code of version 1 does not open it any more.
+    records.close();
     await expect(openRecords({ data_dir: folder, observe_only: false })).rejects.toMatchObject({
       code: 'database_too_new',
     });

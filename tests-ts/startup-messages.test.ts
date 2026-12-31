@@ -60,7 +60,12 @@ it.skipIf(process.getuid?.() === 0)(
     const message = startupFailureDetail(await thrown(open));
     expect(message).toMatch(/^Permission denied\..* secret\.key /);
     expect(message).not.toContain(folder);
-    expect(readdirSync(folder).sort()).toEqual(['jellyport-1.key', 'jellyport.db', 'secret.key']);
+    expect(readdirSync(folder).sort()).toEqual([
+      'jellyport-1.key',
+      'jellyport-1.lock',
+      'jellyport.db',
+      'secret.key',
+    ]);
     const ours = Object.assign(new Error('x'), { code: 'EACCES', path: path('jellyport-1.key') });
     expect(startupFailureDetail(ours)).toMatch(/jellyport-1\.key/);
   },

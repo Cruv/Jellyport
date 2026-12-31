@@ -50,7 +50,7 @@ export function startupFailureDetail(error: unknown): string {
     case 'EPERM':
       if (namesOldFile(error))
         return 'Permission denied. The files of the earlier version, secret.key and jellyport.db, must be readable for the configured container user and group. They are only read, never changed.';
-      return 'Permission denied. Make the mounted data directory and its existing jellyport-1.db, journal files and jellyport-1.key owned by the configured container user and group.';
+      return 'Permission denied. Make the mounted data directory and its existing jellyport-1.db, journal files, jellyport-1.key and jellyport-1.lock owned by the configured container user and group.';
     case 'EROFS':
       return 'The data volume is read-only. Mount the Jellyport data directory with write access.';
     case 'ENOSPC':

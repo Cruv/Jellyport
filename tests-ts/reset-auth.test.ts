@@ -395,10 +395,17 @@ describe('disconnecting Jellyfin', () => {
     ]);
   });
 
-  it('works while the app has the database open, and the app sees it at once', async () => {
+  it('is refused while the app has the database open, and works once it is closed', async () => {
     const { directory, person } = await existingInstallation();
-    const app = await open(directory);
+    const running = await open(directory);
+    const before = everything(running);
+    const refused = reset(directory);
+    expect(refused).toMatchObject({ status: 1, stdout: '' });
+    expect(refused.stderr).toContain('Another Jellyport is already using this data directory.');
+    expect(everything(running)).toEqual(before);
+    running.close();
     expect(reset(directory).status).toBe(0);
+    const app = await open(directory);
     expect(app.setting('signin')).toEqual({ state: 'pending' });
     expect(app.connections().jellyfin).toMatchObject({ state: 'not_connected', key: null });
     app.change((change) => change.setKeep(person, 'free'));

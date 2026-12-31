@@ -21,6 +21,8 @@ export interface DataFiles {
   readonly folder: string;
   readonly database: string;
   readonly key: string;
+  /** Only `lock.ts` may open it. */
+  readonly lock: string;
   /** The new database until it is complete. */
   readonly unfinished: string;
   /** The start of the name of a folder for copies. */
@@ -36,6 +38,7 @@ export function dataFiles(data_dir: string): DataFiles {
     folder,
     database: join(folder, DATABASE),
     key: join(folder, 'jellyport-1.key'),
+    lock: join(folder, 'jellyport-1.lock'),
     unfinished: join(folder, `${DATABASE}.new`),
     copyFolder: join(folder, COPY_FOLDER),
     oldDatabase: join(folder, 'jellyport.db'),

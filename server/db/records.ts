@@ -63,7 +63,7 @@ export class SqliteRecords extends RecordsReader implements Records {
     }
   }
 
-  /** One moment, also if another program such as `reset-auth` writes at the same time. */
+  /** One moment, also if another program, such as a database browser, writes at the same time. */
   override view(): RecordsView {
     if (this.changing) return super.view();
     this.db.exec('BEGIN');

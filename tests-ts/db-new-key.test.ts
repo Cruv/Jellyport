@@ -66,7 +66,11 @@ it('never replaces the key that another start wrote meanwhile', async () => {
   expect(readFileSync(key, 'utf8')).toBe(OTHER);
   during.place = null;
   expect(await start()).toBe('new_installation');
-  expect(readdirSync(folder).sort()).toEqual(['jellyport-1.db', 'jellyport-1.key']);
+  expect(readdirSync(folder).sort()).toEqual([
+    'jellyport-1.db',
+    'jellyport-1.key',
+    'jellyport-1.lock',
+  ]);
 });
 
 it('is put in its place on a volume that cannot link too', async () => {
@@ -75,5 +79,9 @@ it('is put in its place on a volume that cannot link too', async () => {
   };
   expect(await start()).toBe('new_installation');
   expect(readFileSync(key, 'utf8')).toHaveLength(43);
-  expect(readdirSync(folder).sort()).toEqual(['jellyport-1.db', 'jellyport-1.key']);
+  expect(readdirSync(folder).sort()).toEqual([
+    'jellyport-1.db',
+    'jellyport-1.key',
+    'jellyport-1.lock',
+  ]);
 });

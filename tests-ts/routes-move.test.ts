@@ -25,23 +25,13 @@ const marks = (name: string) => {
 
 it('reads both files, and says so in the status', async () => {
   const status = async () => (await t.ask('GET /api/settings')).body.backups.status;
-  /** Until this file was read. The other one may be on its way, and only one is at a time. */
-  const read = async (file: 'jellyfin' | 'emby_history') => {
-    const until = Date.now() + 20_000;
-    for (;;) {
-      const now = (await status())[file];
-      if (now.last_good_at) return;
-      if (!now.running) {
-        const { status, body } = await t.ask('POST /api/backups/run', { file });
-        if (status !== 200) expect(body).toMatchObject({ code: 'busy' });
-      }
-      if (Date.now() > until) throw new Error(JSON.stringify(now));
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-  };
-  await read('jellyfin');
-  await read('emby_history');
-  expect(await status()).toMatchObject({ helper: true });
+  await t.files();
+  const time = expect.any(String);
+  expect(await status()).toMatchObject({
+    helper: true,
+    jellyfin: { last_good_at: time, last_made_at: time, last_read_at: time },
+    emby_history: { last_good_at: time },
+  });
   expect(t.writes().map(({ call }) => call)).toEqual(['make_backup']);
 }, 30_000);
 
@@ -119,7 +109,7 @@ it('ends Emby after a last copy, tells the person once, and is refused after tha
   const ended = await end('juniper', pairs, { request_id, seen });
   expect(ended).toMatchObject({ status: 202, body: { kind: 'end_emby' } });
   // The last copy wants a file from after this tap. Emby is off as soon as that one is read.
-  await t.until(() => t.account('emby', 'juniper').is_on === false);
+  await t.workIs(ended.body.id, () => t.account('emby', 'juniper').is_on === false);
   expect(t.world.emby.state.get('juniper').policy.IsDisabled).toBe(true);
   const { work } = await t.page('juniper');
   expect(work[0]).toMatchObject({ kind: 'end_emby' });
@@ -142,7 +132,7 @@ it('stops an End Emby whose file never came, and asks only about somebody who st
   use(false);
   const ended = await t.tap('POST /api/people/:id/end-emby', 'bramble', { pairs });
   expect(ended.status).toBe(202);
-  await t.until(() => t.work(ended.body.id).waits_for === 'next_emby_file');
+  await t.workIs(ended.body.id, ({ waits_for }) => waits_for === 'next_emby_file');
   use(true);
   // It waits and has sent nothing, so the engine would stop it. But no page offers that.
   expect(
@@ -170,7 +160,7 @@ it('stops an End Emby whose file never came, and asks only about somebody who st
   t.forget();
   await t.signIn();
   await t.ask('POST /api/refresh');
-  await t.until(() => t.work(ended.body.id).state === 'stopped');
+  await t.workIs(ended.body.id, ({ state }) => state === 'stopped');
   const codes = async (name: string) =>
     (await t.page(name)).needs.map((need) =>
       need.code === 'work_stopped' ? [need.code, need.facts.refusal.code] : [need.code],

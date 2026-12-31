@@ -396,11 +396,11 @@ describe('the command', () => {
       expect(() => verifyBackup(source, live)).toThrow(/separate from the operating/);
     expect(() => verifyBackup(live, inside)).toThrow(/separate from the operating/);
     for (const folder of [live, backup]) {
-      const before = readdirSync(folder);
+      const before = readdirSync(folder).sort();
       expect(() => verifyBackup(backup, live, join(folder, 'never'))).toThrow(
         /outside the operating/,
       );
-      expect(readdirSync(folder)).toEqual(before);
+      expect(readdirSync(folder).sort()).toEqual(before);
     }
     const result = verify(['--backup', live], live);
     expect(result.status).toBe(1);

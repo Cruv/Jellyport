@@ -39,7 +39,8 @@ const helpers: { child: ChildProcess; closed: Promise<number | null> }[] = [];
 async function stopHelper(helper: (typeof helpers)[number]): Promise<number | null> {
   if (helper.child.exitCode === null && helper.child.signalCode === null)
     helper.child.kill('SIGTERM');
-  const timer = setTimeout(() => helper.child.kill('SIGKILL'), 2_000);
+  // Only so that none is left behind. It ends by itself, at once here and later on a slow machine.
+  const timer = setTimeout(() => helper.child.kill('SIGKILL'), 30_000);
   try {
     return await helper.closed;
   } finally {
@@ -51,18 +52,26 @@ afterEach(async () => {
   await Promise.allSettled(helpers.splice(0).map(stopHelper));
   for (const directory of directories.splice(0))
     await rm(directory, { recursive: true, force: true });
-});
+}, 45_000);
 
-async function waitFor<T>(read: () => Promise<T>): Promise<T> {
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline) {
+/**
+ * Until this can be read, or the helper is gone. How fast it works is up to the machine: it looks every
+ * two seconds and starts a process for each capture. One that lives and never answers ends with the
+ * time of the test.
+ */
+async function waitFor<T>(helper: (typeof helpers)[number], read: () => Promise<T>): Promise<T> {
+  let gone = false;
+  const ends = () => void (gone = true);
+  helper.closed.then(ends, ends);
+  for (;;) {
+    const last = gone;
     try {
       return await read();
     } catch {
+      if (last) throw new Error('The synthetic helper ended without this answer.');
       await delay(20);
     }
   }
-  throw new Error('The synthetic helper did not complete within its bounded test deadline.');
 }
 async function hash(path: string): Promise<string> {
   return createHash('sha256')
@@ -231,7 +240,7 @@ syncBuiltinESMExports();
       }),
     };
     helpers.push(helper);
-    const status = await waitFor(() =>
+    const status = await waitFor(helper, () =>
       readEnvelope<{ capture_method: string; plugin_backup_schema: string }>(
         join(exchange, 'helper.status'),
         key,
@@ -239,7 +248,7 @@ syncBuiltinESMExports();
     );
     expect(status.capture_method).toBe('plugin_backup');
     expect(status.plugin_backup_schema).toBe(SNAPSHOT_PROJECTION_SCHEMA);
-    const firstRejected = await waitFor(() =>
+    const firstRejected = await waitFor(helper, () =>
       readEnvelope<CaptureResult>(join(exchange, `${firstFailure.id}.result`), key),
     );
     expect(firstRejected).toMatchObject({
@@ -251,7 +260,7 @@ syncBuiltinESMExports();
     expect((await readdir(exchange)).filter((name) => name.endsWith('.db.enc'))).toEqual([]);
     await rename(withheld, full);
     await writeEnvelope(join(exchange, `${request.id}.request`), request, key);
-    const result = await waitFor(() =>
+    const result = await waitFor(helper, () =>
       readEnvelope<CaptureResult>(join(exchange, `${request.id}.result`), key),
     );
     expect(result, stderr).toMatchObject({
@@ -273,7 +282,7 @@ syncBuiltinESMExports();
       projection = join(directory, 'decrypted-projection.db');
     const retainedHash = await hash(encrypted);
     await writeEnvelope(join(exchange, `${wrongMethod.id}.request`), wrongMethod, key);
-    const rejected = await waitFor(() =>
+    const rejected = await waitFor(helper, () =>
       readEnvelope<CaptureResult>(join(exchange, `${wrongMethod.id}.result`), key),
     );
     expect(rejected).toMatchObject({
@@ -301,17 +310,13 @@ syncBuiltinESMExports();
       database.close();
     }
     vi.stubEnv('NODE_OPTIONS', `--import=${pathToFileURL(guard).href}`);
-    const history = await snapshotProcess<SnapshotHistoryResult>(
-      {
-        operation: 'read',
-        path: projection,
-        user_id: GUID,
-        identities: result.identities,
-        scope: 'complete',
-      },
-      undefined,
-      3_000,
-    );
+    const history = await snapshotProcess<SnapshotHistoryResult>({
+      operation: 'read',
+      path: projection,
+      user_id: GUID,
+      identities: result.identities,
+      scope: 'complete',
+    });
     expect(history.diagnostics).toEqual({
       unsupported_state_items: 1,
       invalid_resume_positions: 1,
@@ -344,7 +349,7 @@ syncBuiltinESMExports();
     expect(await hash(join(data, 'users.db'))).toBe(originalUsers);
     await expect(stat(marker)).rejects.toMatchObject({ code: 'ENOENT' });
   },
-  10_000,
+  60_000,
 );
 
 it.each(['file_copy', 'sqlite_online_backup'] as const)(
@@ -431,7 +436,7 @@ if (process.argv[1]?.endsWith('/snapshot-worker.ts') && existsSync(${JSON.string
         }),
       };
       helpers.push(helper);
-      const status = await waitFor(() =>
+      const status = await waitFor(helper, () =>
         readEnvelope<{ capture_method: string }>(join(exchange, 'helper.status'), key),
       );
       expect(status.capture_method).toBe(method);
@@ -445,7 +450,9 @@ if (process.argv[1]?.endsWith('/snapshot-worker.ts') && existsSync(${JSON.string
         });
         expect(result.binding.version).toBe(versions[index]);
       }
-      const capturesBefore = (await readdir(exchange)).filter((name) => name.endsWith('.db.enc'));
+      const captures = async () =>
+        (await readdir(exchange)).filter((name) => name.endsWith('.db.enc')).sort();
+      const capturesBefore = await captures();
       expect(capturesBefore).toHaveLength(2);
       const hashes = await Promise.all(capturesBefore.map((name) => hash(join(exchange, name))));
 
@@ -461,9 +468,7 @@ if (process.argv[1]?.endsWith('/snapshot-worker.ts') && existsSync(${JSON.string
       expect(library.prepare('PRAGMA integrity_check').get()?.integrity_check).toBe('ok');
       expect((await capture()).ok).toBe(false);
 
-      expect((await readdir(exchange)).filter((name) => name.endsWith('.db.enc'))).toEqual(
-        capturesBefore,
-      );
+      expect(await captures()).toEqual(capturesBefore);
       expect(await Promise.all(capturesBefore.map((name) => hash(join(exchange, name))))).toEqual(
         hashes,
       );
@@ -487,12 +492,14 @@ if (process.argv[1]?.endsWith('/snapshot-worker.ts') && existsSync(${JSON.string
         return request.id;
       }
       async function captured(id: string) {
-        return waitFor(() => readEnvelope<CaptureResult>(join(exchange, `${id}.result`), key));
+        return waitFor(helper, () =>
+          readEnvelope<CaptureResult>(join(exchange, `${id}.result`), key),
+        );
       }
       async function capture() {
         return captured(await submit());
       }
     }
   },
-  15_000,
+  60_000,
 );

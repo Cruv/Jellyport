@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   GateRefused,
   Login,
@@ -53,7 +53,13 @@ let now: number;
 let connected: Record<MediaServer, boolean>;
 let template_id: string | null;
 let recorded: Login | null;
-const workload = new MediaWorkload();
+/**
+ * How long a gate waits for an answer. No case waits that long: where it matters, its end is made to
+ * come. A number that nothing else uses, so that a timer can be known by it.
+ */
+const PATIENCE_MS = 29_000;
+/** Nothing here is about a slow Emby, which would also stop the reads of every later case. */
+const workload = new MediaWorkload({ slowMs: PATIENCE_MS, maxReadMs: PATIENCE_MS });
 const opened: MediaGate[] = [];
 
 const secret = (value: string) => value as Secret;
@@ -83,7 +89,7 @@ function makeGate(options: Partial<MediaGateOptions> = {}): MediaGate {
     workload,
     client_factory: null,
     now: () => now,
-    timeout_ms: 2_000,
+    timeout_ms: PATIENCE_MS,
     ...options,
   });
   opened.push(made);
@@ -166,6 +172,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const made of opened.splice(0)) made.close();
   await Promise.all([jellyfin.close(), emby.close()]);
 });
@@ -340,7 +347,6 @@ describe('reading', () => {
 
     it.each([
       ['no answer', () => 'lost', 'media_offline'],
-      ['a server that hangs', () => 'hangs', 'media_offline'],
       ['a 500', () => 500, 'media_offline'],
       ['a 404', () => 404, 'unexpected'],
       ['a redirect', () => 302, 'unexpected'],
@@ -356,11 +362,23 @@ describe('reading', () => {
       ],
     ] as [string, () => Fault, string][])('%s keeps the key here', async (_, before, code) => {
       server().before = before;
-      const from = makeGate({ timeout_ms: 150 });
-      expect(await identify(server().server_id, from)).toMatchObject({
+      expect(await identify(server().server_id)).toMatchObject({ ok: false, refusal: { code } });
+      expect(paths()).toEqual([PUBLIC]);
+      expect(keyed()).toEqual([false]);
+    });
+
+    it('a server that hangs keeps the key here, once the time is over', async () => {
+      const over = new AbortController();
+      const limit = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(over.signal);
+      server().before = () => {
+        over.abort(new DOMException('The time is over.', 'TimeoutError'));
+        return 'hangs';
+      };
+      expect(await identify(server().server_id)).toMatchObject({
         ok: false,
-        refusal: { code },
+        refusal: { code: 'media_offline' },
       });
+      expect(limit.mock.calls).toEqual([[PATIENCE_MS]]);
       expect(paths()).toEqual([PUBLIC]);
       expect(keyed()).toEqual([false]);
     });
@@ -1032,12 +1050,16 @@ describe('turning on and off', () => {
   it('does not know the result when the answer never comes or the gate is closed', async () => {
     const target = targetOf('emby', emby.add(NAME));
     const plan = await planned(target, false);
-    emby.before = ({ method }) => (method === 'POST' ? 'hangs' : undefined);
     const unknown = { state: 'unknown', refusal: { code: 'media_offline' } };
-    const impatient = makeGate({ timeout_ms: 150 });
-    expect(await impatient.switchAccount(committed('turn_off', target), plan)).toMatchObject(
-      unknown,
-    );
+    // The time that the app gave this request is over once it is there, and not before.
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    emby.before = ({ method }) => {
+      if (method !== 'POST') return undefined;
+      const [over] = timers.mock.calls.filter(([, ms]) => ms === PATIENCE_MS).at(-1)!;
+      over();
+      return 'hangs';
+    };
+    expect(await gate.switchAccount(committed('turn_off', target), plan)).toMatchObject(unknown);
     emby.before = ({ method }) => {
       if (method !== 'POST') return undefined;
       gate.close();

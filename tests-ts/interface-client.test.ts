@@ -15,6 +15,8 @@ let cookies: Map<string, string>;
 let sent: { readonly route: string; readonly body: string | null }[];
 /** The answers to this path are lost on their way, after the server did what it was asked. */
 let losing: string | null;
+/** The next answer to this path is on its way until then, after the server did what it was asked. */
+let holding: { readonly path: string; readonly until: Promise<void> } | null;
 /** What stands before the app, once its own sign-in is over. */
 let front: string | null;
 let client: Client;
@@ -22,6 +24,8 @@ const leave: (() => void)[] = [];
 
 const browser: Fetch = async (path, init) => {
   sent.push({ route: `${init.method} ${path}`, body: init.body });
+  const held = holding?.path === path ? holding : null;
+  if (held) holding = null;
   const response = await fetch((front ?? t.url) + path, {
     ...init,
     headers: {
@@ -35,6 +39,7 @@ const browser: Fetch = async (path, init) => {
     if (value) cookies.set(name, value);
     else cookies.delete(name);
   }
+  await held?.until;
   if (path === losing) {
     await response.text();
     throw new TypeError('fetch failed');
@@ -55,6 +60,7 @@ beforeEach(async () => {
   cookies = new Map();
   sent = [];
   losing = null;
+  holding = null;
   front = null;
   client = createClient({ fetch: browser, page: { hidden: () => false, onTurn: () => () => {} } });
 });
@@ -183,6 +189,42 @@ it('leaves a question once for a double tap, and tells nobody that something cha
   expect(sent.filter(({ route }) => route.endsWith('/leave'))).toHaveLength(1);
   // Later it is another request, and what it was about is over.
   expect(await leaveIt()).toMatchObject({ how: 'refused', refusal: { code: 'changed' } });
+});
+
+it('does a change again that was undone while its first answer was on its way', async () => {
+  await signIn();
+  const present = async () => {
+    const outcome = await client.api.settings();
+    if (outcome.how !== 'answer') throw new Error('Not answered: ' + JSON.stringify(outcome));
+    return outcome.answer.backups;
+  };
+  const keep = async (days: number) => {
+    const { seen, jellyfin, emby_history } = await present();
+    return () => client.api.saveBackups({ seen, jellyfin, emby_history, keep: days });
+  };
+  const saved = () => t.records().setting('backups').keep;
+  const { seen, keep: before } = await present();
+  expect(before).not.toBe(8);
+
+  let arrive = () => {};
+  holding = {
+    path: '/api/settings/backups',
+    until: new Promise((resolve) => (arrive = resolve)),
+  };
+  const first = (await keep(8))();
+  await t.until(() => saved() === 8);
+  expect(await (await keep(before))()).toMatchObject({ how: 'answer' });
+  expect(saved()).toBe(before);
+  // Everything is as it was, so `seen` is too, and the third is the same request as the first.
+  expect((await present()).seen).toBe(seen);
+  const third = await (await keep(8))();
+  expect(third).toMatchObject({ how: 'answer', answer: { backups: { keep: 8 } } });
+  expect(saved()).toBe(8);
+  arrive();
+  expect(await first).toMatchObject({ how: 'answer' });
+  const saves = sent.filter(({ route }) => route === 'PUT /api/settings/backups');
+  expect(saves).toHaveLength(3);
+  expect(saves[2]).toEqual(saves[0]);
 });
 
 it('follows no redirect of a sign-in before the app, and sends nothing elsewhere', async () => {

@@ -255,6 +255,34 @@ describe('a tap that creates work', () => {
     expect(new Set(bodies()).size).toBe(1);
   });
 
+  it('is sent when the same one is under way, but another change was begun after it', () => {
+    const keep = (to: 'free' | 'plan') => api.keep(id, { seen, keep: to });
+    const first = keep('free');
+    void keep('plan');
+    const third = keep('free');
+    expect(third).not.toBe(first);
+    expect(server.calls.slice(1).map(({ body }) => body)).toMatchObject([
+      { keep: 'free' },
+      { keep: 'plan' },
+      { keep: 'free' },
+    ]);
+    // The last one is what a double tap joins, and a change on any other route comes between too.
+    expect(keep('free')).toBe(third);
+    void api.stopWork(work, { seen });
+    expect(keep('free')).not.toBe(third);
+    const ids = server
+      .to('POST /api/people/:id/keep')
+      .map(({ body }) => (body as { request_id: string }).request_id);
+    expect(new Set(ids).size).toBe(4);
+  });
+
+  it('is still one tap when something was only asked in between', () => {
+    const first = tap();
+    void api.state(null);
+    void api.refresh();
+    expect(tap()).toBe(first);
+  });
+
   it('of the session before is not joined by one of the next', async () => {
     const first = tap();
     let second: Promise<unknown> | null = null;
@@ -375,17 +403,32 @@ describe('a change that creates no work', () => {
 });
 
 it('joins a double tap on every route that changes something', () => {
-  const session = ['session', 'login', 'logout', 'setup', 'setupConnect', 'setupComplete'];
+  // `refresh` and `lookInDiscord` only look, and have tests of their own.
+  const others = [
+    'session',
+    'login',
+    'logout',
+    'setup',
+    'setupConnect',
+    'setupComplete',
+    'refresh',
+    'lookInDiscord',
+  ];
   const changes = Object.entries(EACH).flatMap(([name, send]) => {
     const before = server.calls.length;
-    if (session.includes(name)) return [];
+    if (others.includes(name)) return [];
     const first = send();
     if (server.last(server.calls.at(-1)!.route).init.method === 'GET') return [];
     expect([name, send() === first]).toEqual([name, true]);
     expect([name, server.calls.length - before]).toEqual([name, 1]);
     return [server.calls.at(-1)!.route];
   });
-  const elsewhere = ['POST /api/login', 'POST /api/logout'];
+  const elsewhere = [
+    'POST /api/login',
+    'POST /api/logout',
+    'POST /api/refresh',
+    'POST /api/settings/discord/look',
+  ];
   expect(changes.sort()).toEqual(
     ROUTES.filter(
       (route) =>
@@ -394,6 +437,19 @@ it('joins a double tap on every route that changes something', () => {
         !elsewhere.includes(route),
     ).sort(),
   );
+});
+
+it('asks for a new reading each time, also while one is under way', () => {
+  // What was put right since the first began is only in the next, for which the server sees.
+  expect(api.refresh()).not.toBe(api.refresh());
+  expect(server.to('POST /api/refresh')).toHaveLength(2);
+});
+
+it('looks in Discord anew each time, also while a look is under way', () => {
+  // A role that was made since the first began is only in the next.
+  const look = () => api.lookInDiscord({ token: key, server_id: '10000' as DiscordId });
+  expect(look()).not.toBe(look());
+  expect(server.to('POST /api/settings/discord/look')).toHaveLength(2);
 });
 
 it('reads an empty field for a key as "keep the saved one"', () => {

@@ -52,35 +52,6 @@ export const typedSecret = (typed: string): Secret | null => (isSecret(typed) ? 
 
 export type Api = ReturnType<typeof createApi>;
 
-/**
- * DECISION: a double tap is one tap. For the changes of one route: while one is under way, another
- * with the same ID and content in the same session is the same one, with one request and one
- * outcome for both. Without this the second would be done twice, or be told that something changed.
- */
-function oneAtATime<T>() {
-  interface UnderWay {
-    readonly within: AbortSignal;
-    readonly ended: Promise<T>;
-  }
-  const under_way = new Map<string, UnderWay>();
-  return (what: string, within: AbortSignal, send: () => Promise<T>): Promise<T> => {
-    const there = under_way.get(what);
-    if (there?.within === within) return there.ended;
-    // What is sent again after its session is refused, and takes no place of one of the next.
-    if (within.aborted) return send();
-    const deliver = async (): Promise<T> => {
-      const outcome = await send();
-      // Before anybody hears of the end, so that what they tap then is a new tap. The next session
-      // can have the same one under way by now.
-      if (under_way.get(what) === mine) under_way.delete(what);
-      return outcome;
-    };
-    const mine: UnderWay = { within, ended: deliver() };
-    under_way.set(what, mine);
-    return mine.ended;
-  };
-}
-
 /** `changed` is called after every change, however it ended. */
 export function createApi(session: Session, changed: () => void) {
   const { call } = session;
@@ -99,10 +70,51 @@ export function createApi(session: Session, changed: () => void) {
     changed();
     return outcome;
   }
-  function plain<R extends PlainRoute | 'POST /api/refresh'>(route: R) {
+
+  /** How many changes were begun in this page, whatever their route. */
+  let begun = 0;
+  /**
+   * DECISION: a double tap is one tap. Of the changes of one route: while one is under way, another
+   * with the same ID and content in the same session is the same one, with one request and one
+   * outcome for both. Without this the second would be done twice, or be told that something changed.
+   *
+   * That goes only for the change that was begun last, whatever its route. After free access, the plan
+   * and free access again, the third is no double tap: joined to the first, it would be called done
+   * and the plan would stay. `seen` does not tell them apart, because it is the old one again once the
+   * facts are. The cost: a tap that hangs, another change and the first tap again are two requests.
+   * Questions do not count, and neither do `refresh` and `lookInDiscord`, which only look: they are
+   * never joined, because what was put right since the first began is only in the next.
+   */
+  function oneAtATime<T>() {
+    interface UnderWay {
+      readonly nth: number;
+      readonly what: string;
+      readonly within: AbortSignal;
+      readonly ended: Promise<T>;
+    }
+    let last: UnderWay | null = null;
+    return (what: string, within: AbortSignal, send: () => Promise<T>): Promise<T> => {
+      if (last?.nth === begun && last.what === what && last.within === within) return last.ended;
+      // What is sent again after its session is refused, and takes no place of one of the next.
+      if (within.aborted) return send();
+      const deliver = async (): Promise<T> => {
+        const outcome = await send();
+        // Before anybody hears of the end, so that what they tap then is a new tap. Another one can
+        // be under way by now.
+        if (last === mine) last = null;
+        return outcome;
+      };
+      begun += 1;
+      const mine: UnderWay = { nth: begun, what, within, ended: deliver() };
+      last = mine;
+      return mine.ended;
+    };
+  }
+
+  function plain<R extends PlainRoute>(route: R) {
     const join = oneAtATime<Outcome<RouteAnswers[R]>>();
-    return (id: number | undefined, sent: object | undefined) => {
-      const body = sent && JSON.stringify(sent);
+    return (id: number | undefined, sent: RouteBodies[R]) => {
+      const body = JSON.stringify(sent);
       const within = session.life();
       return join(JSON.stringify([id, body]), within, () => change(route, id, body, within));
     };
@@ -143,7 +155,6 @@ export function createApi(session: Session, changed: () => void) {
     const send = tap(route);
     return (sent: TapBodies[R]) => send(undefined, sent);
   };
-  const refresh = plain('POST /api/refresh');
 
   return {
     // The session and the first setup.
@@ -161,7 +172,8 @@ export function createApi(session: Session, changed: () => void) {
       call('GET /api/people/:id', { id, signals: [signal] }),
     history: ({ before, person, find }: RouteQueries['GET /api/history'], signal?: AbortSignal) =>
       call('GET /api/history', { query: { before, person, find }, signals: [signal] }),
-    refresh: () => refresh(undefined, undefined),
+    /** Never joined: whoever asks during a reading gets the next one, for which the server sees. */
+    refresh: () => change('POST /api/refresh', undefined, undefined, session.life()),
 
     // One person.
     addSomeone: tapAlone('POST /api/people'),
@@ -200,7 +212,9 @@ export function createApi(session: Session, changed: () => void) {
     saveSwitch: save('PUT /api/settings/switches'),
     disconnectEmby: save('POST /api/settings/emby/disconnect'),
     forgetEmby: save('POST /api/settings/emby/forget'),
-    lookInDiscord: save('POST /api/settings/discord/look'),
+    /** Never joined, like `refresh`: it only looks, and a role made since is only in the next. */
+    lookInDiscord: (sent: RouteBodies['POST /api/settings/discord/look']) =>
+      change('POST /api/settings/discord/look', undefined, JSON.stringify(sent), session.life()),
     runBackup: save('POST /api/backups/run'),
     releaseBackup: save('POST /api/backups/release'),
   };

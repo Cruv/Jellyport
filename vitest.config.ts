@@ -11,6 +11,7 @@ export default defineConfig({
     ],
     // Nothing a test does leaves this machine, and a test that tries fails.
     setupFiles: ['tests-ts/fixtures/no-outside-setup.ts'],
+    globalSetup: ['tests-ts/fixtures/no-outside-run.ts'],
     testTimeout: 15000,
     hookTimeout: 15000,
   },

@@ -161,7 +161,7 @@ jobs:
           build-args: JELLYPORT_REVISION=${{ needs.verify.outputs.sha }}
           labels: |
             org.opencontainers.image.title=Jellyport
-            org.opencontainers.image.description=Jellyfin accounts for the members of a Discord server, and the move from Emby
+            org.opencontainers.image.description=Jellyfin accounts for the members of a Discord server and the move from Emby
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ needs.verify.outputs.sha }}
             org.opencontainers.image.version=${{ steps.package.outputs.version }}

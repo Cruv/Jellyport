@@ -111,11 +111,16 @@ jobs:
       - name: Install the profile's browser
         run: npx playwright install --with-deps ${{ matrix.browser }}
       # e2e/ holds only its fixtures until the first browser test is written. From the first other
-      # file on, the tests run, and finding none is a failure.
+      # file on, the tests run, and finding none is a failure. On main it is one already now, because
+      # a green run there publishes the image, and the live server pulls it by itself.
       - name: Look for browser tests
         id: browser_tests
         run: |
           if [ "$(ls -A e2e)" = fixtures.ts ]; then
+            if [ "$GITHUB_REF" = refs/heads/main ]; then
+              echo '::error::There is no browser test yet. Without one, main must not publish an image.'
+              exit 1
+            fi
             echo '::notice::There is no browser test yet, so none was run.'
             echo 'none_yet=true' >> "$GITHUB_OUTPUT"
           fi

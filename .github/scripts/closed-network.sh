@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Runs a command in a network of its own that holds only this machine's loopback:
 #   bash .github/scripts/closed-network.sh npm test
-# Nothing a test does can leave the machine then, whatever program it starts. If the closed network
-# cannot be made, this fails and the command does not run.
+# If the closed network cannot be made, this fails and the command does not run.
+#
+# No program that the command starts has another network then, and none can become root to get one.
+# Not closed is what is reached through a file: a program that may use the socket of Docker could ask
+# Docker to go out for it. No test does that.
 set -euo pipefail
 
 fail() {
@@ -12,11 +15,11 @@ fail() {
 
 case "${1-}" in
   --as-root)
-    # In the new network, still as root: bring loopback up, and give the rights back.
+    # In the new network, still as root: bring loopback up, and give the rights back for good.
     user=$2 group=$3
     shift 3
     ip link set dev lo up || fail 'loopback did not come up.'
-    exec setpriv --reuid="$user" --regid="$group" --init-groups -- "$@"
+    exec setpriv --reuid="$user" --regid="$group" --init-groups --no-new-privs -- "$@"
     ;;
   --closed)
     # In the new network, as the user who asked. It is looked at before anything runs.

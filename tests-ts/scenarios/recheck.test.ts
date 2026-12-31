@@ -116,7 +116,11 @@ describe('R1. A message that does not arrive', () => {
       );
       expect(asked).toHaveLength(1);
       const account = s.t.account('jellyfin', 'pepper_moth');
-      expect(asked[0]!.facts).toMatchObject({ account: { id: account.id } });
+      // The owner is told which of the two it was, and decides: it may have arrived.
+      expect(asked[0]).toMatchObject({
+        facts: { account: { id: account.id }, state },
+        answers: ['send', 'show', 'received'],
+      });
       // Sent once more, it arrives, and nothing is asked any more.
       await s.does('POST /api/people/:id/login/send', 'pepper_moth', { account: account.id });
       expect(await s.asked('pepper_moth')).toEqual([]);

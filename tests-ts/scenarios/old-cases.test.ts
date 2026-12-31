@@ -94,6 +94,10 @@ it('no route takes a field too few, too many or of another type, or repeats or r
   ];
   const changing = ROUTES.filter((route) => !route.startsWith('GET '));
   expect([...Object.keys(RIGHT), ...others].sort()).toEqual([...changing].sort());
+  // Five seconds after Discord is there the app reads it by itself. That has begun after this wait,
+  // and the refresh ends only after it. So nothing is left to be read while the calls are counted.
+  await new Promise((resolve) => setTimeout(resolve, 5_100));
+  await s.ask('POST /api/refresh');
   const saved = s.t.saved();
   const before = s.world.calls.length;
   let tried = 0;

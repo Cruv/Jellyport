@@ -1,331 +1,391 @@
+/**
+ * Proves that a running demo works, through HTTP alone: `node scripts/smoke.mjs <address> [revision]`.
+ * It takes an owner's first day through a demo that nobody has used yet, and sees every question and
+ * every offer on the way. The lists of routes and codes are read from the source beside it.
+ *
+ * `scripts/smoke-setup.mjs` uses the exported parts. Importing this file runs nothing.
+ */
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { readFileSync, realpathSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 
-const base = new URL(process.argv[2] ?? 'http://127.0.0.1:8000');
-assert(
-  ['localhost', '127.0.0.1', '[::1]'].includes(base.hostname),
-  'Smoke tests must target a local demo.',
-);
-for (let attempt = 0; ; attempt++) {
-  try {
-    const response = await fetch(new URL('/health', base), { signal: AbortSignal.timeout(1000) });
-    if (response.ok) break;
-  } catch {
-    /* Wait for the owned demo container to start. */
-  }
-  assert(attempt < 150, 'Demo server did not become healthy.');
-  await delay(200);
+/** The texts in one list of a source file. */
+function listIn(file, name) {
+  const source = readFileSync(new URL(`../server/http/${file}`, import.meta.url), 'utf8');
+  const list = new RegExp(`const ${name} = \\[([^\\]]*)\\]`).exec(source)?.[1];
+  assert(list, `${name} is not in ${file}.`);
+  return [...list.replace(/\/\/.*$/gm, '').matchAll(/'([^']+)'/g)].map(([, text]) => text);
 }
-let cookie = '',
-  csrf = '';
-async function request(path, method = 'GET', payload, expectedStatus) {
-  const response = await fetch(new URL(path, base), {
-    method,
-    signal: AbortSignal.timeout(5000),
-    headers: {
-      ...(cookie ? { Cookie: cookie } : {}),
-      ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
-      ...(payload !== undefined ? { 'Content-Type': 'application/json' } : {}),
-    },
-    body: payload === undefined ? undefined : JSON.stringify(payload),
-  });
-  const setCookie = response.headers.get('set-cookie');
-  if (setCookie) cookie = setCookie.split(';')[0];
-  assert(response.ok, `${method} ${path} failed with HTTP ${response.status}`);
-  if (expectedStatus !== undefined) assert.equal(response.status, expectedStatus);
-  return response.json();
+/** Every route that needs a session. */
+export function guardedRoutes() {
+  const open = [...listIn('guard.ts', 'OPEN_PAGES'), ...listIn('guard.ts', 'OPEN_API')];
+  return listIn('answers.ts', 'ROUTES').filter((route) => !open.includes(route));
 }
-const index = await fetch(base);
-assert(index.ok);
-assert(index.headers.get('content-security-policy').includes("script-src 'self'"));
-const html = await index.text();
-const asset = html.match(/src="([^"]+\.js)"/)[1];
-assert((await fetch(new URL(asset, base))).ok, 'React production asset must be served.');
-assert.equal(
-  (await fetch(new URL('/%61pi/settings', base))).status,
-  401,
-  'Encoded API routes must require authentication.',
-);
-assert.equal((await fetch(new URL('/api/user-mappings', base))).status, 401);
-assert.equal((await fetch(new URL('/api/account-roles', base))).status, 401);
-assert.equal((await fetch(new URL('/api/memberships', base))).status, 401);
-assert.equal((await fetch(new URL('/api/user-directory', base))).status, 401);
-assert.equal((await fetch(new URL('/api/discord/tag-roles', base))).status, 401);
-assert.equal(
-  (
-    await fetch(new URL('/api/memberships/provision', base), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ discord_user_id: '123456789', tier_id: 'galleon' }),
-    })
-  ).status,
-  401,
-);
-assert.equal(
-  (
-    await fetch(new URL('/api/account-roles/apply', base), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        role_id: 'unauthorized',
-        role_revision: 'unauthorized',
-        user_ids: ['unauthorized'],
-        sections: ['policy'],
-      }),
-    })
-  ).status,
-  401,
-);
-assert.equal((await fetch(new URL('/api/discord/members?query=alex', base))).status, 401);
-assert.equal(
-  (
-    await fetch(new URL('/%61pi/accounts', base), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: 'unauthorized' }),
-    })
-  ).status,
-  401,
-);
-let session = await request('/api/session');
-assert(session.demo, 'Smoke tests require JELLYPORT_DEMO=true.');
-assert.equal(session.build_revision, undefined);
-csrf = session.csrf_token;
-session = await request('/api/login', 'POST', { username: 'admin', password: 'demo-jellyport' });
-assert(session.authenticated);
-if (process.argv[3] !== undefined) {
-  assert.match(process.argv[3], /^[a-f0-9]{40}$/);
-  assert.equal(session.build_revision, process.argv[3], 'Running container build revision');
-}
-csrf = session.csrf_token;
-const settings = await request('/api/settings');
-assert(!Object.hasOwn(settings, 'jellyfin_api_key'));
-assert(settings.jellyfin_api_key_set);
-assert.equal(settings.discord_auto_role_sync, false);
-assert.equal(settings.discord_emby_only_role, false);
-const adminAlerts = await request('/api/discord/admin-alerts');
-assert.equal(adminAlerts.enabled, false);
-assert.equal(adminAlerts.recipient_id, null);
-assert.equal(adminAlerts.pending_count, 0);
-const directory = await request('/api/user-directory');
-assert(directory.users.some((user) => user.access_mode === 'standalone'));
-assert(directory.users.every((user) => user.discord_user_id === null));
-assert(directory.users.every((user) => !user.requires_review));
-assert(directory.users.every((user) => user.family === false));
-assert(!JSON.stringify(directory).includes('Configuration'));
-for (const [path, body] of [
-  ['/api/memberships/access', { discord_user_id: '123456789', access_mode: 'complimentary' }],
-  ['/api/accounts/link', { discord_user_id: '123456789', jellyfin_user_id: 'j-river' }],
-  ['/api/discord/tags/preview', {}],
-  ['/api/discord/admin-alerts/disable', { expected_revision: 'synthetic-review' }],
-  [
-    '/api/account-profiles',
-    {
-      kind: 'jellyfin',
-      user_id: 'j-river',
-      family: true,
-      owner_name: 'Synthetic child',
-      notes: 'Synthetic note',
-      expected_revision: '',
-    },
-  ],
-  [
-    '/api/accounts/access',
-    {
-      kind: 'jellyfin',
-      user_id: 'j-river',
-      disabled: true,
-      expected_username: 'river',
-      expected_profile_revision: '',
-    },
-  ],
-]) {
-  const response = await fetch(new URL(path, base), {
-    method: 'POST',
-    headers: { Cookie: cookie, 'X-CSRF-Token': csrf, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(5000),
-  });
-  assert.equal(response.status, 400, 'Demo organization mutations must remain read-only.');
-}
-const users = await request('/api/users');
-assert.equal(users.emby.length, 3);
-assert.deepEqual(await request('/api/user-mappings'), { mappings: [] });
-assert.deepEqual(await request('/api/account-roles'), { roles: [], assignments: [] });
-let previewTask = await request(
-  '/api/migrations/preview',
-  'POST',
-  { source_user_ids: users.emby.map((user) => user.Id) },
-  202,
-);
-assert.equal(typeof previewTask.id, 'string');
-assert(['running', 'ready'].includes(previewTask.status));
-for (let attempt = 0; attempt < 100 && previewTask.status === 'running'; attempt++) {
-  await delay(100);
-  previewTask = await request(`/api/migrations/preview/${previewTask.id}`);
-}
-assert.equal(previewTask.status, 'ready', 'Background history matching must finish.');
-assert.deepEqual(previewTask.progress, { processed: 3, total: 3 });
-const preview = previewTask.preview;
-assert.equal(preview.mode, 'merge');
-assert.equal(preview.migration_scope, 'played_favorites');
-assert.equal(preview.users.length, 3);
-assert(
-  preview.users.every((user) => user.history_deferred === true && user.stats === null),
-  'Live preview must defer history reads without invented zero counts.',
-);
-assert(preview.users.every((user) => user.mapping_revision === null));
-assert.equal(
-  (
-    await fetch(new URL(`/api/migrations/preview/${previewTask.id}`, base), {
-      method: 'DELETE',
-      headers: { Cookie: cookie },
-    })
-  ).status,
-  403,
-  'Cancelling a history review must require CSRF protection.',
-);
-assert.deepEqual(await request(`/api/migrations/preview/${previewTask.id}`, 'DELETE'), {
-  canceled: true,
-});
-assert.equal(
-  (
-    await fetch(new URL(`/api/migrations/preview/${previewTask.id}`, base), {
-      headers: { Cookie: cookie },
-    })
-  ).status,
-  404,
-  'A cancelled history review must no longer be available.',
-);
-for (const path of ['/api/migrations/preview', '/api/migrations']) {
-  const response = await fetch(new URL(path, base), {
-    method: 'POST',
-    headers: { Cookie: cookie, 'X-CSRF-Token': csrf, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ source_user_ids: ['e-river'], migration_scope: 'complete' }),
-  });
-  assert.equal(response.status, 422);
-}
-const job = await request('/api/migrations', 'POST', {
-  source_user_ids: users.emby.map((user) => user.Id),
-  migration_scope: 'watched_only',
-});
-let finished;
-for (let attempt = 0; attempt < 100; attempt++) {
-  finished = await request(`/api/jobs/${job.id}`);
-  if (!['queued', 'running'].includes(finished.status)) break;
-  await delay(100);
-}
-assert.equal(finished.status, 'partial');
-assert.equal(finished.progress.processed, 3);
-assert(!JSON.stringify(finished).includes('password'));
-assert(finished.results.every((result) => result.data && Array.isArray(result.data.warnings)));
-for (const result of finished.results) {
-  for (const field of [
-    'favorites',
-    'resume_positions',
-    'play_counts',
-    'last_played_dates',
-    'ratings',
-    'playlists_created',
-    'playlist_items_added',
-  ])
-    assert.equal(result.data[field], 0, `Played-state migration must not change ${field}.`);
-  assert.deepEqual(result.data.preferences, []);
-  assert.equal(result.data.avatar, false);
-  const verification = result.data.verification;
+
+/** The address of a server on this machine. Any other one is refused before anything is asked. */
+export function localAddress(given) {
+  const base = new URL(given ?? 'http://127.0.0.1:8000');
   assert(
-    verification.checked > 0,
-    'Every demo account must have independent played-state readback.',
+    ['http:', 'https:'].includes(base.protocol) &&
+      ['localhost', '127.0.0.1', '[::1]'].includes(base.hostname),
+    'Smoke tests must target this machine.',
   );
-  assert.equal(verification.checked, result.matched);
-  assert.equal(verification.verified, verification.checked);
-  assert.equal(verification.missing, 0);
-  assert.equal(verification.mismatched, 0);
-  assert.equal(verification.unsupported_fields, 0);
-  assert.equal(result.data.failed_items, 0);
+  return base;
 }
-const credentials = await request(`/api/jobs/${job.id}/credentials`, 'POST');
-assert.equal(credentials.credentials.length, 2);
-assert((await request(`/api/jobs/${job.id}/credentials`, 'POST')).credentials.length === 0);
-assert.equal(
-  finished.migration_scope,
-  'watched_only',
-  'Played-only requests must preserve their exact scope.',
-);
-assert(Number.isFinite(Date.parse(finished.started_at)));
-assert(Number.isFinite(Date.parse(finished.finished_at)));
-let quickPreview = await request('/api/migrations/preview', 'POST', {
-  source_user_ids: ['e-river'],
-  migration_scope: 'watched_only',
-});
-for (let attempt = 0; attempt < 100 && quickPreview.status === 'running'; attempt++) {
-  await delay(100);
-  quickPreview = await request(`/api/migrations/preview/${quickPreview.id}`);
+export async function untilHealthy(base) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const response = await fetch(new URL('/health', base), { signal: AbortSignal.timeout(1000) });
+      if (response.ok) return;
+    } catch {
+      /* Wait for the container to start. */
+    }
+    assert(attempt < 150, 'The server did not become healthy.');
+    await delay(200);
+  }
 }
-assert.equal(quickPreview.status, 'ready');
-assert.equal(quickPreview.preview.migration_scope, 'watched_only');
-assert.equal(quickPreview.preview.users[0].stats, null);
-assert.equal(quickPreview.preview.users[0].history_deferred, true);
-const quick = await request('/api/migrations', 'POST', {
-  source_user_ids: ['e-river'],
-  migration_scope: 'watched_only',
-});
-let quickFinished;
-for (let attempt = 0; attempt < 100; attempt++) {
-  quickFinished = await request(`/api/jobs/${quick.id}`);
-  if (!['queued', 'running'].includes(quickFinished.status)) break;
-  await delay(100);
+
+/** A browser: it keeps its cookie and sends the token of its session. */
+export function browser(base) {
+  let cookie = '';
+  let token = '';
+  const send = async (method, path, body) => {
+    const response = await fetch(new URL(path, base), {
+      method,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(30_000),
+      headers: {
+        ...(cookie ? { Cookie: cookie } : {}),
+        ...(token ? { 'X-CSRF-Token': token } : {}),
+        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const cookies = response.headers.getSetCookie();
+    const kept = cookies.map((line) => line.split(';')[0]).find((pair) => !pair.endsWith('='));
+    if (kept) cookie = kept;
+    const text = await response.text();
+    const json = response.headers.get('content-type')?.includes('application/json');
+    const answer = json ? JSON.parse(text) : text;
+    if (typeof answer?.token === 'string') token = answer.token;
+    return { status: response.status, headers: response.headers, cookies, body: answer };
+  };
+  return {
+    send,
+    async ask(method, path, body) {
+      const { status, body: answer } = await send(method, path, body);
+      const code = answer?.code ? ` with ${answer.code}` : '';
+      assert(status === 200 || status === 202, `${method} ${path}: HTTP ${status}${code}`);
+      return answer;
+    },
+    withoutToken: () => (token = ''),
+  };
 }
-assert.equal(quickFinished.status, 'completed');
-assert.equal(quickFinished.migration_scope, 'watched_only');
-assert.equal(quickFinished.results[0].applied, 0, 'Watched-only reruns must skip merged flags.');
-assert.equal(quickFinished.results[0].data.items_updated, 0);
-assert.equal(quickFinished.results[0].data.resume_positions, 0);
-assert.equal(quickFinished.results[0].data.playlists_created, 0);
-assert.equal(quickFinished.results[0].data.verification.checked, 2);
-assert.equal(quickFinished.results[0].data.verification.verified, 2);
-assert.equal(quickFinished.results[0].data.verification.missing, 0);
-assert.equal(quickFinished.results[0].data.verification.mismatched, 0);
-assert.equal((await request(`/api/jobs/${quick.id}/credentials`, 'POST')).credentials.length, 0);
-// A fresh default request includes favorites while remaining an idempotent merge.
-const favoritesJob = await request('/api/migrations', 'POST', { source_user_ids: ['e-river'] });
-let favoritesFinished;
-for (let attempt = 0; attempt < 100; attempt++) {
-  favoritesFinished = await request(`/api/jobs/${favoritesJob.id}`);
-  if (!['queued', 'running'].includes(favoritesFinished.status)) break;
-  await delay(100);
+
+/** The page, its script and the security policy that both come with. */
+export async function checkPage(base) {
+  const page = await browser(base).send('GET', '/');
+  assert.equal(page.status, 200, 'The page must be served.');
+  const asset = /src="([^"]+\.js)"/.exec(page.body)?.[1];
+  assert(asset, 'The page must load its script.');
+  const script = await browser(base).send('GET', asset);
+  assert.equal(script.status, 200, 'The script of the page must be served.');
+  for (const { headers } of [page, script])
+    assert.match(headers.get('content-security-policy') ?? '', /script-src 'self'(?:;|$)/);
 }
-assert.equal(favoritesFinished.status, 'completed');
-assert.equal(favoritesFinished.migration_scope, 'played_favorites');
-assert.equal(favoritesFinished.results[0].applied, 0, 'Default merges must skip existing flags.');
-assert.equal(favoritesFinished.results[0].data.favorites, 0);
-assert.equal(favoritesFinished.results[0].data.resume_positions, 0);
-assert.equal(favoritesFinished.results[0].data.verification.checked, 2);
-assert.equal(favoritesFinished.results[0].data.verification.verified, 2);
-assert.equal(favoritesFinished.results[0].data.verification.mismatched, 0);
-assert.equal(
-  (await request(`/api/jobs/${favoritesJob.id}/credentials`, 'POST')).credentials.length,
-  0,
-);
-await request('/api/logout', 'POST');
-assert.equal(
-  (
-    await fetch(new URL(`/api/migrations/preview/${previewTask.id}`, base), {
-      headers: { Cookie: cookie },
-    })
-  ).status,
-  401,
-  'History previews must remain private after logout.',
-);
-assert.equal(
-  (await fetch(new URL('/api/discord/members?query=alex', base), { headers: { Cookie: cookie } }))
-    .status,
-  401,
-);
-assert.equal(
-  (await fetch(new URL('/api/jobs', base), { headers: { Cookie: cookie } })).status,
-  401,
-);
-console.log(
-  'Container smoke passed: React assets, authentication/CSRF, private history review, played/favorites default and independent readback, explicit played-only scope, no-op reruns, preserved accounts, and one-time credentials.',
-);
+
+/** Without a session every route but the open ones answers 401, however its path is written. */
+export async function checkSignedOut(base) {
+  for (const route of guardedRoutes()) {
+    const [method, path] = route.replace(':id', '1').split(' ');
+    for (const spelled of [path, path.replace('/api/', '/%61pi/')]) {
+      const answer = await browser(base).send(method, spelled, method === 'GET' ? undefined : {});
+      assert.equal(answer.status, 401, `${route} must need a session.`);
+      assert.deepEqual(answer.body, { code: 'signed_out', facts: {} }, route);
+    }
+  }
+}
+
+/** The session cookie as a browser gets it: for this host only and out of reach of scripts. */
+export function checkCookie(cookies, name, { secure, path }) {
+  const line = cookies.find((each) => each.startsWith(`${name}=`));
+  assert(line, `The cookie ${name} must be set.`);
+  assert.match(line, /;\s*HttpOnly(?:;|$)/i);
+  assert.match(line, /;\s*SameSite=Strict(?:;|$)/i);
+  assert.match(line, new RegExp(`;\\s*Path=${path}(?:;|$)`, 'i'));
+  assert(!/;\s*Domain=/i.test(line), 'A session cookie must be for this host only.');
+  assert.equal(/;\s*Secure(?:;|$)/i.test(line), secure, 'Whether the cookie is Secure');
+}
+
+async function smoke(base, revision) {
+  if (revision !== undefined) assert.match(revision, /^[a-f0-9]{40}$/, 'The revision');
+  await untilHealthy(base);
+  await checkPage(base);
+  await checkSignedOut(base);
+
+  // --- the sign-in ---
+  const { send, ask, withoutToken } = browser(base);
+  const first = await send('GET', '/api/session');
+  assert.equal(first.body.demo, true, 'Smoke tests require JELLYPORT_DEMO=true.');
+  assert.equal(first.body.signed_in, false);
+  assert.equal(first.body.build_revision, undefined, 'The revision is only for the owner.');
+  const secure = first.cookies.some((line) => /;\s*Secure(?:;|$)/i.test(line));
+  checkCookie(first.cookies, 'jellyport_session', { secure, path: '/' });
+  const wrong = await send('POST', '/api/login', { name: 'admin', password: 'not-the-password' });
+  assert.equal(wrong.status, 401, 'A wrong password must be refused.');
+  await ask('GET', '/api/session');
+  const owner = { name: 'admin', password: 'demo-jellyport' };
+  const signed_in = await send('POST', '/api/login', owner);
+  assert.equal(signed_in.status, 200, 'The demo administrator must be let in.');
+  checkCookie(signed_in.cookies, 'jellyport_session', { secure, path: '/' });
+  const session = await ask('GET', '/api/session');
+  assert.equal(session.signed_in, true);
+  // CONTRACT: `SessionAnswer` says no revision yet. A caller that expects one is told so, and never
+  // hears that all is well.
+  if (revision !== undefined)
+    assert.equal(session.build_revision, revision, 'The revision of the running build');
+
+  // --- the settings: no secret, and no change in a demo ---
+  const settings = await ask('GET', '/api/settings');
+  assert(settings.jellyfin.key_is_set && settings.emby.key_is_set && settings.discord.token_is_set);
+  assert(
+    !/"(?:key|token|password)":|demo-(?:emby|jellyfin)-key|demo-discord-token/.test(
+      JSON.stringify(settings),
+    ),
+  );
+  const look = await send('POST', '/api/settings/discord/look', { token: null, server_id: null });
+  assert.deepEqual([look.status >= 400, look.body.code], [true, 'demo']);
+
+  // --- what is seen on the way ---
+  const seen = { QUESTION_CODES: new Set(), NEXT_CODES: new Set(), BY_HAND_CODES: new Set() };
+  const see = ({ needs = [], next = [], by_hand = [] }) => {
+    needs.forEach(({ code }) => seen.QUESTION_CODES.add(code));
+    next.forEach(({ code }) => seen.NEXT_CODES.add(code));
+    by_hand.forEach(({ code }) => seen.BY_HAND_CODES.add(code));
+  };
+  const state = async () => {
+    const answer = await ask('GET', '/api/state');
+    see(answer);
+    return answer;
+  };
+  const until = async (what, find) => {
+    for (let attempt = 0; attempt < 300; attempt++) {
+      const found = await find();
+      if (found) return found;
+      await delay(100);
+    }
+    assert.fail(`It did not happen: ${what}.`);
+  };
+  const pageOf = async (id) => {
+    const answer = await ask('GET', `/api/people/${id}`);
+    see(answer);
+    return answer;
+  };
+  const seeEverybody = async () => {
+    for (const { id } of (await state()).people) await pageOf(id);
+  };
+  /** The page of a member of the pretend Discord. */
+  const page = async (name) => {
+    const { people } = await state();
+    const found = people.filter((person) => person.in_discord && person.name === name);
+    assert.equal(found.length, 1, `There must be one ${name}.`);
+    return pageOf(found[0].id);
+  };
+  /** What is asked or offered on somebody's page. */
+  const offered = async (name, list, code) => {
+    const found = (await page(name))[list].find((one) => one.code === code);
+    assert(found, `${name} must have ${code}.`);
+    return found;
+  };
+  const tap = async (name, action, body, wants_id = true) => {
+    const { person } = await page(name);
+    const id = wants_id ? { request_id: randomUUID() } : {};
+    return ask('POST', `/api/people/${person.id}/${action}`, { seen: person.seen, ...id, ...body });
+  };
+  const ids = (accounts) => accounts.map(({ id }) => id);
+  /** The work of a tap, once nothing more happens to it by itself. */
+  const ended = (name, { id }) =>
+    until(`the work for ${name} ends`, async () => {
+      const work = (await page(name)).work.find((one) => one.id === id);
+      return ['done', 'stopped'].includes(work.state) && work;
+    });
+  const done = async (name, work) => {
+    const { state: how, refusal } = await ended(name, work);
+    assert.deepEqual([how, refusal], ['done', null], `The work for ${name} must be done.`);
+  };
+  const isOn = async (name, server, slot = 1) =>
+    (await page(name)).person.accounts.find((one) => one.server === server && one.slot === slot)
+      ?.is_on;
+
+  // --- the first look: the people, and a question about the backup ---
+  await until('both servers are read', async () => {
+    const { services } = await state();
+    return services.emby.last_read_at && services.jellyfin.last_read_at;
+  });
+  const { people, needs } = await state();
+  for (const name of ['juniper', 'marlowe', 'pepper_moth'])
+    assert(people.some((person) => person.name === name && person.plan && person.qualifies));
+  const stuck = needs.find(({ code }) => code === 'backup_stuck');
+  assert(stuck, 'This demo has been used before. Start one on an empty folder.');
+  await ask('POST', '/api/backups/release', { attempt: stuck.facts.attempt });
+  await seeEverybody();
+
+  // --- "Whose account?" ---
+  const matches = () => ask('GET', '/api/matches');
+  const accept = async (list) => {
+    const links = list.map(({ account, person_id, slot }) => ({
+      account: account.id,
+      person_id,
+      slot,
+    }));
+    const { results } = await ask('POST', '/api/matches/accept', {
+      seen: (await matches()).seen,
+      links,
+    });
+    assert(
+      results.every(({ refusal }) => refusal === null),
+      'Every account must be linked.',
+    );
+  };
+  const newcomer = (await matches()).guesses.find((guess) => guess.newcomer_since !== null);
+  assert(newcomer, 'A newcomer has the name of an old account.');
+  await ask('POST', '/api/matches/no', {
+    seen: (await matches()).seen,
+    account: newcomer.account.id,
+    person_id: newcomer.person_id,
+  });
+  await accept((await matches()).same_name);
+  for (const guess of (await matches()).guesses) await accept([guess]);
+  /** Everybody who is left is not in Discord. */
+  const answerRest = async () => {
+    const { seen: shown, rest } = await matches();
+    await ask('POST', '/api/matches/not-in-discord', { seen: shown, accounts: ids(rest) });
+    const left = await matches();
+    assert.equal(left.same_name.length + left.guesses.length + left.rest.length, 0);
+  };
+  await answerRest();
+  await seeEverybody();
+
+  // --- accounts for one person, whose login arrives; and four who join together ---
+  const make = async (name) => {
+    const { facts } = await offered(name, 'needs', 'accounts_owed');
+    const accounts = facts.to_make.map(({ slot }) => ({ slot, typed_name: null }));
+    return tap(name, 'make-accounts', { accounts });
+  };
+  await done('pepper_moth', await make('pepper_moth'));
+  assert.equal(await isOn('pepper_moth', 'jellyfin', 2), true);
+  const { history } = await page('pepper_moth');
+  assert(history.some(({ code }) => code === 'login_sent'));
+  const pause = await until('making accounts is held for several people', async () =>
+    (await state()).needs.find(({ code }) => code === 'many_new'),
+  );
+  const { people: now } = await state();
+  const { results } = await ask('POST', '/api/group', {
+    request_id: randomUUID(),
+    question: 'many_new',
+    answer: 'leave',
+    people: pause.about.people.map((person_id) => ({
+      person_id,
+      seen: now.find(({ id }) => id === person_id).seen,
+    })),
+  });
+  assert(results.every(({ refusal }) => refusal === null));
+
+  // --- a login that cannot be delivered is shown, and never before it is asked for ---
+  const move = async (name, code) => {
+    const { facts } = await offered(name, 'next', code);
+    const pairs = facts.accounts
+      ? facts.accounts.map(({ emby, to_make }) => ({
+          emby: emby.id,
+          jellyfin: { slot: to_make.slot, typed_name: null },
+        }))
+      : facts.pairs.map(({ emby, jellyfin }) => ({ emby: emby.id, jellyfin: jellyfin.id }));
+    return tap(name, 'move', { pairs });
+  };
+  await done('shut_door', await move('shut_door', 'make_jellyfin'));
+  const login = await offered('shut_door', 'needs', 'login_undelivered');
+  assert.equal(login.facts.state, 'refused');
+  const account = login.facts.account.id;
+  const shown = await tap('shut_door', 'login/show', { account }, false);
+  assert.equal(shown.name, 'shut_door');
+  assert(shown.password.length >= 12 && shown.still_kept);
+  await tap('shut_door', 'login/received', { account }, false);
+
+  // --- a move from Emby to its end ---
+  await done('juniper', await move('juniper', 'copy'));
+  await offered('juniper', 'next', 'copy_again');
+  const { facts: end } = await offered('juniper', 'next', 'end_emby');
+  const last = await tap('juniper', 'end-emby', {
+    pairs: end.pairs.map(({ emby, jellyfin }) => ({ emby: emby.id, jellyfin: jellyfin.id })),
+  });
+  await until('the last copy waits for the next file', async () => {
+    const work = (await page('juniper')).work.find(({ id }) => id === last.id);
+    return work.state === 'waiting' && work.waits_for === 'next_emby_file';
+  });
+  assert.equal(await isOn('juniper', 'emby'), false);
+  await ask('POST', '/api/refresh');
+  await done('juniper', last);
+  await offered('juniper', 'by_hand', 'copy_once_more');
+
+  // --- off and on again ---
+  const jellyfin = async (name) =>
+    ids((await page(name)).person.accounts.filter(({ server }) => server === 'jellyfin'));
+  await offered('marlowe', 'by_hand', 'turn_off');
+  const accounts = await jellyfin('marlowe');
+  await done('marlowe', await tap('marlowe', 'turn-off', { accounts }));
+  assert.equal(await isOn('marlowe', 'jellyfin'), false);
+  await offered('marlowe', 'by_hand', 'turn_on');
+  await done('marlowe', await tap('marlowe', 'turn-on', { accounts }));
+  assert.equal(await isOn('marlowe', 'jellyfin'), true);
+
+  // --- work that waits, and work that stops ---
+  const waiting = await make('fog_bank');
+  const stop = await until('the work for fog_bank waits', async () =>
+    (await page('fog_bank')).by_hand.find(({ code }) => code === 'stop_work'),
+  );
+  assert.equal(stop.facts.work_id, waiting.id);
+  const { person } = await page('fog_bank');
+  await ask('POST', `/api/work/${waiting.id}/stop`, { seen: person.seen });
+  assert.equal((await ended('fog_bank', waiting)).refusal.code, 'stopped_by_owner');
+  assert.equal((await ended('admin', await make('admin'))).refusal.code, 'name_taken');
+  await offered('admin', 'needs', 'work_stopped');
+
+  // --- free access ends, and a place in the plan becomes free ---
+  await tap('pepper_moth', 'keep', { keep: 'free' });
+  const third = { accounts: [{ slot: 3, typed_name: null }] };
+  await done('pepper_moth', await tap('pepper_moth', 'make-accounts', third));
+  await done('pepper_moth', (await tap('pepper_moth', 'keep', { keep: 'plan' })).work);
+  assert.equal(await isOn('pepper_moth', 'jellyfin', 3), false);
+  await tap('pepper_moth', 'not-theirs', { account: (await jellyfin('pepper_moth'))[0] }, false);
+  await answerRest();
+  const { facts: again } = await offered('pepper_moth', 'needs', 'qualifies_again');
+  await done('pepper_moth', await tap('pepper_moth', 'turn-on', { accounts: ids(again.accounts) }));
+  assert.equal(await isOn('pepper_moth', 'jellyfin', 3), true);
+
+  // --- everything that the app can ask and offer was there ---
+  await seeEverybody();
+  for (const [list, codes] of Object.entries(seen)) {
+    const missing = listIn('codes.ts', list).filter((code) => !codes.has(code));
+    assert.deepEqual(missing, [], `${list}: this demo never showed these.`);
+    console.log(`${list}: ${[...codes].sort().join(' ')}`);
+  }
+
+  // --- the end of the session ---
+  const token = (await ask('GET', '/api/session')).token;
+  assert.equal(typeof token, 'string');
+  withoutToken();
+  assert.equal((await send('POST', '/api/logout')).status, 403, 'A change needs the token.');
+  await ask('GET', '/api/session');
+  await ask('POST', '/api/logout');
+  assert.equal((await send('GET', '/api/state')).status, 401, 'Nothing after the sign-out.');
+  console.log(
+    'Smoke passed: the page and its policy, a session for every route, the sign-in, the first day of an owner, and every question and offer.',
+  );
+}
+
+/** Whether Node was started with this file, also through a link. */
+export const isMain = (url) =>
+  process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(url);
+if (isMain(import.meta.url)) await smoke(localAddress(process.argv[2]), process.argv[3]);

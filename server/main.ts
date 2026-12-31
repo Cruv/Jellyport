@@ -8,6 +8,7 @@
  * Start: look at the options, open the records, make the parts, and only then let the clocks run.
  * Stop: end what waits on a server, wait for what was sent, and close the records last.
  */
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import staticFiles from '@fastify/static';
@@ -27,18 +28,26 @@ import type {
 import { createAutomation } from './automation.js';
 import { ImportCoordinator } from './daily-import-schedule.js';
 import { openRecords } from './db/index.js';
-import { claimDemoFolder, DemoServers, refuseDemoData } from './demo.js';
+import { claimDemoFolder, DemoServers, PRETEND_ROLES, refuseDemoData } from './demo.js';
 import {
   backupStatus,
   DestinationCatalogs,
   filesReady,
   type JellyfinBackupState,
 } from './destination-catalogs.js';
+import {
+  addMoreAccounts,
+  bringBack,
+  DEMO_DISCORD,
+  demoRole,
+  makeDemoDiscord,
+  MORE_MEMBERS,
+} from './discord/demo.js';
 import { makeDiscord } from './discord/index.js';
 import type { Time } from './http/answers.js';
 import { FAILURE_OPTIONS, Refused } from './http/errors.js';
 import { allowedHostNames, hostCheck, installGuard } from './http/guard.js';
-import { secret, templateId } from './http/input.js';
+import { planId, secret, templateId } from './http/input.js';
 import { addRoutes } from './http/routes/index.js';
 import { createLooks, type Backups } from './http/routes/parts.js';
 import { JellyfinAuthClient } from './jellyfin-auth.js';
@@ -48,7 +57,7 @@ import { MediaClient, type ClientFactory } from './media.js';
 import { ObserveOnlyError } from './observe.js';
 import { OwnCopy } from './own-copy.js';
 import { createLinks } from './people/links.js';
-import { unansweredAccounts } from './people/matches.js';
+import { matches, unansweredAccounts } from './people/matches.js';
 import { createReadings } from './readings.js';
 import { refuse } from './refuse.js';
 import { SettingsService } from './settings-service.js';
@@ -93,8 +102,8 @@ export interface AppOptions extends CreateAppOptions {
    */
   readonly automation?: (parts: AutomationParts) => RunAutomation;
   /**
-   * CONTRACT: the pretend Discord of the demo (task 3.3), and in tests a stand-in. A demo without one
-   * has a Discord that is not connected, never the real one.
+   * In tests a stand-in. Without it a demo gets the pretend Discord of `server/discord/demo.ts`,
+   * never the real one.
    */
   readonly makeDiscord?: MakeDiscord;
   /** One line with a code and a module. Never a name, an address or the text of an error. */
@@ -175,10 +184,11 @@ export async function createApp(options: AppOptions = {}): Promise<JellyportApp>
       workload: new MediaWorkload(),
       client_factory,
     }));
-    const discord = (parts.discord = (options.makeDiscord ?? (demo ? noDiscord : makeDiscord))({
-      observe_only,
-    }));
-    if (pretend) await connectDemo(records, gate, pretend);
+    const discord = (parts.discord = (
+      options.makeDiscord ?? (pretend ? demoDiscord(records, pretend) : makeDiscord)
+    )({ observe_only }));
+    if (pretend)
+      await connectDemo(records, gate, pretend, options.makeDiscord ? null : discord, now());
 
     // --- the two nightly files ---
     const schedule = (at: 'jellyfin' | 'emby_history') => () => {
@@ -488,31 +498,40 @@ export function backupClients(factory: ClientFactory | null, observe_only: boole
 
 // --- the demo ------------------------------------------------------------------------------------------
 
-/** A demo has a Discord only when it is given one. The real one is never used in its place. */
-const noDiscord: MakeDiscord = () => {
-  const refusal = refuse('not_connected', { service: 'discord' });
-  const nothing = async () => ({ state: 'not_sent', refusal }) as const;
-  return {
-    apply: async () => ({ ok: true, value: undefined }),
-    readMembers: async () => ({ state: 'partial', refusal }),
-    readMember: async () => ({ state: 'not_known', refusal }),
-    sendLogin: nothing,
-    sendEmbyOff: nothing,
-    lookUp: async () => ({ ok: false, refusal: refuse('discord_offline') }),
-    onChange: () => {},
-    close: async () => {},
-  } satisfies Discord;
-};
+/** The pretend Discord, with what it has to know of the rest of the demo. */
+const demoDiscord = (records: Records, servers: DemoServers): MakeDiscord =>
+  makeDemoDiscord({
+    people: [...servers.people, ...MORE_MEMBERS],
+    roles: PRETEND_ROLES,
+    known: new Map(records.view().people.map((person) => [person.discord_id, person.joined_at])),
+    settled: () => !unansweredAccounts(matches(records.view(), new Date().toISOString())),
+    night: () => servers.nextNight(),
+  });
 
-/** Connects a new demo to its two pretend servers. The people come with its Discord (3.3). */
-async function connectDemo(records: Records, gate: MediaGate, servers: DemoServers): Promise<void> {
-  if (records.setting('jellyfin').state === 'connected') return;
+/**
+ * Connects a new demo to its two pretend servers and reads its people from the pretend Discord, null
+ * if it has another one. A demo that is started again gets its servers back as they were.
+ */
+async function connectDemo(
+  records: Records,
+  gate: MediaGate,
+  servers: DemoServers,
+  discord: Discord | null,
+  at: Time,
+): Promise<void> {
+  addMoreAccounts(servers);
+  if (records.setting('jellyfin').state === 'connected') return bringBack(servers, records.view());
   const { emby, jellyfin, template_id, folders } = servers;
   const keyOf = secret(4096);
   const [emby_key, jellyfin_key] = [keyOf(emby.key), keyOf(jellyfin.key)];
   const emby_is = await gate.identify('emby', emby.url, emby_key);
   const jellyfin_is = await gate.identify('jellyfin', jellyfin.url, jellyfin_key);
   if (!emby_is.ok || !jellyfin_is.ok) throw new Error('The demo has no servers.');
+  if (discord) await readDemoPeople(records, gate, discord, at);
+  records
+    .savedState<JellyfinBackupState>('jellyfin_backup')
+    .save(lostBackup({ url: jellyfin.url, server_id: jellyfin_is.value }, at));
+  // Last, because it says that all of this is done.
   records.change((change) => {
     change.saveSetting('emby', {
       state: 'connected',
@@ -531,6 +550,75 @@ async function connectDemo(records: Records, gate: MediaGate, servers: DemoServe
     });
     change.saveSetting('folders', folders);
   });
+}
+
+/**
+ * The first people of a demo, read twice by the real readings.
+ *
+ * DECISION: the first reading goes by fewer required roles than the demo has afterwards. So somebody
+ * qualified once and does not now, and the question about it is worked out and not written.
+ * DECISION: switch 1 is on. A demo refuses to save settings, so nobody could turn it on to see the
+ * pause. Switch 2 stays off: nobody is ever turned off by a demo itself.
+ */
+async function readDemoPeople(
+  records: Records,
+  gate: MediaGate,
+  discord: Discord,
+  at: Time,
+): Promise<void> {
+  const { application_id, server_id, token } = DEMO_DISCORD;
+  const connection = { on: true, token: secret(100)(token), application_id, server_id };
+  const plans = (['sloop', 'brigantine', 'galleon'] as const).map((role, n) => ({
+    id: planId(role),
+    name: PRETEND_ROLES[role],
+    role_id: demoRole(role),
+    slots: ([1, 2, 3] as const)[n]!,
+  }));
+  await discord.apply(connection);
+  const readings = createReadings({ records, gate, discord });
+  for (const required of [['verified'], ['verified', 'tos']] as const) {
+    records.change((change) => {
+      change.saveSetting('discord', connection);
+      change.saveSetting('plans', { required_role_ids: required.map(demoRole), plans });
+    });
+    if (!(await readings.run('discord')).ok) throw new Error('The demo has no people.');
+  }
+  await readings.close();
+  records.change((change) =>
+    change.saveSetting('switches', {
+      ...change.setting('switches'),
+      make: { on_since: at, ever_on: true },
+    }),
+  );
+}
+
+/** A backup that Jellyfin was asked for in the night before, and that nobody knows more about. */
+function lostBackup(
+  binding: { readonly url: string; readonly server_id: string },
+  at: Time,
+): JellyfinBackupState {
+  const time = (minutes: number) => new Date(Date.parse(at) + minutes * 60_000).toISOString();
+  return {
+    generations: [],
+    last_attempt_at: time(-480),
+    last_error: null,
+    last_code: 'result_unknown',
+    last_finished_at: time(-450),
+    last_made_at: null,
+    last_read_at: null,
+    owned_backups: [],
+    unclaimed_backups: [],
+    backup_cleanup: { last_run_at: null, last_outcome: null, last_deleted: 0, error: null },
+    backup_creation: {
+      id: randomUUID(),
+      binding,
+      connection: '',
+      phase: 'uncertain',
+      started_at: time(-480),
+      deadline_at: time(-450),
+      baseline: [],
+    },
+  };
 }
 
 /** What the helper would have read. A demo has no helper and never starts an import (3.2-X5). */

@@ -20,6 +20,7 @@ import type {
   DiscordId,
   LeavableQuestion,
   MediaServer,
+  Need,
   PersonId,
   Secret,
   Seen,
@@ -58,10 +59,12 @@ let links: Links;
 /** The questions that are open in a test, with what "leave it" holds. */
 let open: Partial<Record<LeavableQuestion, string>>;
 const leftHolds: LeftHolds = (_, { question }) => open[question] ?? null;
+/** Questions that a test hands in beside those of the records. */
+let asked_too: readonly Need[];
 /** Whom the People list shows, by its own rule. */
 const onTheList: Listed = (view) => {
   const input = [view, matches(view, NOW), CURRENT, backups(), NOW] as const;
-  return listed(worldOf(...input), questions(...input));
+  return listed(worldOf(...input), [...questions(...input), ...asked_too]);
 };
 /** The time of an answer. */
 let clock: Time;
@@ -72,6 +75,7 @@ async function start(observe_only = false) {
 }
 beforeEach(async () => {
   open = {};
+  asked_too = [];
   clock = NOW;
   folder = mkdtempSync(join(tmpdir(), 'jellyport-links-'));
   await start();
@@ -1714,6 +1718,34 @@ describe('adding somebody by name', () => {
       expect(shows()).toBe(true);
       expect(refused(again)).toEqual(taken('aunt'));
       records.change((change) => change.unlinkAccount(theirs));
+      expect(shows()).toBe(false);
+      expect(done(again()).person_id).not.toBe(person_id);
+    });
+
+    it('is refused while only a question about several people names whoever has it', () => {
+      const { person_id, work } = done(add('aunt'));
+      const refusal = refuse('no_template');
+      records.change((change) => {
+        change.endWork(work.id, { state: 'stopped', refusal });
+        const fact = String(work.id);
+        change.saveAnswer({ person_id, question: 'work_stopped', fact, at: NOW });
+      });
+      const shows = () => onTheList(records.view()).some(({ id }) => id === person_id);
+      const again = () => links.addSomeone({ request_id: 'yet another tap', name: 'aunt' });
+      expect(shows()).toBe(false);
+      // Handed in here, so that the test does not depend on which shared question can name them: the
+      // list goes by the questions, whoever they are about.
+      asked_too = [
+        {
+          code: 'whose_account',
+          about: { kind: 'people', people: [member('river'), person_id] },
+          facts: { unanswered: 1, guesses: [], making_paused: false },
+          answers: ['go_to_matches'],
+        },
+      ];
+      expect(shows()).toBe(true);
+      expect(refused(again)).toEqual(taken('aunt'));
+      asked_too = [];
       expect(shows()).toBe(false);
       expect(done(again()).person_id).not.toBe(person_id);
     });

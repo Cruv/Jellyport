@@ -2040,7 +2040,7 @@ describe('the history', () => {
       change.addHistory({
         person_id: two,
         code: 'plan_changed',
-        facts: { qualifies: true, was: null, plan: 'Zoë plan' },
+        facts: { qualifies: true, was: null, plan: 'Zoë plan', missing: [] },
       });
       for (let line = 0; line < 600; line++)
         change.addHistory({ person_id: null, code: 'settings_saved', facts: { setting: 'plans' } });

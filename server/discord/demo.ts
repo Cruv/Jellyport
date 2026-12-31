@@ -241,6 +241,8 @@ export function makeDemoDiscord(community: DemoCommunity): MakeDiscord {
           started_at,
           finished_at: now(),
           members: [...members(), ...leaver].map(asMember),
+          // In the order in which they were asked for, as from the real one.
+          roles: chosen_roles.flatMap((id) => roles.filter((role) => role.id === id)),
         };
       },
 

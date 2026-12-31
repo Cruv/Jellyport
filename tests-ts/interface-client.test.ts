@@ -187,8 +187,9 @@ it('leaves a question once for a double tap, and tells nobody that something cha
   expect(both[0]).toMatchObject({ how: 'answer', answer: { needs: [] } });
   expect(both[1]).toBe(both[0]);
   expect(sent.filter(({ route }) => route.endsWith('/leave'))).toHaveLength(1);
-  // Later it is another request, and what it was about is over.
-  expect(await leaveIt()).toMatchObject({ how: 'refused', refusal: { code: 'changed' } });
+  // Later it is another request, and the server says that it is done already.
+  expect(await leaveIt()).toMatchObject({ how: 'answer', answer: { needs: [] } });
+  expect(sent.filter(({ route }) => route.endsWith('/leave'))).toHaveLength(2);
 });
 
 it('does a change again that was undone while its first answer was on its way', async () => {

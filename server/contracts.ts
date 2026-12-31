@@ -30,6 +30,7 @@ import type {
   MatchesAnswer,
   MediaServer,
   MovePair,
+  Named,
   Need,
   NewAccount,
   NoFacts,
@@ -1403,6 +1404,8 @@ export type DiscordReading =
       readonly started_at: Time;
       readonly finished_at: Time;
       readonly members: readonly DiscordMember[];
+      /** The chosen roles that exist there, with their names then (F). From S1. For the screens. */
+      readonly roles: readonly Named[];
     }
   | {
       readonly state: 'partial';

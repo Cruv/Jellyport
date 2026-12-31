@@ -272,12 +272,15 @@ it('shows the state, and says when it has not changed', async () => {
   expect(Object.keys(state.people[0]!).sort()).toEqual(
     [
       ...['accounts', 'display_name', 'id', 'in_discord', 'in_server', 'keep', 'name', 'nickname'],
-      ...['notices', 'plan', 'qualifies', 'seen'],
+      ...['notices', 'plan', 'qualifies', 'required_roles', 'seen'],
     ].sort(),
   );
   const [listed] = (await matches()).can_be_picked;
   expect(Object.keys(listed!.account).sort()).toEqual(
-    ['id', 'is_on', 'missing_since', 'name', 'off', 'protected', 'server', 'set_up', 'slot'].sort(),
+    [
+      ...['id', 'is_on', 'missing_since', 'name', 'off', 'off_since', 'protected', 'server'],
+      ...['set_up', 'slot'],
+    ].sort(),
   );
   const same = await t.ask('GET /api/state', undefined, { query: `?seen=${state.seen}` });
   expect(same.body).toEqual({ unchanged: true, seen: state.seen });

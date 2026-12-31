@@ -2,7 +2,7 @@ import { DefaultUserAgent, PermissionFlagsBits, Routes } from 'discord.js';
 import type { Result } from './contracts.js';
 import { DiscordFailure, failureCode, refusalOf } from './discord/failures.js';
 import { isDiscordId } from './discord/ids.js';
-import type { DiscordFound, DiscordId, Named, Secret } from './http/answers.js';
+import type { DiscordFound, DiscordId, Named, PlainText, Secret } from './http/answers.js';
 import { abortable, isObject, type JsonObject } from './media.js';
 import { refuse } from './refuse.js';
 
@@ -10,16 +10,16 @@ const invalid = () => new DiscordFailure('unexpected');
 const unavailable = () => new DiscordFailure('discord_offline');
 const refused = () => new DiscordFailure('discord_refused');
 
+/** The name of a server or a role as Discord gives it, or null if it cannot be shown. */
+export const shownName = (name: unknown): PlainText | null =>
+  typeof name !== 'string' || !name.trim() || name.length > 200 || /\p{Cc}/u.test(name)
+    ? null
+    : name;
+
 function named(row: JsonObject): Named {
-  const { id, name } = row;
-  if (
-    !isDiscordId(id) ||
-    typeof name !== 'string' ||
-    !name.trim() ||
-    name.length > 200 ||
-    /\p{Cc}/u.test(name)
-  )
-    throw invalid();
+  const { id } = row;
+  const name = shownName(row.name);
+  if (!isDiscordId(id) || name === null) throw invalid();
   return { id, name };
 }
 

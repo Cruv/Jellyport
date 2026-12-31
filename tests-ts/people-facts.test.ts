@@ -687,10 +687,19 @@ describe('an account as an answer names it', () => {
       slot: 1,
       is_on: state.is_on,
       off,
+      off_since: state.off_at,
       protected: false,
       missing_since: null,
       set_up: true,
     });
+  });
+
+  it('knows since when it is off only if this app turned it off', () => {
+    const since = (state: object) => accountFact(emby(state)).off_since;
+    expect(since({ is_on: false, off_by: 'plan', off_at: T1 })).toBe(T1);
+    // Whatever time the record holds, it is not that of somebody else, nor of an account that is on.
+    expect(since({ is_on: false, off_by: null, off_at: T1 })).toBeNull();
+    expect(since({ is_on: true, off_by: 'plan', off_at: T1 })).toBeNull();
   });
 
   it('says that a made account is not set up yet, and leaves the server IDs out', () => {

@@ -353,6 +353,11 @@ export interface Loss {
   readonly confirmed: boolean;
 }
 
+/** What a loss and "leave it" go by: records alone, no file and no list of matching. */
+type AboutLoss = Pick<Situation, 'person' | 'accounts'> & {
+  readonly world: Pick<World, 'records'>;
+};
+
 /**
  * What this person lost, or null. Never for free access, nor for somebody never seen to qualify.
  *
@@ -362,7 +367,7 @@ export interface Loss {
  * DECISION: `roles_changed` also takes in somebody who had lost their plan before the new baseline,
  * because `ever_qualified` is all that the records hold.
  */
-export function lossOf(it: Situation): Loss | null {
+export function lossOf(it: AboutLoss): Loss | null {
   const { person, world } = it;
   const { discord } = world.records.readings;
   if (person.keep !== 'plan') return null;
@@ -395,7 +400,7 @@ export function lossOf(it: Situation): Loss | null {
  * plan, as `paid_but_off` does.
  */
 export function leaveFact(
-  it: Situation,
+  it: AboutLoss & Pick<Situation, 'by_plan'>,
   question: Exclude<LeavableQuestion, 'work_stopped'>,
 ): PlainText | null {
   const { person } = it;
@@ -415,6 +420,19 @@ export function leaveFact(
       );
     }
   }
+}
+
+/** The same from the records, for a question that may no longer be asked. */
+export function leaveFactIn(
+  records: RecordsView,
+  person: Person,
+  question: LeavableQuestion,
+  work_id: WorkId | null,
+): PlainText | null {
+  if (question === 'work_stopped') return work_id === null ? null : String(work_id);
+  const accounts = accountsOf(records, person.id);
+  const by_plan = slotsCovered({ ...person, keep: 'plan' }, accounts, records.settings.plans);
+  return leaveFact({ person, accounts, by_plan, world: { records } }, question);
 }
 
 /** Whether the owner's "leave it" holds now. For `work_stopped` the fact is the ID of the work. */
@@ -441,6 +459,8 @@ export function lastAttempts(world: World, work: Work): readonly Step[] {
 const isMessage = (step: Step) => step.action === 'send_login' || step.action === 'send_emby_off';
 const hasNoResult = (step: Step) =>
   !isMessage(step) && (step.state === 'unknown' || step.state === 'sent');
+
+const isMakeWithoutResult = (step: Step) => step.action === 'make_account' && hasNoResult(step);
 
 /** The Jellyfin accounts that a make or a move asks for. The place in the list is `item`. */
 const asksToMake = (work: Work): readonly (NewAccount | null)[] => {
@@ -636,25 +656,28 @@ function unfinished(it: Situation, work: Work): Unfinished {
  * the owner leaves it, whatever became of the person's plan.
  */
 const isUnexplained = (work: Work, steps: readonly Step[]) =>
-  work.code === 'name_appeared' ||
-  steps.some((step) => step.action === 'make_account' && hasNoResult(step));
+  work.code === 'name_appeared' || steps.some(isMakeWithoutResult);
 
 type StoppedNeed = Extract<Need, { code: 'work_stopped' }>;
 interface Stopped {
   readonly need: StoppedNeed;
   /** The slots it asks about: an account for them was to be made, and may even be there. */
   readonly slots: readonly Slot[];
+  /** Whether it made an account for a slot of theirs that is free is not known. */
+  readonly made_unknown: boolean;
 }
 
+/** The slots of the accounts that this work sent for without a known result. */
+const slotsWithoutResult = (work: Work, steps: readonly Step[]): readonly Slot[] => {
+  const asked = asksToMake(work);
+  return steps.filter(isMakeWithoutResult).flatMap((step) => asked[step.facts.item]?.slot ?? []);
+};
 /** The slots a make may have filled without a known result. */
 const unexplainedSlots = (work: Work, steps: readonly Step[]): readonly Slot[] => {
-  const asked = asksToMake(work);
   const stopped = work.facts.stopped;
   return [
     ...(stopped?.code === 'name_appeared' ? [stopped.facts.slot] : []),
-    ...steps
-      .filter((step) => step.action === 'make_account' && hasNoResult(step))
-      .flatMap((step) => asked[step.facts.item]?.slot ?? []),
+    ...slotsWithoutResult(work, steps),
   ];
 };
 
@@ -820,8 +843,24 @@ function stoppedWork(it: Situation, work: Work): Stopped | null {
     },
     answers,
   };
-  return { need, slots: [...makes, ...unexplainedSlots(work, steps)] };
+  return {
+    need,
+    slots: [...makes, ...unexplainedSlots(work, steps)],
+    made_unknown: mayFill(it, work, slotsWithoutResult(work, steps)),
+  };
 }
+
+/**
+ * Whether a free slot of theirs may be free only because the account that this work makes in one of
+ * these slots is not linked yet. A make fills nothing but free slots. A move also makes accounts
+ * beside an Emby account, in a slot that is not free, and those say nothing about a free one.
+ *
+ * DECISION: free is every slot without an account, not only those that the plan covers next: an
+ * account in any slot counts for the number that they may have.
+ */
+const mayFill = (it: Situation, work: Work, slots: readonly Slot[]): boolean =>
+  slots.length > 0 &&
+  (work.kind === 'make' || slots.some((slot) => it.by_plan.empty.includes(slot)));
 
 function refusedNames(
   person: Person,
@@ -992,7 +1031,17 @@ export function needsOf(it: Situation): readonly Need[] {
     });
   }
 
-  if (world.unanswered && (owed || hasGuess(it)))
+  /**
+   * Not for a free slot alone while it is not known whether their account was made (7, "Sketch
+   * check"): an account is linked only once it is known, so the free slot may be that very one. Any
+   * make counts, and a move only for the free slot that it fills.
+   * DECISION: `name_appeared` does not count. That make has a result: the account is not the one that
+   * was sent, so it may be anybody's, and whose it is is the question.
+   */
+  const filling = it.open ? asksToMake(it.open).flatMap((asked) => asked?.slot ?? []) : [];
+  const may_be_made =
+    (it.open && mayFill(it, it.open, filling)) || stopped.some(({ made_unknown }) => made_unknown);
+  if (world.unanswered && ((owed && !may_be_made) || hasGuess(it)))
     needs.push({
       code: 'whose_account',
       about,
@@ -1004,6 +1053,25 @@ export function needsOf(it: Situation): readonly Need[] {
       answers: ['go_to_matches'],
     });
   return [...needs, ...stopped.map(({ need }) => need)];
+}
+
+/**
+ * Whom the People list shows (H), given all the questions of this moment. Whoever is not on it has a
+ * name that nobody can see, so it does not count as in use either (7, "Sketch check").
+ *
+ * DECISION: somebody who is not in Discord and has no account, no work and no question is left out.
+ * That is what stays when the account of a person made from it is given to somebody else.
+ */
+export function listed(world: World, needs: readonly Need[]): readonly Person[] {
+  const { people, work } = world.records;
+  const open = work.filter(({ finished_at }) => finished_at === null);
+  const asked = new Set<PersonId>(open.map(({ person_id }) => person_id));
+  for (const { about } of needs)
+    if (about.kind === 'person') asked.add(about.person_id);
+    else if (about.kind === 'people') about.people.forEach((id) => asked.add(id));
+  return people.filter(
+    ({ id, discord_id }) => discord_id !== null || world.accounts.has(id) || asked.has(id),
+  );
 }
 
 /**

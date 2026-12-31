@@ -12,12 +12,12 @@ import type {
   MessageTarget,
   Result,
 } from '../contracts.js';
-import type { DiscordId, Secret, Time } from '../http/answers.js';
+import type { DiscordId, Named, Secret, Time } from '../http/answers.js';
 import type { ReadingCode } from '../http/codes.js';
 import { isObject } from '../media.js';
 import { refuse } from '../refuse.js';
 import { parseRoleMember, readRoleRoster } from '../role-roster.js';
-import { lookUpDiscord } from '../setup-discord.js';
+import { lookUpDiscord, shownName } from '../setup-discord.js';
 import { DiscordLink } from './connection.js';
 import {
   CountMisfit,
@@ -56,25 +56,27 @@ function wantedOf({ on, token, server_id }: DiscordConnection): Wanted | null {
 }
 
 /**
- * Fresh, because a chosen role can be deleted at any time. Roles are known by ID only.
+ * The chosen roles that do not exist, and those that do with their names. Fresh, because a chosen
+ * role can be deleted or renamed at any time. Everything is decided by ID; a name is only shown.
+ * DECISION: a role whose name cannot be shown is left out of the names, and spoils no reading.
  * DECISION: a chosen role that became an administrator's role still exists, so it is not missing.
  * The old app refused it here too; now only the look-up for Setup leaves such roles out.
  */
-async function missingRoles(
-  link: DiscordLink,
-  chosen: readonly DiscordId[],
-  deadline: AbortSignal,
-) {
+async function chosenRoles(link: DiscordLink, chosen: readonly DiscordId[], deadline: AbortSignal) {
   const rows = await link.request(RequestMethod.Get, Routes.guildRoles(link.server_id), {
     deadline,
   });
   if (!Array.isArray(rows) || !rows.every((row) => isObject(row) && isDiscordId(row.id)))
     throw new DiscordFailure('unexpected');
-  const present = new Set<unknown>(rows.map((row) => row.id));
+  const present = new Map<unknown, unknown>(rows.map((row) => [row.id, row.name]));
   // "Everyone" has the ID of the server and is never among a member's roles. As a chosen role it
   // would say that nobody qualifies.
   present.delete(link.server_id);
-  return chosen.filter((id) => !present.has(id));
+  const roles = chosen.flatMap((id): Named[] => {
+    const name = shownName(present.get(id));
+    return name === null ? [] : [{ id, name }];
+  });
+  return { missing: chosen.filter((id) => !present.has(id)), roles };
 }
 
 /** Every member, if all chosen roles exist before and after. Throws if the list is not whole. */
@@ -82,14 +84,12 @@ async function readList(link: DiscordLink, chosen: readonly DiscordId[]): Promis
   const started_at = now();
   link.guild();
   const deadline = AbortSignal.timeout(LIST_MS);
-  const missing = async (): Promise<DiscordReading | null> => {
-    const role_ids = await missingRoles(link, chosen, deadline);
-    return role_ids.length
-      ? { state: 'role_missing', refusal: refuse('role_missing', { role_ids }) }
-      : null;
-  };
-  const before = await missing();
-  if (before) return before;
+  const without = (role_ids: readonly DiscordId[]): DiscordReading => ({
+    state: 'role_missing',
+    refusal: refuse('role_missing', { role_ids }),
+  });
+  const before = await chosenRoles(link, chosen, deadline);
+  if (before.missing.length) return without(before.missing);
   const members = await readRoleRoster(
     () => link.guild().memberCount,
     (after, limit) =>
@@ -99,10 +99,11 @@ async function readList(link: DiscordLink, chosen: readonly DiscordId[]): Promis
       }),
   );
   // With a role that was deleted meanwhile, it would look as if everybody had lost it.
-  const after = await missing();
-  if (after) return after;
+  const { missing, roles } = await chosenRoles(link, chosen, deadline);
+  if (missing.length) return without(missing);
   link.guild();
-  return { state: 'whole', server_id: link.server_id, started_at, finished_at: now(), members };
+  const { server_id } = link;
+  return { state: 'whole', server_id, started_at, finished_at: now(), members, roles };
 }
 
 /** One member, by ID and past every cache. */

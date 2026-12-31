@@ -406,6 +406,10 @@ describe('the member list', () => {
       server_id: guild,
       started_at: expect.any(String),
       finished_at: expect.any(String),
+      roles: [
+        { id: sloop, name: 'Sloop' },
+        { id: verified, name: 'Verified Crewmember' },
+      ],
       members: [
         {
           discord_id: a,

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Account, StepTargets, WorkOf } from '../server/contracts.js';
 import type { AccountId, MediaServer, WorkId } from '../server/http/answers.js';
 import { createReadings } from '../server/readings.js';
+import { createRoleNames } from '../server/role-names.js';
 import { transfer } from '../server/transfer.js';
 import { accessRules } from '../server/work/access.js';
 import type { StepRules, WorkPlan } from '../server/work/engine.js';
@@ -62,7 +63,7 @@ beforeEach(async () => {
       const access = accessRules({
         gate,
         discord,
-        read: createReadings({ records, gate, discord }).run,
+        read: createReadings({ records, gate, discord, role_names: createRoleNames() }).run,
         now: () => work?.now() ?? Date.now(),
       });
       const copy = standInCopy();
@@ -804,7 +805,7 @@ describe('beside an End Emby whose last copy waits', () => {
       timeoutMs,
       sends: ['openTransfer'],
       more({ records, gate, discord, guard }) {
-        const read = createReadings({ records, gate, discord }).run;
+        const read = createReadings({ records, gate, discord, role_names: createRoleNames() }).run;
         const make = makeRules({ gate, discord, read, unanswered: () => 0, now });
         const sent = guard({ ...transfer }, ['copy']);
         const move = moveRules({ gate, discord, transfer: sent, files, read, make, now });

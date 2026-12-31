@@ -35,9 +35,7 @@ import {
   askedAbout,
   changed,
   MOST,
-  needsAbout,
   no,
-  personIn,
   refuseOld,
   requestId,
   type Asked,
@@ -173,19 +171,6 @@ export function groupRoute(app: FastifyInstance, parts: RouteParts): void {
       request_id,
     });
   }
-  function leave(look: Look, { person_id, seen }: PersonSeen, question: 'lost_plan' | 'many_new') {
-    const asked = askedAbout(look, person_id);
-    refuseOld(asked, seen);
-    // "Many new people" is about held work. Somebody without it is asked about on their own.
-    if (
-      question === 'many_new' &&
-      !needOf(needsAbout(look, personIn(look, person_id)), 'accounts_owed').some(
-        ({ facts }) => facts.held,
-      )
-    )
-      no(changed(asked.seen));
-    valueOrRefuse(links.leave({ person_id, seen, question, work_id: null }));
-  }
 
   app.post('/api/group', async ({ body }, reply): Promise<RouteAnswers['POST /api/group']> => {
     const sent = groupBody(body);
@@ -199,7 +184,7 @@ export function groupRoute(app: FastifyInstance, parts: RouteParts): void {
       try {
         if (sent.answer === 'turn_off')
           made.set(one.person_id, turnOff(look, one, sent.request_id));
-        else leave(look, one, sent.question);
+        else valueOrRefuse(links.leave({ ...one, question: sent.question, work_id: null }));
         return { ...row, refusal: null };
       } catch (error) {
         if (error instanceof Refused) return { ...row, refusal: error.refusal };

@@ -82,6 +82,7 @@ function make(more: Partial<SettingsOptions> = {}) {
     run_reading,
     unanswered: () => unanswered,
     backup_status: async () => STATUS,
+    role_name: () => null,
     demo: false,
     now: () => clock,
     ...more,

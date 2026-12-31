@@ -39,7 +39,13 @@ import type {
   Time,
 } from '../http/answers.js';
 import { nameKey } from '../identity.js';
-import { accountFact, mayBeMessaged, slotsCovered, whoQualifies } from '../people/facts.js';
+import {
+  accountFact,
+  isMember,
+  mayBeMessaged,
+  slotsCovered,
+  whoQualifies,
+} from '../people/facts.js';
 import { refuse } from '../refuse.js';
 import { halt, type Ended, type Halt, type StepRules, type WorkPlan } from './engine.js';
 
@@ -359,9 +365,7 @@ export function makeRules(options: MakeOptions): MakeRules {
     const members = new Set(
       records
         .view()
-        .people.filter(({ id, discord_id, in_server }) => {
-          return in_server && discord_id !== null && id !== person.id;
-        })
+        .people.filter((one) => isMember(one) && one.id !== person.id)
         .map(({ name }) => nameKey(name)),
     );
     const own = new Set<string>();

@@ -1816,7 +1816,7 @@ describe('the answer', () => {
   });
 });
 
-it('a demo saves nothing and sends no typed secret anywhere', async () => {
+it('a demo saves nothing but the two switches and sends no typed secret anywhere', async () => {
   everything();
   make({ demo: true });
   const before = all();
@@ -1827,7 +1827,6 @@ it('a demo saves nothing and sends no typed secret anywhere', async () => {
   expect(await chat({ token: NEW_KEY })).toEqual(no);
   expect(await plans(plansWith([1, 1, 1]))).toEqual(no);
   expect(await service.look({ token: NEW_KEY as Secret, server_id: null })).toEqual(no);
-  expect(flip('make', false)).toEqual(no);
   expect(disconnect()).toEqual(no);
   expect(forget()).toEqual(no);
   const { jellyfin: at, emby_history, keep } = records.setting('backups');
@@ -1842,4 +1841,39 @@ it('a demo saves nothing and sends no typed secret anywhere', async () => {
   expect(all()).toEqual(before);
   expect(world.calls).toHaveLength(asked);
   expect((await service.answer()).emby.key_is_set).toBe(true);
+});
+
+it('a demo saves the two switches, by the same rules as everywhere', async () => {
+  everything();
+  save('switches', {
+    make: { on_since: null, ever_on: false },
+    turn_off: { on_since: null, ever_on: false },
+  });
+  make({ demo: true });
+  unanswered = 2;
+  expect(flip('make', true)).toEqual(refusal('matching_open', { unanswered: 2 }));
+  expect(isOn()).toEqual(OFF);
+  unanswered = 0;
+  const old = seen('switches');
+  for (const which of ['make', 'turn_off'] as const) {
+    expect(flip(which, true)).toEqual(YES);
+    expect(isOn()[which]).toBe(new Date(clock).toISOString());
+    expect(flip(which, false)).toEqual(YES);
+    expect(isOn()).toEqual(OFF);
+  }
+  expect(history().slice(-4)).toEqual(
+    (['make', 'turn_off'] as const).flatMap((which) =>
+      [true, false].map((on) => ({
+        person_id: null,
+        code: 'switch_changed',
+        facts: { switch: which, on, because: 'owner' },
+      })),
+    ),
+  );
+  // A page that is out of date changes nothing here either.
+  expect(service.setSwitch({ seen: old, switch: 'make', on: true })).toMatchObject({
+    ok: false,
+    refusal: { code: 'changed' },
+  });
+  expect(isOn()).toEqual(OFF);
 });

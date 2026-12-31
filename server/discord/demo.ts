@@ -9,8 +9,9 @@
  * DECISION: what happens over time. Nobody ever loses a role or leaves, so nothing is turned off by
  * itself while the owner looks. Two things happen, and each follows from something that he did:
  *
- * - Once a login has been delivered and "Whose account?" is empty, four new members who pay join
- *   together. They are more than automation makes accounts for in a day, so the pause can be seen.
+ * - Once switch 1 is on and "Whose account?" is empty, four new members who pay join together, at the
+ *   next reading of the members. They are more than automation makes accounts for in a day, so the
+ *   pause can be seen. They stay when he turns the switch off again, and never join if it stays off.
  * - Once somebody was told that Emby is off, a night has passed at the next reading of the members,
  *   and the last copy finds its newer file. A restart counts as a night too.
  *
@@ -105,8 +106,8 @@ export interface DemoCommunity {
   readonly roles: Readonly<Record<PretendRole, string>>;
   /** Who was in the records at the start, and since when they are in the server. Empty: a new demo. */
   readonly known: ReadonlyMap<DiscordId | null, Time | null>;
-  /** Whether every account in "Whose account?" has its answer. */
-  readonly settled: () => boolean;
+  /** Whether switch 1 is on and every account in "Whose account?" has its answer. */
+  readonly joining: () => boolean;
   /** The night after somebody was told that Emby is off. */
   readonly night: () => void;
 }
@@ -142,7 +143,6 @@ export function makeDemoDiscord(community: DemoCommunity): MakeDiscord {
     let wanted: Pick<DiscordConnection, 'token' | 'server_id'> | null = null;
     let readings = 0;
     let messages = 0;
-    let login_delivered = false;
     let night_is_due = false;
     /** When the newcomers joined. */
     let joined_at = community.known.get(idOf(NEWCOMERS[0]!)) ?? null;
@@ -228,7 +228,11 @@ export function makeDemoDiscord(community: DemoCommunity): MakeDiscord {
           return { state: 'role_missing', refusal: refuse('role_missing', { role_ids }) };
         if (night_is_due) community.night();
         night_is_due = false;
-        if (!joined_at && login_delivered && community.settled()) joined_at = now();
+        if (!joined_at && community.joining()) {
+          joined_at = now();
+          // Discord says so when somebody joins. Automation then looks a few seconds later.
+          tell();
+        }
         const is_first = ++readings === 1 && community.known.size === 0;
         const leaver = community.people.filter(({ username }) => is_first && username === LEAVES);
         return {
@@ -243,7 +247,7 @@ export function makeDemoDiscord(community: DemoCommunity): MakeDiscord {
       readMember: async (id) => one(id),
 
       async sendLogin({ target }, login, public_url) {
-        const delivery = send(target, () => {
+        return send(target, () => {
           if (login.name !== target.account.name || !isWritable(public_url)) return false;
           try {
             const server_url = public_url ?? '-';
@@ -254,11 +258,6 @@ export function makeDemoDiscord(community: DemoCommunity): MakeDiscord {
             return false;
           }
         });
-        if (delivery.state === 'done') {
-          login_delivered = true;
-          if (!joined_at) tell();
-        }
-        return delivery;
       },
 
       async sendEmbyOff({ target }, public_url) {
@@ -277,9 +276,12 @@ export function makeDemoDiscord(community: DemoCommunity): MakeDiscord {
         server_id,
       ): Promise<Result<DiscordFound, 'discord_refused' | 'discord_offline'>> {
         const { application_id, server_id: own, server_name } = DEMO_DISCORD;
-        const known = token === DEMO_DISCORD.token && (server_id === null || server_id === own);
-        if (!known) return { ok: false, refusal: refuse('discord_refused') };
-        if (closed) return { ok: false, refusal: refuse('discord_offline') };
+        // What cannot be asked is refused without asking, and after `close` nobody can be asked.
+        const is_asked =
+          /^[A-Za-z0-9._-]{1,4096}$/.test(token) && (server_id === null || isDiscordId(server_id));
+        if (is_asked && closed) return { ok: false, refusal: refuse('discord_offline') };
+        if (token !== DEMO_DISCORD.token || (server_id !== null && server_id !== own))
+          return { ok: false, refusal: refuse('discord_refused') };
         const by_name = [...roles].sort((a, b) => a.name.localeCompare(b.name));
         const servers = [{ id: own, name: server_name }];
         return { ok: true, value: { application_id, servers, roles: server_id ? by_name : [] } };

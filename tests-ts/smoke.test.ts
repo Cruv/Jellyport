@@ -3,8 +3,9 @@
  * one also counts that a demo shows every question and every offer there is.
  */
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type Server } from 'node:http';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -65,6 +66,125 @@ async function listener(answer?: Parameters<typeof createServer>[1]) {
   return { port: (server.address() as AddressInfo).port, asked: () => asked };
 }
 
+interface Passed {
+  status: number;
+  headers: Record<string, string>;
+  cookies: string[];
+  body: string;
+}
+interface Asked {
+  readonly method: string;
+  /** As it was written, not decoded. */
+  readonly path: string;
+  readonly has_token: boolean;
+}
+interface Owner {
+  readonly cookie: string;
+  readonly token: string;
+}
+/**
+ * A stand-in in front of the real app, which spoils one thing in one answer. `secrets` is every
+ * cookie value and token that went through it. `before` may lead what follows to another app, with
+ * the session of an owner who signed in there.
+ */
+async function between(
+  url: string,
+  spoil: (asked: Asked, answer: Passed) => void,
+  before?: (asked: Asked) => Promise<{ url: string; owner: Owner } | undefined>,
+) {
+  const secrets = new Set<string>();
+  let owner: Owner | null = null;
+  const pass = async (request: IncomingMessage, response: ServerResponse) => {
+    const sent: Buffer[] = [];
+    for await (const chunk of request) sent.push(chunk as Buffer);
+    const { cookie, 'x-csrf-token': token, 'content-type': type } = request.headers;
+    const asked = { method: request.method!, path: request.url!, has_token: token !== undefined };
+    const other = await before?.(asked);
+    if (other) ({ url, owner } = other);
+    const real = await fetch(url + asked.path, {
+      method: asked.method,
+      redirect: 'manual',
+      headers: {
+        ...(cookie && { cookie: owner?.cookie ?? cookie }),
+        ...(token && { 'x-csrf-token': owner?.token ?? String(token) }),
+        ...(type && { 'content-type': type }),
+      },
+      ...(sent.length && { body: Buffer.concat(sent) }),
+    });
+    const answer: Passed = {
+      status: real.status,
+      headers: Object.fromEntries(
+        [...real.headers].filter(([name]) => /^content-(?:type|security-policy)$/.test(name)),
+      ),
+      cookies: real.headers.getSetCookie(),
+      body: await real.text(),
+    };
+    // What the app gave, and what the script gets instead.
+    const note = () => {
+      for (const line of answer.cookies) secrets.add(line.split(';')[0]!.split('=')[1]!);
+      const token = /"token":"([^"]+)"/.exec(answer.body)?.[1];
+      if (token) secrets.add(token);
+    };
+    note();
+    spoil(asked, answer);
+    note();
+    response.writeHead(answer.status, { ...answer.headers, 'set-cookie': answer.cookies });
+    response.end(answer.body);
+  };
+  const { port } = await listener((request, response) => {
+    pass(request, response).catch(() => response.destroy());
+  });
+  return { url: `http://127.0.0.1:${port}`, secrets };
+}
+/** No eight characters of a secret that follow each other, wherever they are. */
+function holdsNothingOf(output: string, secrets: ReadonlySet<string>) {
+  for (const secret of secrets)
+    for (let at = 0; at + 8 <= secret.length; at++)
+      expect(output.includes(secret.slice(at, at + 8))).toBe(false);
+}
+type Spoil = Parameters<typeof between>[1];
+/** Changes the JSON of the answers to one route that have this status. */
+const changed =
+  (route: string, change: (body: Record<string, any>) => object, status = 200): Spoil =>
+  ({ method, path }, answer) => {
+    if (`${method} ${path}` === route && answer.status === status)
+      answer.body = JSON.stringify(change(JSON.parse(answer.body)));
+  };
+const answered =
+  (is: (asked: Asked, answer: Passed) => boolean, status: number): Spoil =>
+  (asked, answer) => {
+    if (!is(asked, answer)) return;
+    answer.status = status;
+    if (status === 200) answer.body = '{}';
+  };
+const cookies =
+  (change: (line: string) => string): Spoil =>
+  (_asked, answer) => {
+    answer.cookies = answer.cookies.map(change);
+  };
+/** What both scripts have to notice. The sentence is what they say then. */
+const SPOILED: readonly [what: string, spoil: Spoil, sentence: string][] = [
+  ['a cookie without HttpOnly', cookies((c) => c.replace(/; HttpOnly/i, '')), 'be HttpOnly'],
+  ['a cookie for other sites', cookies((c) => c.replace(/Strict/i, 'Lax')), 'be SameSite=Strict'],
+  ['a cookie for another path', cookies((c) => c.replace(/Path=[^;]+/i, 'Path=/x')), 'the path /'],
+  ['a cookie for a whole domain', cookies((c) => c + '; Domain=a.test'), 'for this host only'],
+  [
+    'a script that is not there',
+    answered(({ path }) => path === '/app.js', 404),
+    'The script of the page must be served.',
+  ],
+  [
+    'a route that is open under another spelling',
+    answered(({ path }) => path.startsWith('/%61pi/'), 200),
+    'must need a session, asked for as /%61pi/',
+  ],
+  [
+    'a route that tells a visitor more',
+    changed('GET /api/people/1', (body) => ({ ...body, name: 'somebody' }), 401),
+    'that he is signed out, and no more',
+  ],
+];
+
 describe('scripts/smoke.mjs', () => {
   it('passes on a new demo, which shows every question and every offer', async () => {
     const { url } = await start({ demo: true });
@@ -105,6 +225,102 @@ describe('scripts/smoke.mjs', () => {
     },
   );
 
+  it.each([
+    ...SPOILED,
+    [
+      'a visitor who is told the revision',
+      changed('GET /api/session', (body) => ({ ...body, build_revision: REVISION })),
+      'The revision is only for the owner.',
+    ],
+    [
+      'a sign-in with a wrong password',
+      answered(({ path }, { status }) => path === '/api/login' && status === 401, 200),
+      'A wrong password must be refused.',
+    ],
+    [
+      'settings that say no key is saved',
+      changed('GET /api/settings', (body) => ({
+        ...body,
+        jellyfin: { ...body.jellyfin, key_is_set: false },
+      })),
+      'that both keys and the token are saved',
+    ],
+    [
+      'settings that tell a key',
+      changed('GET /api/settings', (body) => ({ ...body, more: 'demo-jellyfin-key' })),
+      'must hold no key and no token',
+    ],
+    [
+      'a first switch that is on already',
+      changed('GET /api/settings', (body) => ({
+        ...body,
+        switches: { ...body.switches, make: { on_since: '2026-01-01T00:00:00.000Z' } },
+      })),
+      'Both switches must be off in a new demo.',
+    ],
+    [
+      'a first switch that does not wait for the accounts',
+      answered(({ path }, { status }) => path.endsWith('/switches') && status !== 401, 200),
+      'The first switch must wait for the accounts.',
+    ],
+    [
+      'a sign-out without the token',
+      answered(({ path, has_token }) => path === '/api/logout' && !has_token, 200),
+      'A change needs the token.',
+    ],
+  ] as const)('fails on %s, and prints no secret', async (what, spoil, sentence) => {
+    const { url } = await start({ demo: true });
+    const spoiled = await between(url, spoil);
+    const { status, output } = await run('smoke.mjs', spoiled.url);
+    expect(output).toContain(sentence);
+    expect(status).not.toBe(0);
+    if (/cookie|session/.test(what)) expect(spoiled.secrets.size).toBeGreaterThan(0);
+    holdsNothingOf(output, spoiled.secrets);
+  });
+
+  it('passes while the demo is started again at three points of it', async () => {
+    const folder = mkdtempSync(join(tmpdir(), 'jellyport-smoke-'));
+    cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
+    const demo = () => start({ demo: true, dataDir: join(folder, 'data') });
+    let now = await demo();
+    const signIn = async (url: string): Promise<Owner> => {
+      const visitor = await fetch(url + '/api/session');
+      const { token } = (await visitor.json()) as { token: string };
+      const login = await fetch(url + '/api/login', {
+        method: 'POST',
+        headers: {
+          cookie: visitor.headers.getSetCookie()[0]!.split(';')[0]!,
+          'x-csrf-token': token,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ name: 'admin', password: 'demo-jellyport' }),
+      });
+      const cookie = login.headers
+        .getSetCookie()
+        .map((line) => line.split(';')[0]!)
+        .find((pair) => !pair.endsWith('='))!;
+      return { cookie, token: ((await login.json()) as { token: string }).token };
+    };
+    // The first switch is on and nobody has joined; making is held; a last copy waits.
+    const points = ['POST /api/refresh', 'POST /api/group', 'POST /api/refresh'];
+    const { url } = await between(
+      now.url,
+      () => {},
+      async ({ method, path, has_token }) => {
+        // A visitor asks for every route first.
+        if (!has_token || `${method} ${path}` !== points[0]) return;
+        points.shift();
+        await now.app.close();
+        now = await demo();
+        return { url: now.url, owner: await signIn(now.url) };
+      },
+    );
+    const { status, output } = await run('smoke.mjs', url);
+    expect(output).toContain('Smoke passed');
+    expect(status).toBe(0);
+    expect(points).toEqual([]);
+  });
+
   it('fails on a start that is no demo', async () => {
     const { url } = await start({ demo: false });
     const { status, output } = await run('smoke.mjs', url);
@@ -135,6 +351,38 @@ describe('scripts/smoke-setup.mjs', () => {
     expect(other.status).not.toBe(0);
   });
 
+  it.each([
+    ...SPOILED,
+    [
+      'a visitor who is told the revision',
+      changed('GET /api/session', (body) => ({ ...body, build_revision: REVISION })),
+      'What a visitor is told',
+    ],
+    [
+      'a session that is not kept',
+      changed('GET /api/session', (body) => ({ ...body, token: randomUUID() })),
+      'must keep its session through the setup',
+    ],
+    [
+      'the sign-in of a demo',
+      answered(({ path }) => path === '/api/login', 200),
+      'The demo sign-in must not work here.',
+    ],
+    [
+      'pairing without the token',
+      answered(({ path, has_token }) => path === '/api/setup/connect' && !has_token, 200),
+      'Pairing needs the token of the session.',
+    ],
+  ] as const)('fails on %s, and prints no secret', async (what, spoil, sentence) => {
+    const { url } = await start({ demo: false });
+    const spoiled = await between(url, spoil);
+    const { status, output } = await run('smoke-setup.mjs', spoiled.url);
+    expect(output).toContain(sentence);
+    expect(status).not.toBe(0);
+    if (/cookie|session/.test(what)) expect(spoiled.secrets.size).toBeGreaterThan(0);
+    holdsNothingOf(output, spoiled.secrets);
+  });
+
   it('fails on a demo', async () => {
     const { url } = await start({ demo: true });
     expect((await run('smoke-setup.mjs', url)).status).not.toBe(0);
@@ -150,12 +398,51 @@ describe.each(['smoke.mjs', 'smoke-setup.mjs'])('scripts/%s', (script) => {
       `http://127.0.0.1@0.0.0.0:${port}`,
       `http://0.0.0.0:${port}/127.0.0.1`,
       `ftp://127.0.0.1:${port}`,
+      // This machine, but the password would be printed with the address.
+      `http://admin:invented-password@127.0.0.1:${port}`,
     ]) {
       const { status, output } = await run(script, address);
       expect([address, output]).toEqual([address, expect.stringContaining('target this machine')]);
+      expect(output).not.toContain('invented-password');
       expect(status).not.toBe(0);
     }
     expect(asked()).toBe(0);
+  });
+
+  describe('asks nothing of another address', () => {
+    const POLICY = { 'content-security-policy': "script-src 'self'" };
+    it.each([
+      ['the health check', '/health', '<script src="/app.js"></script>', 'must need a session'],
+      ['the page', '/', '', 'The page must be served.'],
+      ['the script of the page', '/app.js', '<script src="/app.js"></script>', 'must be served'],
+    ])('that %s leads to', async (_what, from, page, sentence) => {
+      const other = await listener();
+      const elsewhere = `http://127.0.0.1:${other.port}/app.js`;
+      let led = false;
+      const { port } = await listener(({ url }, response) => {
+        if (url === from && !led) {
+          led = true;
+          return void response.writeHead(302, { ...POLICY, location: elsewhere }).end();
+        }
+        response.writeHead(200, POLICY).end(url === '/' ? page : '{}');
+      });
+      const { status, output } = await run(script, `http://127.0.0.1:${port}`);
+      expect([led, other.asked()]).toEqual([true, 0]);
+      expect(output).toContain(sentence);
+      expect(status).not.toBe(0);
+    });
+
+    it('that the page names for its script', async () => {
+      const other = await listener();
+      const { port } = await listener((_request, response) => {
+        const page = `<script src="http://127.0.0.1:${other.port}/app.js"></script>`;
+        response.writeHead(200, POLICY).end(page);
+      });
+      const { status, output } = await run(script, `http://127.0.0.1:${port}`);
+      expect(other.asked()).toBe(0);
+      expect(output).toContain('from its own address');
+      expect(status).not.toBe(0);
+    });
   });
 
   it('fails when a route answers without a session, or the page has no policy', async () => {

@@ -8,12 +8,12 @@
  * Start: look at the options, open the records, make the parts, and only then let the clocks run.
  * Stop: end what waits on a server, wait for what was sent, and close the records last.
  */
-import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import staticFiles from '@fastify/static';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type {
+  Connected,
   CreateAppOptions,
   Discord,
   MakeDiscord,
@@ -26,7 +26,11 @@ import type {
   SavedState,
 } from './contracts.js';
 import { createAutomation } from './automation.js';
-import { ImportCoordinator } from './daily-import-schedule.js';
+import {
+  dailyImportDate,
+  dailyImportSchedule,
+  ImportCoordinator,
+} from './daily-import-schedule.js';
 import { openRecords } from './db/index.js';
 import { claimDemoFolder, DemoServers, PRETEND_ROLES, refuseDemoData } from './demo.js';
 import {
@@ -44,7 +48,7 @@ import {
   MORE_MEMBERS,
 } from './discord/demo.js';
 import { makeDiscord } from './discord/index.js';
-import type { Time } from './http/answers.js';
+import type { Time, TimeOfDay } from './http/answers.js';
 import { FAILURE_OPTIONS, Refused } from './http/errors.js';
 import { allowedHostNames, hostCheck, installGuard } from './http/guard.js';
 import { planId, secret, templateId } from './http/input.js';
@@ -61,7 +65,12 @@ import { matches, unansweredAccounts } from './people/matches.js';
 import { createReadings } from './readings.js';
 import { refuse } from './refuse.js';
 import { SettingsService } from './settings-service.js';
-import { fileId, SourceSnapshots, type EmbyHistoryState } from './source-snapshots.js';
+import {
+  fileId,
+  nightlySchedule,
+  SourceSnapshots,
+  type EmbyHistoryState,
+} from './source-snapshots.js';
 import { StartError } from './startup.js';
 import { transfer } from './transfer.js';
 import { accessRules, type AccessOptions } from './work/access.js';
@@ -202,8 +211,7 @@ export async function createApp(options: AppOptions = {}): Promise<JellyportApp>
     const discord = (parts.discord = (
       options.makeDiscord ?? (pretend ? demoDiscord(records, pretend) : makeDiscord)
     )({ observe_only }));
-    if (pretend)
-      await connectDemo(records, gate, pretend, options.makeDiscord ? null : discord, now());
+    if (pretend) await connectDemo(records, gate, pretend, options.makeDiscord ? null : discord);
 
     // --- the two nightly files ---
     const schedule = (at: 'jellyfin' | 'emby_history') => () => {
@@ -521,7 +529,11 @@ const demoDiscord = (records: Records, servers: DemoServers): MakeDiscord =>
     people: [...servers.people, ...MORE_MEMBERS],
     roles: PRETEND_ROLES,
     known: new Map(records.view().people.map((person) => [person.discord_id, person.joined_at])),
-    settled: () => !unansweredAccounts(matches(records.view(), new Date().toISOString())),
+    joining: () => {
+      const view = records.view();
+      const { on_since } = view.settings.switches.make;
+      return on_since !== null && !unansweredAccounts(matches(view, new Date().toISOString()));
+    },
     night: () => servers.nextNight(),
   });
 
@@ -534,7 +546,6 @@ async function connectDemo(
   gate: MediaGate,
   servers: DemoServers,
   discord: Discord | null,
-  at: Time,
 ): Promise<void> {
   addMoreAccounts(servers);
   if (records.setting('jellyfin').state === 'connected') return bringBack(servers, records.view());
@@ -544,10 +555,16 @@ async function connectDemo(
   const emby_is = await gate.identify('emby', emby.url, emby_key);
   const jellyfin_is = await gate.identify('jellyfin', jellyfin.url, jellyfin_key);
   if (!emby_is.ok || !jellyfin_is.ok) throw new Error('The demo has no servers.');
-  if (discord) await readDemoPeople(records, gate, discord, at);
+  if (discord) await readDemoPeople(records, gate, discord);
+  const connected = {
+    state: 'connected',
+    url: jellyfin.url,
+    key: jellyfin_key,
+    server_id: jellyfin_is.value,
+  } as const;
   records
     .savedState<JellyfinBackupState>('jellyfin_backup')
-    .save(lostBackup({ url: jellyfin.url, server_id: jellyfin_is.value }, at));
+    .save(await lostBackup(connected, records.setting('backups').jellyfin, servers));
   // Last, because it says that all of this is done.
   records.change((change) => {
     change.saveSetting('emby', {
@@ -557,10 +574,7 @@ async function connectDemo(
       server_id: emby_is.value,
     });
     change.saveSetting('jellyfin', {
-      state: 'connected',
-      url: jellyfin.url,
-      key: jellyfin_key,
-      server_id: jellyfin_is.value,
+      ...connected,
       key_name: null,
       public_url: jellyfin.url,
       template_id: templateId(template_id),
@@ -573,16 +587,10 @@ async function connectDemo(
  * The first people of a demo, read twice by the real readings.
  *
  * DECISION: the first reading goes by fewer required roles than the demo has afterwards. So somebody
- * qualified once and does not now, and the question about it is worked out and not written.
- * DECISION: switch 1 is on. A demo refuses to save settings, so nobody could turn it on to see the
- * pause. Switch 2 stays off: nobody is ever turned off by a demo itself.
+ * qualified once and does not now, and the question about it is worked out and not written. Both
+ * switches stay off, as on a real first day (7, "3.3 review").
  */
-async function readDemoPeople(
-  records: Records,
-  gate: MediaGate,
-  discord: Discord,
-  at: Time,
-): Promise<void> {
+async function readDemoPeople(records: Records, gate: MediaGate, discord: Discord): Promise<void> {
   const { application_id, server_id, token } = DEMO_DISCORD;
   const connection = { on: true, token: secret(100)(token), application_id, server_id };
   const plans = (['sloop', 'brigantine', 'galleon'] as const).map((role, n) => ({
@@ -601,41 +609,56 @@ async function readDemoPeople(
     if (!(await readings.run('discord')).ok) throw new Error('The demo has no people.');
   }
   await readings.close();
-  records.change((change) =>
-    change.saveSetting('switches', {
-      ...change.setting('switches'),
-      make: { on_since: at, ever_on: true },
-    }),
-  );
 }
 
-/** A backup that Jellyfin was asked for in the night before, and that nobody knows more about. */
-function lostBackup(
-  binding: { readonly url: string; readonly server_id: string },
-  at: Time,
-): JellyfinBackupState {
-  const time = (minutes: number) => new Date(Date.parse(at) + minutes * 60_000).toISOString();
-  return {
-    generations: [],
-    last_attempt_at: time(-480),
-    last_error: null,
-    last_code: 'result_unknown',
-    last_finished_at: time(-450),
-    last_made_at: null,
-    last_read_at: null,
-    owned_backups: [],
-    unclaimed_backups: [],
-    backup_cleanup: { last_run_at: null, last_outcome: null, last_deleted: 0, error: null },
-    backup_creation: {
-      id: randomUUID(),
-      binding,
-      connection: '',
-      phase: 'uncertain',
-      started_at: time(-480),
-      deadline_at: time(-450),
-      baseline: [],
-    },
+/**
+ * The backup of last night, about which nobody knows more than that Jellyfin was asked for it. The
+ * real class writes the state, as it does at night and after an answer that fits no backup. Only its
+ * times are moved into the night here.
+ */
+async function lostBackup(
+  connection: Connected<'jellyfin'>,
+  at: TimeOfDay,
+  servers: DemoServers,
+): Promise<JellyfinBackupState> {
+  const nightly = nightlySchedule(at, true);
+  // The latest night that is long over.
+  const { next_run_at } = dailyImportSchedule(nightly, undefined, Date.now() - 30 * 3_600_000);
+  const night = Date.parse(next_run_at!);
+  const useless = {
+    name: '',
+    created_at: '',
+    database: false,
+    metadata: false,
+    trickplay: false,
+    subtitles: false,
   };
+  return new Promise((resolve, reject) => {
+    const save = (value: JellyfinBackupState) => {
+      const state = structuredClone(value);
+      const { backup_creation: asked } = state;
+      if (asked?.phase !== 'uncertain') return;
+      const waited = Date.parse(asked.deadline_at) - Date.parse(asked.started_at);
+      asked.started_at = state.last_attempt_at = new Date(night).toISOString();
+      asked.deadline_at = state.last_finished_at = new Date(night + waited).toISOString();
+      resolve(state);
+    };
+    new DestinationCatalogs(
+      {
+        state: { load: () => null, save },
+        connection: () => connection,
+        schedule: () => ({ at, keep: 1 }),
+        in_use: () => new Set(),
+        observe_only: false, // Only the pretend Jellyfin is asked.
+      },
+      {
+        clientFactory: (...given) =>
+          Object.assign(servers.factory(...given), { createJellyfinBackup: async () => useless }),
+      },
+    )
+      .refresh(true, dailyImportDate(night, nightly.time_zone))
+      .catch(reject);
+  });
 }
 
 /** What the helper would have read. A demo has no helper and never starts an import (3.2-X5). */

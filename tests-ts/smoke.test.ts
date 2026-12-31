@@ -16,6 +16,8 @@ import { createApp, type AppOptions } from '../server/main.js';
 vi.setConfig({ testTimeout: 120_000 });
 
 const SCRIPTS = join(import.meta.dirname, '../scripts');
+/** The commit that a build says it was made from. */
+const REVISION = 'a'.repeat(40);
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => {
   for (const undo of cleanups.splice(0).reverse()) await undo();
@@ -75,15 +77,33 @@ describe('scripts/smoke.mjs', () => {
     }
   });
 
-  it('fails when the app does not say the revision that is expected, and for one that is none', async () => {
-    const { url } = await start({ demo: true });
-    const expected = await run('smoke.mjs', url, 'a'.repeat(40));
-    expect(expected.output).toContain('The revision of the running build');
-    expect(expected.status).not.toBe(0);
-    const { status, output } = await run('smoke.mjs', url, 'latest');
-    expect(output).toContain('The revision');
+  it('passes when the app was built from the revision that is expected', async () => {
+    const { url } = await start({ demo: true, buildRevision: REVISION });
+    const { status, output } = await run('smoke.mjs', url, REVISION);
+    expect(output).toContain('Smoke passed');
+    expect(status).toBe(0);
+  });
+
+  it.each([
+    ['another one', 'b'.repeat(40)],
+    ['none', null],
+  ])('fails when a revision is expected and the app says %s', async (_what, buildRevision) => {
+    const { url } = await start({ demo: true, buildRevision });
+    const { status, output } = await run('smoke.mjs', url, REVISION);
+    expect(output).toContain('The revision of the running build');
     expect(status).not.toBe(0);
   });
+
+  it.each(['latest', 'a'.repeat(39), 'A'.repeat(40), ''])(
+    'refuses %j as a revision, before it asks anybody',
+    async (revision) => {
+      const { port, asked } = await listener();
+      const { status, output } = await run('smoke.mjs', `http://127.0.0.1:${port}`, revision);
+      expect(output).toContain('the full name of a commit');
+      expect(status).not.toBe(0);
+      expect(asked()).toBe(0);
+    },
+  );
 
   it('fails on a start that is no demo', async () => {
     const { url } = await start({ demo: false });
@@ -104,7 +124,7 @@ describe('scripts/smoke.mjs', () => {
 
 describe('scripts/smoke-setup.mjs', () => {
   it.each([false, true])('passes on a fresh start, secure cookies %s', async (secureCookie) => {
-    const { url } = await start({ demo: false, secureCookie });
+    const { url } = await start({ demo: false, secureCookie, buildRevision: REVISION });
     const flags = secureCookie ? ['--secure-cookie'] : [];
     const { status, output } = await run('smoke-setup.mjs', url, ...flags);
     expect(output).toContain('Setup smoke passed');

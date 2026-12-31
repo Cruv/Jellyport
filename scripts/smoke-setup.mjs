@@ -24,7 +24,9 @@ async function smokeSetup(base, secure_cookie) {
   assert.equal(status, 200);
   const { token, ...rest } = session;
   assert.equal(typeof token, 'string');
-  assert.deepEqual(rest, { signed_in: false, demo: false, setup: 'needed', carried: null });
+  // Nobody is signed in, so nothing is said about the build either.
+  const nobody = { signed_in: false, demo: false, setup: 'needed', carried: null };
+  assert.deepEqual(rest, { ...nobody, build_revision: null });
 
   // Until Jellyfin is paired the owner may come over plain HTTP from the same network. With secure
   // cookies on, that needs a cookie of its own, for the interface alone.

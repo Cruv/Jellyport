@@ -120,7 +120,8 @@ export function checkCookie(cookies, name, { secure, path }) {
 }
 
 async function smoke(base, revision) {
-  if (revision !== undefined) assert.match(revision, /^[a-f0-9]{40}$/, 'The revision');
+  if (revision !== undefined)
+    assert.match(revision, /^[a-f0-9]{40}$/, 'A revision is the full name of a commit.');
   await untilHealthy(base);
   await checkPage(base);
   await checkSignedOut(base);
@@ -130,7 +131,7 @@ async function smoke(base, revision) {
   const first = await send('GET', '/api/session');
   assert.equal(first.body.demo, true, 'Smoke tests require JELLYPORT_DEMO=true.');
   assert.equal(first.body.signed_in, false);
-  assert.equal(first.body.build_revision, undefined, 'The revision is only for the owner.');
+  assert.equal(first.body.build_revision, null, 'The revision is only for the owner.');
   const secure = first.cookies.some((line) => /;\s*Secure(?:;|$)/i.test(line));
   checkCookie(first.cookies, 'jellyport_session', { secure, path: '/' });
   const wrong = await send('POST', '/api/login', { name: 'admin', password: 'not-the-password' });
@@ -142,8 +143,7 @@ async function smoke(base, revision) {
   checkCookie(signed_in.cookies, 'jellyport_session', { secure, path: '/' });
   const session = await ask('GET', '/api/session');
   assert.equal(session.signed_in, true);
-  // CONTRACT: `SessionAnswer` says no revision yet. A caller that expects one is told so, and never
-  // hears that all is well.
+  // Null where the build has none, which is wrong too when one is expected.
   if (revision !== undefined)
     assert.equal(session.build_revision, revision, 'The revision of the running build');
 

@@ -3,6 +3,8 @@
 .env
 **/.env*
 *.db
+jellyport.db-*
+jellyport-1.*
 *.sqlite*
 secret.key
 setup.code

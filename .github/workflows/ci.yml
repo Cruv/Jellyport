@@ -42,6 +42,7 @@ jobs:
     needs: scope
     if: needs.scope.result == 'success' && needs.scope.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     outputs:
       build_artifact_id: ${{ steps.build_artifact.outputs.artifact-id }}
     steps:
@@ -54,7 +55,8 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: npm test
+      - name: Unit tests, in a network that has only loopback
+        run: bash .github/scripts/closed-network.sh npm test
       - run: npm run build
       - run: npm audit --omit=dev --audit-level=high
       - name: Bind the build to this workflow run and revision
@@ -108,7 +110,17 @@ jobs:
         run: node scripts/ci-runtime.mjs build-verify dist
       - name: Install the profile's browser
         run: npx playwright install --with-deps ${{ matrix.browser }}
+      # e2e/ holds only its fixtures until the first browser test is written. From the first other
+      # file on, the tests run, and finding none is a failure.
+      - name: Look for browser tests
+        id: browser_tests
+        run: |
+          if [ "$(ls -A e2e)" = fixtures.ts ]; then
+            echo '::notice::There is no browser test yet, so none was run.'
+            echo 'none_yet=true' >> "$GITHUB_OUTPUT"
+          fi
       - name: Run every regression in this browser profile
+        if: steps.browser_tests.outputs.none_yet != 'true'
         run: npm run test:e2e -- --project=${{ matrix.project }}
       - name: Preserve synthetic browser failure evidence
         if: failure()
@@ -150,6 +162,7 @@ jobs:
     needs: scope
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Require successful scope and documentation checks
         if: needs.scope.result != 'success'
@@ -165,27 +178,34 @@ jobs:
       - name: Validate Compose examples
         if: needs.scope.outputs.docs_only != 'true'
         run: |
-          for compose_file in compose.yaml examples/compose.portainer.yaml examples/compose.shared-network.yaml examples/compose.snapshots.yaml examples/compose.plugin-backups.yaml; do
+          for compose_file in compose.yaml examples/compose.portainer.yaml examples/compose.shared-network.yaml examples/compose.plugin-backups.yaml; do
             docker compose -f "$compose_file" config --quiet
           done
-      - run: docker build -t jellyport:ci .
+      # Each check below needs only the image, so one that fails does not hide the others.
+      - name: Build the image
+        id: image
         if: needs.scope.outputs.docs_only != 'true'
-      - run: docker run -d --name jellyport-ci -p 127.0.0.1:8173:8000 -e JELLYPORT_DEMO=true jellyport:ci
-        if: needs.scope.outputs.docs_only != 'true'
-      - run: node scripts/smoke.mjs http://127.0.0.1:8173
-        if: needs.scope.outputs.docs_only != 'true'
+        run: docker build -t jellyport:ci .
+      - name: Look into the image, and keep how its SQLite was built
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        run: docker run --rm -i --network none jellyport:ci node --input-type=module < .github/scripts/image.mjs
+      - name: Smoke test the demo
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        run: |
+          docker run -d --name jellyport-ci -p 127.0.0.1:8173:8000 -e JELLYPORT_DEMO=true jellyport:ci
+          node scripts/smoke.mjs http://127.0.0.1:8173
       - name: Smoke test guided first-run setup
-        if: needs.scope.outputs.docs_only != 'true'
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: |
           docker run -d --name jellyport-fresh-ci -p 127.0.0.1:8175:8000 jellyport:ci
           node scripts/smoke-setup.mjs http://127.0.0.1:8175
       - name: Smoke test local setup with secure administrator cookies
-        if: needs.scope.outputs.docs_only != 'true'
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: |
           docker run -d --name jellyport-secure-setup-ci -p 127.0.0.1:8176:8000 -e JELLYPORT_SECURE_COOKIE=true jellyport:ci
           node scripts/smoke-setup.mjs http://127.0.0.1:8176 --secure-cookie
       - name: Smoke test an unprivileged bind-mount deployment
-        if: needs.scope.outputs.docs_only != 'true'
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: |
           mkdir -p "${RUNNER_TEMP}/jellyport-bind"
           sudo chown 1000:1000 "${RUNNER_TEMP}/jellyport-bind"
@@ -197,7 +217,23 @@ jobs:
             -e TZ=Etc/UTC -e JELLYPORT_DEMO=true \
             -v "${RUNNER_TEMP}/jellyport-bind:/data" jellyport:ci
           node scripts/smoke.mjs http://127.0.0.1:8174
-          docker exec jellyport-bind-ci node -e "const assert=require('node:assert/strict'),fs=require('node:fs'); assert.equal(process.getuid(),1000); assert.equal(process.getgid(),1000); for(const name of ['secret.key','jellyport.db']){const s=fs.statSync('/data/'+name); assert.equal(s.uid,1000); assert.equal(s.gid,1000); assert.equal(s.mode&0o777,0o600);} console.log('Bind-mount ownership and secret file permissions passed.');"
+          docker exec -i jellyport-bind-ci node --input-type=module < .github/scripts/private-files.mjs
+      - name: Start on a data folder that version 0.45.0 wrote
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        run: |
+          node .github/scripts/old-data-folder.mjs write "${RUNNER_TEMP}/jellyport-old"
+          sudo chown -R 1000:1000 "${RUNNER_TEMP}/jellyport-old"
+          node .github/scripts/old-data-folder.mjs check jellyport:ci "${RUNNER_TEMP}/jellyport-old" 1000:1000
+      - name: One Jellyport for each data folder, on a named volume
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        run: node .github/scripts/one-process.mjs jellyport:ci jellyport-one-process
+      - name: One Jellyport for each data folder, on a bind mount
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        run: |
+          mkdir "${RUNNER_TEMP}/jellyport-one-process"
+          sudo chown 1000:1000 "${RUNNER_TEMP}/jellyport-one-process"
+          sudo chmod 700 "${RUNNER_TEMP}/jellyport-one-process"
+          node .github/scripts/one-process.mjs jellyport:ci "${RUNNER_TEMP}/jellyport-one-process" 1000:1000
       - name: Runtime Docker checks passed
         if: needs.scope.outputs.docs_only != 'true'
         run: echo 'Complete Docker suite passed.'

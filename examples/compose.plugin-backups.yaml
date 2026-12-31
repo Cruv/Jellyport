@@ -7,7 +7,7 @@ services:
     environment:
       - JELLYPORT_DATA_DIR=/data
       - JELLYPORT_SNAPSHOT_DIR=/snapshots
-      - JELLYPORT_JELLYFIN_CATALOG_MODE=backup # Fail closed before the helper first connects.
+      - JELLYPORT_JELLYFIN_CATALOG_MODE=backup # From earlier versions; no other value is accepted.
       - JELLYPORT_SECURE_COOKIE=false # Set true for browser HTTPS; local setup still works.
       - JELLYPORT_ALLOWED_HOSTS=${JELLYPORT_ALLOWED_HOSTS:-}
       - TZ=Etc/UTC
@@ -35,8 +35,8 @@ services:
     environment:
       - JELLYPORT_SNAPSHOT_DIR=/snapshots
       - JELLYPORT_SNAPSHOT_WORK_DIR=/work
-      - JELLYPORT_SNAPSHOT_METHOD=plugin_backup # Requires 0.14.0+ on both services.
-      - JELLYPORT_JELLYFIN_BACKUP_DIR=/jellyfin-backups # Jellyfin native database-only ZIP backups, 0.15.0+.
+      - JELLYPORT_SNAPSHOT_METHOD=plugin_backup # Reads the full backups that the Emby plugin makes.
+      - JELLYPORT_JELLYFIN_BACKUP_DIR=/jellyfin-backups # Reads the ZIP backups that Jellyfin makes.
       - JELLYPORT_EMBY_BACKUP_DIR=/emby-backups
       - TZ=Etc/UTC
     volumes:

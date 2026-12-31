@@ -33,11 +33,15 @@ afterEach(async () => {
   await s.close();
 });
 
-/** Every file of the data folder with what is in it. */
+/**
+ * Every file of the folder with what is in it. The sign of life of the helper, which writes it anew all
+ * the time, has another name until it is whole, and can be gone before it is read.
+ */
 function filesOf(folder: string): Map<string, string> {
   const names = readdirSync(folder, { recursive: true }) as string[];
   return new Map(
     names
+      .filter((name) => !/^helper\.status\.[a-f0-9]{16}\.tmp$/.test(name))
       .filter((name) => statSync(join(folder, name)).isFile())
       .map((name) => [
         name,
@@ -220,10 +224,13 @@ it('changes nothing outside, whatever waits, and writes only its own records', a
       t.records().savedState<{ last_scheduled_date?: string; active?: object }>(saved).load();
     const last = night()?.last_scheduled_date ?? '';
     await s.pass(Math.ceil((Date.parse(next_run_at!) - Date.now()) / MINUTE) + 1);
-    await t.until(() => {
-      const now = night();
-      return (now?.last_scheduled_date ?? '') > last && !now?.active;
-    }, 20_000);
+    // The night is claimed before anything is asked for, so nothing is `active` yet right after that.
+    // The app says that it is running from the one to the end of the other.
+    const over = () => (night()?.last_scheduled_date ?? '') > last && !night()?.active;
+    await t.until(
+      async () => over() && !(await s.settings()).backups.status[file].running && over(),
+      20_000,
+    );
   }
   s.minute();
   await s.pass(5);

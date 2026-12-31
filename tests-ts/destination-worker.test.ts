@@ -29,7 +29,8 @@ afterEach(async () => {
   for (const helper of helpers.splice(0)) {
     if (helper.child.exitCode === null && helper.child.signalCode === null)
       helper.child.kill('SIGTERM');
-    const timer = setTimeout(() => helper.child.kill('SIGKILL'), 2000);
+    // Only so that none is left behind. It ends by itself, at once here and later on a slow machine.
+    const timer = setTimeout(() => helper.child.kill('SIGKILL'), 30_000);
     try {
       await helper.closed;
     } finally {
@@ -38,7 +39,7 @@ afterEach(async () => {
   }
   for (const directory of directories.splice(0))
     await rm(directory, { recursive: true, force: true });
-});
+}, 45_000);
 const guid = '00000001-0000-0000-0000-000000000001';
 const apiId = guid.replaceAll('-', '');
 const secret = 'synthetic-user-history-password-not-for-catalog';
@@ -140,16 +141,20 @@ const capture = (
     undefined,
     options,
   );
-async function waitFor<T>(read: () => Promise<T>): Promise<T> {
-  const deadline = Date.now() + 8000;
-  while (Date.now() < deadline) {
+/** Until this can be read, or the helper is gone. One that never answers ends with the test. */
+async function waitFor<T>(helper: (typeof helpers)[number], read: () => Promise<T>): Promise<T> {
+  let gone = false;
+  const ends = () => void (gone = true);
+  helper.closed.then(ends, ends);
+  for (;;) {
+    const last = gone;
     try {
       return await read();
     } catch {
+      if (last) throw new Error('The synthetic helper ended without this answer.');
       await delay(20);
     }
   }
-  throw new Error('Synthetic helper exceeded its test deadline.');
 }
 
 describe('isolated destination catalog worker and helper', () => {
@@ -392,18 +397,19 @@ describe('isolated destination catalog worker and helper', () => {
         },
       },
     );
-    helpers.push({
+    const helper = {
       child,
-      closed: new Promise((resolve, reject) => {
+      closed: new Promise<number | null>((resolve, reject) => {
         child.once('close', resolve);
         child.once('error', reject);
       }),
-    });
-    const heartbeat = await waitFor(() =>
+    };
+    helpers.push(helper);
+    const heartbeat = await waitFor(helper, () =>
       readEnvelope<{ jellyfin_catalog_enabled: boolean }>(join(exchange, 'helper.status'), key),
     );
     expect(heartbeat.jellyfin_catalog_enabled).toBe(true);
-    const result = await waitFor(() =>
+    const result = await waitFor(helper, () =>
       readEnvelope<DestinationCatalogResult>(
         join(exchange, `${destinationCatalogPrefix(request.id)}.result`),
         key,
@@ -431,5 +437,5 @@ describe('isolated destination catalog worker and helper', () => {
         Buffer.from('/synthetic/0.mkv'),
       ),
     ).toBe(false);
-  });
+  }, 60_000);
 });

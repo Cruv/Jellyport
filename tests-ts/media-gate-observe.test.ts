@@ -34,7 +34,6 @@ function open(observe_only: boolean) {
     observe_only,
     workload: new MediaWorkload(),
     client_factory: null,
-    timeout_ms: 2_000,
   });
   const link = (
     gate as unknown as {

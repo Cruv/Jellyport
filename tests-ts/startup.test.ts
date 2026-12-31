@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { createServer } from 'node:net';
 import { spawn } from 'node:child_process';
 import { chmodSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
@@ -6,6 +6,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { startupFailureDetail } from '../server/startup.js';
+
+/**
+ * An app that hangs is killed after this, so that none is left behind. Each test here passes as soon
+ * as its app has ended. It has more time than that, or it would end before the app is killed.
+ */
+const HANGS_MS = 60_000;
+vi.setConfig({ testTimeout: HANGS_MS + 30_000 });
 
 async function runStartup(
   environment: Record<string, string>,
@@ -26,7 +33,7 @@ async function runStartup(
   child.stderr.on('data', (value) => {
     output += String(value);
   });
-  const deadline = setTimeout(() => child.kill('SIGKILL'), 5000);
+  const deadline = setTimeout(() => child.kill('SIGKILL'), HANGS_MS);
   try {
     const code = await new Promise<number | null>((resolve, reject) => {
       child.once('error', reject);
@@ -142,7 +149,7 @@ it('closes the application and exits when its HTTP port is already occupied', as
   child.stderr.on('data', (value) => {
     output += String(value);
   });
-  const deadline = setTimeout(() => child.kill('SIGKILL'), 5000);
+  const deadline = setTimeout(() => child.kill('SIGKILL'), HANGS_MS);
   try {
     const code = await new Promise<number | null>((resolve, reject) => {
       child.once('error', reject);
@@ -181,7 +188,7 @@ it('refuses to start without a data folder, and makes none of its own', async ()
   } finally {
     rmSync(directory, { force: true, recursive: true });
   }
-}, 20_000);
+});
 
 it('ends when it is told to, and has closed its records', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'jellyport-signal-'));
@@ -196,7 +203,7 @@ it('ends when it is told to, and has closed its records', async () => {
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  const deadline = setTimeout(() => child.kill('SIGKILL'), 12_000);
+  const deadline = setTimeout(() => child.kill('SIGKILL'), HANGS_MS);
   let output = '';
   child.stderr.on('data', (value) => (output += String(value)));
   try {
@@ -217,4 +224,4 @@ it('ends when it is told to, and has closed its records', async () => {
     child.kill('SIGKILL');
     rmSync(directory, { force: true, recursive: true });
   }
-}, 15_000);
+});

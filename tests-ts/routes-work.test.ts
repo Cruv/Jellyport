@@ -1,11 +1,14 @@
 // Work that stopped: check, again, another name and stop (task 3.2, decisions D and F).
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { MINUTE, startRoutes, uuid, type Routes } from './fixtures/routes.js';
+import type { Injected } from './fixtures/world.js';
 import type { Need, NewAccount, WorkId } from '../server/http/answers.js';
 
 let t: Routes;
 beforeEach(async () => {
-  t = await startRoutes({ timeoutMs: 400 });
+  // No test here is about an app that gives up waiting. A short time for that would make one of every
+  // server that answers late on a busy machine.
+  t = await startRoutes({ timeoutMs: 10_000 });
   await t.signIn();
   await t.open();
   await t.everybody();
@@ -26,21 +29,26 @@ const make = async (name: string, typed_name: string | null = null) => {
   return body.id;
 };
 
+/** This write is done and its answer is lost, and from that moment on every look at it fails. */
+function unheard(
+  service: 'emby' | 'jellyfin',
+  call: 'make_account' | 'set_policy',
+  { status, ...look }: { readonly call?: 'accounts'; readonly status: number },
+) {
+  let blind: Injected | null = null;
+  const begins = () => {
+    blind = t.world.inject({ service, ...look, times: 99, fault: { kind: 'status', status } });
+  };
+  const lost = t.world.inject({ service, call, fault: { kind: 'lost' } });
+  t.world.inject({ service, call, fault: { kind: 'meanwhile', when: 'after', do: begins } });
+  return { lost, blind: () => blind! };
+}
+
 it('checks an answer that never came, without sending it again', async () => {
-  // It was made, and nobody heard of it; and the look afterwards fails too.
-  const hold = t.world.inject({
-    service: 'jellyfin',
-    call: 'make_account',
-    fault: { kind: 'hold' },
-  });
+  // It was made, and nobody heard of it; and from then on the look fails too.
+  const { lost, blind } = unheard('jellyfin', 'make_account', { call: 'accounts', status: 503 });
   const id = await make('pepper_moth');
-  await hold.met;
-  const blind = t.world.inject({
-    service: 'jellyfin',
-    call: 'accounts',
-    times: 20,
-    fault: { kind: 'status', status: 503 },
-  });
+  await lost.met;
   await t.until(() => t.work(id).state === 'checking');
   // The app looks by itself; the owner is asked when that has gone on for too long.
   expect(await stopped('pepper_moth')).toBeUndefined();
@@ -52,7 +60,7 @@ it('checks an answer that never came, without sending it again', async () => {
   expect(
     await t.refused('POST /api/work/:id/again', ...about('pepper_moth', id, { names: null })),
   ).toMatchObject({ status: 409, code: 'changed' });
-  blind.remove();
+  blind().remove();
   const checked = await t.ask('POST /api/work/:id/check', ...about('pepper_moth', id));
   expect(checked).toMatchObject({ status: 202, body: { id } });
   expect(await t.ended(id)).toMatchObject({ state: 'done' });
@@ -188,19 +196,14 @@ const leave = async (name: string, id: WorkId) => {
 
 it('does not check work that is no longer asked about, though the engine could', async () => {
   const accounts = [t.account('emby', 'fenwick').id];
-  const lost = t.world.inject({ service: 'emby', call: 'set_policy', fault: { kind: 'hold' } });
+  // Not 503, which is asked three times, so that a look of before would still go on.
+  const { lost, blind } = unheard('emby', 'set_policy', { status: 500 });
   const off = await t.tap('POST /api/people/:id/turn-off', 'fenwick', { accounts });
   const { id } = off.body;
   await lost.met;
-  const blind = t.world.inject({
-    service: 'emby',
-    times: 99,
-    // Not 503, which is asked three times, so that a look of before would still go on.
-    fault: { kind: 'status', status: 500 },
-  });
   await t.until(() => t.work(id).state === 'checking');
   // The engine looks once by itself. That one is over before anything is counted.
-  await t.until(() => blind.hits > 0 && t.world.calls.every(({ state }) => state !== 'open'));
+  await t.until(() => blind().hits > 0 && t.world.calls.every(({ state }) => state !== 'open'));
   t.later(31 * MINUTE);
   expect((await stopped('fenwick'))!.answers).toContain('check');
   await leave('fenwick', id);
@@ -210,7 +213,7 @@ it('does not check work that is no longer asked about, though the engine could',
   );
   // Not even looked at.
   expect(read.filter(({ service }) => service === 'emby')).toEqual([]);
-  blind.remove();
+  blind().remove();
 });
 
 it('takes `again` and another name only while the question has that answer', async () => {

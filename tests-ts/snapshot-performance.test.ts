@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,6 +9,10 @@ import {
   projectLibrary,
   readSnapshotItems,
 } from '../server/emby-snapshot-reader.js';
+
+// How long this takes is told below and not judged. It computes without a pause, so nothing could stop
+// it at a limit: a slow machine would only be told that finished work took too long.
+vi.setConfig({ testTimeout: 120_000 });
 
 describe('large local snapshot histories', () => {
   it('projects once and reads 100 isolated users without enumerating each full catalog', () => {

@@ -177,6 +177,10 @@ export async function startRoutes(options: RoutesOptions = {}) {
   // Before the start: the parts keep the `Date.now` that they find when they are made.
   globalThis.Date = LaterDate as DateConstructor;
   const world = await startWorld({ people: 0, movies: 12, stopMs: 12_000, ...options });
+  // No page, unless the test brings one. Otherwise the app would take `dist/client`, and what it
+  // answers would depend on whether somebody has built the client.
+  const staticDir = join(world.folders.data, '..', 'client');
+  mkdirSync(staticDir);
   let url = '';
   const start = async (): Promise<JellyportApp> => {
     app = await createApp({
@@ -187,6 +191,7 @@ export async function startRoutes(options: RoutesOptions = {}) {
       clientFactory: world.clientFactory,
       authClient: world.authClient,
       log: (line) => log.push(line),
+      staticDir,
       ...options.app,
     });
     try {
@@ -330,8 +335,8 @@ export async function startRoutes(options: RoutesOptions = {}) {
       >;
     },
     /**
-     * The same, as soon as the page offers it. The status calls a Jellyfin backup good once it was
-     * made, which is before it was read and can be copied from. Until then the tap is `changed` and saves nothing. Any other refusal is one.
+     * The same, as soon as the page offers it. Until then the tap is `changed` and saves nothing. Any
+     * other refusal is one.
      */
     onceOffered(route: Route, name: string, body: object) {
       return self.until(async () => {
@@ -340,6 +345,30 @@ export async function startRoutes(options: RoutesOptions = {}) {
         if (answer.body.code !== 'changed') throw new Error(`${route} was refused: ${answer.text}`);
         return false;
       }, 20_000);
+    },
+
+    /**
+     * Until both nightly files were read, so that a copy can be offered. For Jellyfin `last_good_at`
+     * does not say that: its backup is good once it was made. Without a helper, and one that has just
+     * begun has not said so yet, the app reads it later, and `running` is false meanwhile. A test that
+     * moves the clock before that never gets the file, because the helper stays behind.
+     */
+    async files(): Promise<void> {
+      for (const file of ['jellyfin', 'emby_history'] as const)
+        await self.until(async () => {
+          const { status } = (await self.ask('GET /api/settings')).body.backups;
+          const { jellyfin, emby_history } = status;
+          if (file === 'jellyfin' ? jellyfin.last_read_at : emby_history.last_good_at) return true;
+          const made = file === 'jellyfin' && jellyfin.last_made_at !== null;
+          if (!made && !status[file].running) {
+            // Only one is read at a time, and a helper that has just begun has not said so yet.
+            const { status, body } = await self.ask('POST /api/backups/run', { file });
+            const { code } = body as unknown as Refusal;
+            if (status !== 200 && !['busy', 'history_not_ready'].includes(code))
+              throw new Error(`${file} was refused: ${code}`);
+          }
+          return false;
+        }, 20_000);
     },
 
     /** Whether this login works on the pretend Jellyfin. */
@@ -433,11 +462,25 @@ export async function startRoutes(options: RoutesOptions = {}) {
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
     },
-    ended: (id: WorkId) =>
-      self.until(() => {
+    /**
+     * Until this holds of the work. How long the work runs is up to the machine: a copy starts two
+     * processes to read its files. So only the time in which it does not run counts, and it is given up
+     * after eight seconds of that. Work that never stops running ends with the time of the test.
+     */
+    async workIs(id: WorkId, holds: (work: Work) => boolean): Promise<Work> {
+      let idle_since = performance.now();
+      for (;;) {
         const work = self.work(id);
-        return work.finished_at !== null && work;
-      }),
+        if (holds(work)) return work;
+        if (work.state === 'running') idle_since = performance.now();
+        if (performance.now() - idle_since > 8_000) {
+          const { kind, state, waits_for, code } = work;
+          throw new Error('The work stays ' + JSON.stringify({ kind, state, waits_for, code }));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    },
+    ended: (id: WorkId) => self.workIs(id, ({ finished_at }) => finished_at !== null),
 
     /** The writes since the last time that change somebody or something. */
     writes(): readonly WorldCall[] {

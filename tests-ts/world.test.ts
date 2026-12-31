@@ -1226,7 +1226,8 @@ describe('the nightly files', () => {
     w.inject({ service: 'jellyfin', call: 'make_backup', fault: { kind: 'lost' } });
     await expect(jellyfin.createJellyfinBackup!()).rejects.toThrow();
     const listed = await jellyfin.jellyfinBackups!();
-    expect(listed.map((backup) => backup.name)).toEqual(readdirSync(w.files.jellyfin_folder));
+    const there = readdirSync(w.files.jellyfin_folder);
+    expect(listed.map((backup) => backup.name).sort()).toEqual(there.sort());
     expect(listed).toHaveLength(2);
     expect(listed).toContainEqual(made);
     expect(w.files.changes()).toEqual([]);

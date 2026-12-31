@@ -84,7 +84,7 @@ interface Owner {
 }
 /**
  * A stand-in in front of the real app, which spoils one thing in one answer. `secrets` is every
- * cookie value and token that went through it. `before` may lead what follows to another app, with
+ * cookie value, token and password that it gave. `before` may lead what follows to another app, with
  * the session of an owner who signed in there.
  */
 async function between(
@@ -122,8 +122,8 @@ async function between(
     // What the app gave, and what the script gets instead.
     const note = () => {
       for (const line of answer.cookies) secrets.add(line.split(';')[0]!.split('=')[1]!);
-      const token = /"token":"([^"]+)"/.exec(answer.body)?.[1];
-      if (token) secrets.add(token);
+      for (const [, secret] of answer.body.matchAll(/"(?:token|password)":"([^"]+)"/g))
+        secrets.add(secret!);
     };
     note();
     spoil(asked, answer);
@@ -157,6 +157,12 @@ const answered =
     answer.status = status;
     if (status === 200) answer.body = '{}';
   };
+/** The last character is missing, as when a connection ends early. */
+const cutShort =
+  (end: string): Spoil =>
+  ({ path }, answer) => {
+    if (path.endsWith(end) && answer.status === 200) answer.body = answer.body.slice(0, -1);
+  };
 const cookies =
   (change: (line: string) => string): Spoil =>
   (_asked, answer) => {
@@ -182,6 +188,16 @@ const SPOILED: readonly [what: string, spoil: Spoil, sentence: string][] = [
     'a route that tells a visitor more',
     changed('GET /api/people/1', (body) => ({ ...body, name: 'somebody' }), 401),
     'that he is signed out, and no more',
+  ],
+  [
+    'a session that is cut short',
+    cutShort('/api/session'),
+    'GET /api/session: HTTP 200, and no whole JSON',
+  ],
+  [
+    'a session with a token that no header can hold',
+    changed('GET /api/session', (body) => ({ ...body, token: `${body.token}\0x` })),
+    ': no answer (TypeError)',
   ],
 ];
 
@@ -233,6 +249,41 @@ describe('scripts/smoke.mjs', () => {
       'The revision is only for the owner.',
     ],
     [
+      'a visitor whose session has the token in signed_in',
+      changed('GET /api/session', (body) => ({ ...body, signed_in: body.token })),
+      'signed_in must be false for a visitor.',
+    ],
+    [
+      'an owner whose session has the token in signed_in',
+      changed('GET /api/session', (body) => ({
+        ...body,
+        signed_in: body.signed_in && body.token,
+      })),
+      'signed_in must be true after the sign-in.',
+    ],
+    [
+      'a login that is cut short',
+      cutShort('/login/show'),
+      '/login/show: HTTP 200, and no whole JSON',
+    ],
+    [
+      'a login that has the password for its name',
+      (({ path }, answer) => {
+        if (path.endsWith('/login/show') && answer.status === 200)
+          answer.body = answer.body.replace(/("name":)"[^"]*"(.*"password":("[^"]*"))/, '$1$3$2');
+      }) as Spoil,
+      'The name of the login must be that of the account.',
+    ],
+    [
+      'a refusal that has the password for its code',
+      (({ path }, answer) => {
+        if (!path.endsWith('/login/show') || answer.status !== 200) return;
+        answer.status = 500;
+        answer.body = JSON.stringify({ code: JSON.parse(answer.body).password });
+      }) as Spoil,
+      '/login/show: HTTP 500 with no code',
+    ],
+    [
       'a sign-in with a wrong password',
       answered(({ path }, { status }) => path === '/api/login' && status === 401, 200),
       'A wrong password must be refused.',
@@ -242,6 +293,14 @@ describe('scripts/smoke.mjs', () => {
       changed('GET /api/settings', (body) => ({
         ...body,
         jellyfin: { ...body.jellyfin, key_is_set: false },
+      })),
+      'that both keys and the token are saved',
+    ],
+    [
+      'settings that say the token of Discord is not saved',
+      changed('GET /api/settings', (body) => ({
+        ...body,
+        discord: { ...body.discord, token_is_set: false },
       })),
       'that both keys and the token are saved',
     ],
@@ -275,6 +334,22 @@ describe('scripts/smoke.mjs', () => {
     expect(output).toContain(sentence);
     expect(status).not.toBe(0);
     if (/cookie|session/.test(what)) expect(spoiled.secrets.size).toBeGreaterThan(0);
+    holdsNothingOf(output, spoiled.secrets);
+  });
+
+  it('prints no token that is told as the revision', async () => {
+    const { url } = await start({ demo: true, buildRevision: REVISION });
+    const spoiled = await between(
+      url,
+      changed('GET /api/session', (body) => ({
+        ...body,
+        build_revision: body.signed_in ? body.token : null,
+      })),
+    );
+    const { status, output } = await run('smoke.mjs', spoiled.url, REVISION);
+    expect(output).toContain('The revision of the running build');
+    expect(status).not.toBe(0);
+    expect(spoiled.secrets.size).toBeGreaterThan(0);
     holdsNothingOf(output, spoiled.secrets);
   });
 
@@ -339,6 +414,9 @@ describe('scripts/smoke.mjs', () => {
 });
 
 describe('scripts/smoke-setup.mjs', () => {
+  /** How often the session was asked for in the one case that counts it. */
+  let sessions = 0;
+
   it.each([false, true])('passes on a fresh start, secure cookies %s', async (secureCookie) => {
     const { url } = await start({ demo: false, secureCookie, buildRevision: REVISION });
     const flags = secureCookie ? ['--secure-cookie'] : [];
@@ -357,6 +435,19 @@ describe('scripts/smoke-setup.mjs', () => {
       'a visitor who is told the revision',
       changed('GET /api/session', (body) => ({ ...body, build_revision: REVISION })),
       'What a visitor is told',
+    ],
+    [
+      'a visitor whose session has the token in another field',
+      changed('GET /api/session', (body) => ({ ...body, carried: body.token })),
+      'What a visitor is told',
+    ],
+    [
+      'a session that has the token in signed_in after the demo sign-in',
+      changed('GET /api/session', (body) => ({
+        ...body,
+        signed_in: ++sessions > 2 && body.token,
+      })),
+      'signed_in must still be false',
     ],
     [
       'a session that is not kept',
@@ -400,6 +491,7 @@ describe.each(['smoke.mjs', 'smoke-setup.mjs'])('scripts/%s', (script) => {
       `ftp://127.0.0.1:${port}`,
       // This machine, but the password would be printed with the address.
       `http://admin:invented-password@127.0.0.1:${port}`,
+      `http://admin@127.0.0.1:${port}`,
     ]) {
       const { status, output } = await run(script, address);
       expect([address, output]).toEqual([address, expect.stringContaining('target this machine')]);
@@ -411,31 +503,32 @@ describe.each(['smoke.mjs', 'smoke-setup.mjs'])('scripts/%s', (script) => {
 
   describe('asks nothing of another address', () => {
     const POLICY = { 'content-security-policy': "script-src 'self'" };
+    // The health check is tried again and again, and must follow none of its tries.
     it.each([
-      ['the health check', '/health', '<script src="/app.js"></script>', 'must need a session'],
-      ['the page', '/', '', 'The page must be served.'],
-      ['the script of the page', '/app.js', '<script src="/app.js"></script>', 'must be served'],
-    ])('that %s leads to', async (_what, from, page, sentence) => {
+      ['the health check', '/health', 8, '<script src="/app.js"></script>', 'must need a session'],
+      ['the page', '/', 1, '', 'The page must be served.'],
+      ['the script of the page', '/app.js', 1, '<script src="/app.js"></script>', 'must be served'],
+    ])('that %s leads to', async (_what, from, times, page, sentence) => {
       const other = await listener();
       const elsewhere = `http://127.0.0.1:${other.port}/app.js`;
-      let led = false;
+      let led = 0;
       const { port } = await listener(({ url }, response) => {
-        if (url === from && !led) {
-          led = true;
+        if (url === from && led < times) {
+          led++;
           return void response.writeHead(302, { ...POLICY, location: elsewhere }).end();
         }
         response.writeHead(200, POLICY).end(url === '/' ? page : '{}');
       });
       const { status, output } = await run(script, `http://127.0.0.1:${port}`);
-      expect([led, other.asked()]).toEqual([true, 0]);
+      expect([led, other.asked()]).toEqual([times, 0]);
       expect(output).toContain(sentence);
       expect(status).not.toBe(0);
     });
 
-    it('that the page names for its script', async () => {
+    it.each(['http://', '//'])('that the page names for its script with %s', async (written) => {
       const other = await listener();
       const { port } = await listener((_request, response) => {
-        const page = `<script src="http://127.0.0.1:${other.port}/app.js"></script>`;
+        const page = `<script src="${written}127.0.0.1:${other.port}/app.js"></script>`;
         response.writeHead(200, POLICY).end(page);
       });
       const { status, output } = await run(script, `http://127.0.0.1:${port}`);

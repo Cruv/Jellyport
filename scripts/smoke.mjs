@@ -4,7 +4,8 @@
  * every offer on the way. The lists of routes and codes are read from the source beside it.
  *
  * Nothing is asked of any other address, whatever the server answers, and what is printed when a check
- * fails holds no cookie, token or password: such a value is compared here and never handed to `assert`.
+ * fails holds no cookie, token or password: what the app said is compared here and never handed to
+ * `assert`, whichever field it is in, and no error that could repeat it is let through.
  *
  * `scripts/smoke-setup.mjs` uses the exported parts. Importing this file runs nothing.
  */
@@ -56,28 +57,45 @@ export async function untilHealthy(base) {
   }
 }
 
+/** `assert.deepEqual` for something the app said: only whether it fits is told, never what it was. */
+export const fits = (said, expected, message) => assert(isDeepStrictEqual(said, expected), message);
+/** The code in an answer, for a message, if it looks like one. */
+const codeIn = (answer) => /^[a-z_]+$/.exec(answer?.code ?? '')?.[0] ?? 'no code';
+
 /** A browser: it keeps its cookie and sends the token of its session. */
 export function browser(base) {
   let cookie = '';
   let token = '';
   const send = async (method, path, body) => {
-    const response = await fetch(new URL(path, base), {
-      method,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(30_000),
-      headers: {
-        ...(cookie ? { Cookie: cookie } : {}),
-        ...(token ? { 'X-CSRF-Token': token } : {}),
-        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    let response, text;
+    try {
+      response = await fetch(new URL(path, base), {
+        method,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(30_000),
+        headers: {
+          ...(cookie ? { Cookie: cookie } : {}),
+          ...(token ? { 'X-CSRF-Token': token } : {}),
+          ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      text = await response.text();
+    } catch (error) {
+      // Its message can repeat a header, and with it the cookie or the token.
+      assert.fail(`${method} ${path}: no answer (${error.cause?.code ?? error.name})`);
+    }
     const cookies = response.headers.getSetCookie();
     const kept = cookies.map((line) => line.split(';')[0]).find((pair) => !pair.endsWith('='));
     if (kept) cookie = kept;
-    const text = await response.text();
-    const json = response.headers.get('content-type')?.includes('application/json');
-    const answer = json ? JSON.parse(text) : text;
+    let answer = text;
+    if (response.headers.get('content-type')?.includes('application/json'))
+      try {
+        answer = JSON.parse(text);
+      } catch {
+        // The error would repeat the text.
+        assert.fail(`${method} ${path}: HTTP ${response.status}, and no whole JSON`);
+      }
     if (typeof answer?.token === 'string') token = answer.token;
     return { status: response.status, headers: response.headers, cookies, body: answer };
   };
@@ -85,8 +103,8 @@ export function browser(base) {
     send,
     async ask(method, path, body) {
       const { status, body: answer } = await send(method, path, body);
-      const code = answer?.code ? ` with ${answer.code}` : '';
-      assert(status === 200 || status === 202, `${method} ${path}: HTTP ${status}${code}`);
+      const what = `${method} ${path}: HTTP ${status} with ${codeIn(answer)}`;
+      assert(status === 200 || status === 202, what);
       return answer;
     },
     withoutToken: () => (token = ''),
@@ -99,12 +117,15 @@ export async function checkPage(base) {
   assert.equal(page.status, 200, 'The page must be served.');
   const asset = /src="([^"]+\.js)"/.exec(page.body)?.[1];
   assert(asset, 'The page must load its script.');
-  const { origin } = new URL(asset, base);
-  assert.equal(origin, new URL(base).origin, 'The page must load its script from its own address.');
+  const is_own = URL.canParse(asset, base) && new URL(asset, base).origin === new URL(base).origin;
+  assert(is_own, 'The page must load its script from its own address.');
   const script = await browser(base).send('GET', asset);
   assert.equal(script.status, 200, 'The script of the page must be served.');
   for (const { headers } of [page, script])
-    assert.match(headers.get('content-security-policy') ?? '', /script-src 'self'(?:;|$)/);
+    assert(
+      /script-src 'self'(?:;|$)/.test(headers.get('content-security-policy') ?? ''),
+      "The policy of the page and of its script must say script-src 'self'.",
+    );
 }
 
 /** Without a session every route but the open ones answers 401, however its path is written. */
@@ -114,8 +135,8 @@ export async function checkSignedOut(base) {
     for (const spelled of [path, path.replace('/api/', '/%61pi/')]) {
       const answer = await browser(base).send(method, spelled, method === 'GET' ? undefined : {});
       assert.equal(answer.status, 401, `${route} must need a session, asked for as ${spelled}.`);
-      const says_only = isDeepStrictEqual(answer.body, { code: 'signed_out', facts: {} });
-      assert(says_only, `${route} must say to a visitor that he is signed out, and no more.`);
+      const signed_out = { code: 'signed_out', facts: {} };
+      fits(answer.body, signed_out, `${route} must say that he is signed out, and no more.`);
     }
   }
 }
@@ -145,9 +166,9 @@ async function smoke(base, revision) {
   // --- the sign-in ---
   const { send, ask, withoutToken } = browser(base);
   const first = await send('GET', '/api/session');
-  assert.equal(first.body.demo, true, 'Smoke tests require JELLYPORT_DEMO=true.');
-  assert.equal(first.body.signed_in, false);
-  assert.equal(first.body.build_revision, null, 'The revision is only for the owner.');
+  fits(first.body.demo, true, 'Smoke tests require JELLYPORT_DEMO=true.');
+  fits(first.body.signed_in, false, 'signed_in must be false for a visitor.');
+  fits(first.body.build_revision, null, 'The revision is only for the owner.');
   const secure = first.cookies.some((line) => /;\s*Secure(?:;|$)/i.test(line));
   checkCookie(first.cookies, 'jellyport_session', { secure, path: '/' });
   const wrong = await send('POST', '/api/login', { name: 'admin', password: 'not-the-password' });
@@ -158,10 +179,10 @@ async function smoke(base, revision) {
   assert.equal(signed_in.status, 200, 'The demo administrator must be let in.');
   checkCookie(signed_in.cookies, 'jellyport_session', { secure, path: '/' });
   const session = await ask('GET', '/api/session');
-  assert.equal(session.signed_in, true);
+  fits(session.signed_in, true, 'signed_in must be true after the sign-in.');
   // Null where the build has none, which is wrong too when one is expected.
   if (revision !== undefined)
-    assert.equal(session.build_revision, revision, 'The revision of the running build');
+    fits(session.build_revision, revision, `The revision of the running build is not ${revision}.`);
 
   // --- the settings: no secret, and no change in a demo ---
   const settings = await ask('GET', '/api/settings');
@@ -176,7 +197,7 @@ async function smoke(base, revision) {
     'The settings must hold no key and no token.',
   );
   const look = await send('POST', '/api/settings/discord/look', { token: null, server_id: null });
-  assert.deepEqual([look.status >= 400, look.body.code], [true, 'demo']);
+  fits([look.status >= 400, look.body.code], [true, 'demo'], 'A demo must refuse other settings.');
 
   // --- what is seen on the way ---
   const seen = { QUESTION_CODES: new Set(), NEXT_CODES: new Set(), BY_HAND_CODES: new Set() };
@@ -233,11 +254,15 @@ async function smoke(base, revision) {
     });
   const done = async (name, work) => {
     const { state: how, refusal } = await ended(name, work);
-    assert.deepEqual([how, refusal], ['done', null], `The work for ${name} must be done.`);
+    const why = `The work for ${name} must be done. It stopped with ${codeIn(refusal)}.`;
+    fits([how, refusal], ['done', null], why);
   };
-  const isOn = async (name, server, slot = 1) =>
-    (await page(name)).person.accounts.find((one) => one.server === server && one.slot === slot)
-      ?.is_on;
+  const mustBe = async (is_on, name, server, slot = 1) => {
+    const { accounts } = (await page(name)).person;
+    const found = accounts.find((one) => one.server === server && one.slot === slot);
+    const what = `Account ${slot} of ${name} in ${server} must be ${is_on ? 'on' : 'off'}.`;
+    fits(found?.is_on, is_on, what);
+  };
 
   // --- the first look: the people, and a question about the backup ---
   await until('both servers are read', async () => {
@@ -258,13 +283,13 @@ async function smoke(base, revision) {
     return send('PUT', '/api/settings/switches', { seen: switches.seen, switch: 'make', on: true });
   };
   const { switches } = settings;
-  assert.deepEqual(
+  fits(
     [switches.make.on_since, switches.turn_off.on_since],
     [null, null],
     'Both switches must be off in a new demo.',
   );
   const early = await turnOn();
-  assert.equal(early.body.code, 'matching_open', 'The first switch must wait for the accounts.');
+  fits(early.body.code, 'matching_open', 'The first switch must wait for the accounts.');
 
   // --- "Whose account?" ---
   const matches = () => ask('GET', '/api/matches');
@@ -327,7 +352,7 @@ async function smoke(base, revision) {
     return tap(name, 'make-accounts', { accounts });
   };
   await done('pepper_moth', await make('pepper_moth'));
-  assert.equal(await isOn('pepper_moth', 'jellyfin', 2), true);
+  await mustBe(true, 'pepper_moth', 'jellyfin', 2);
   const { history } = await page('pepper_moth');
   assert(history.some(({ code }) => code === 'login_sent'));
 
@@ -344,10 +369,10 @@ async function smoke(base, revision) {
   };
   await done('shut_door', await move('shut_door', 'make_jellyfin'));
   const login = await offered('shut_door', 'needs', 'login_undelivered');
-  assert.equal(login.facts.state, 'refused');
+  fits(login.facts.state, 'refused', 'The state of the login must be refused.');
   const account = login.facts.account.id;
   const shown = await tap('shut_door', 'login/show', { account }, false);
-  assert.equal(shown.name, 'shut_door');
+  fits(shown.name, 'shut_door', 'The name of the login must be that of the account.');
   assert(shown.password.length >= 12 && shown.still_kept);
   await tap('shut_door', 'login/received', { account }, false);
 
@@ -362,7 +387,7 @@ async function smoke(base, revision) {
     const work = (await page('juniper')).work.find(({ id }) => id === last.id);
     return work.state === 'waiting' && work.waits_for === 'next_emby_file';
   });
-  assert.equal(await isOn('juniper', 'emby'), false);
+  await mustBe(false, 'juniper', 'emby');
   await ask('POST', '/api/refresh');
   await done('juniper', last);
   await offered('juniper', 'by_hand', 'copy_once_more');
@@ -373,21 +398,23 @@ async function smoke(base, revision) {
   await offered('marlowe', 'by_hand', 'turn_off');
   const accounts = await jellyfin('marlowe');
   await done('marlowe', await tap('marlowe', 'turn-off', { accounts }));
-  assert.equal(await isOn('marlowe', 'jellyfin'), false);
+  await mustBe(false, 'marlowe', 'jellyfin');
   await offered('marlowe', 'by_hand', 'turn_on');
   await done('marlowe', await tap('marlowe', 'turn-on', { accounts }));
-  assert.equal(await isOn('marlowe', 'jellyfin'), true);
+  await mustBe(true, 'marlowe', 'jellyfin');
 
   // --- work that waits, and work that stops ---
   const waiting = await make('fog_bank');
   const stop = await until('the work for fog_bank waits', async () =>
     (await page('fog_bank')).by_hand.find(({ code }) => code === 'stop_work'),
   );
-  assert.equal(stop.facts.work_id, waiting.id);
+  fits(stop.facts.work_id, waiting.id, 'The offer to stop must be for the work that waits.');
   const { person } = await page('fog_bank');
   await ask('POST', `/api/work/${waiting.id}/stop`, { seen: person.seen });
-  assert.equal((await ended('fog_bank', waiting)).refusal.code, 'stopped_by_owner');
-  assert.equal((await ended('admin', await make('admin'))).refusal.code, 'name_taken');
+  const stoppedWith = async (code, name, work) =>
+    fits((await ended(name, work)).refusal?.code, code, `The work for ${name} must say ${code}.`);
+  await stoppedWith('stopped_by_owner', 'fog_bank', waiting);
+  await stoppedWith('name_taken', 'admin', await make('admin'));
   await offered('admin', 'needs', 'work_stopped');
 
   // --- free access ends, and a place in the plan becomes free ---
@@ -395,12 +422,12 @@ async function smoke(base, revision) {
   const third = { accounts: [{ slot: 3, typed_name: null }] };
   await done('pepper_moth', await tap('pepper_moth', 'make-accounts', third));
   await done('pepper_moth', (await tap('pepper_moth', 'keep', { keep: 'plan' })).work);
-  assert.equal(await isOn('pepper_moth', 'jellyfin', 3), false);
+  await mustBe(false, 'pepper_moth', 'jellyfin', 3);
   await tap('pepper_moth', 'not-theirs', { account: (await jellyfin('pepper_moth'))[0] }, false);
   await answerRest();
   const { facts: again } = await offered('pepper_moth', 'needs', 'qualifies_again');
   await done('pepper_moth', await tap('pepper_moth', 'turn-on', { accounts: ids(again.accounts) }));
-  assert.equal(await isOn('pepper_moth', 'jellyfin', 3), true);
+  await mustBe(true, 'pepper_moth', 'jellyfin', 3);
 
   // --- everything that the app can ask and offer was there ---
   await seeEverybody();

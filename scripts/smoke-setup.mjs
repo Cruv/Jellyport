@@ -9,6 +9,7 @@ import {
   checkCookie,
   checkPage,
   checkSignedOut,
+  fits,
   isMain,
   localAddress,
   untilHealthy,
@@ -26,7 +27,9 @@ async function smokeSetup(base, secure_cookie) {
   assert.equal(typeof token, 'string');
   // Nobody is signed in, so nothing is said about the build either.
   const nobody = { signed_in: false, demo: false, setup: 'needed', carried: null };
-  assert.deepEqual(rest, { ...nobody, build_revision: null }, 'What a visitor is told');
+  const names = Object.keys({ ...nobody, build_revision: null }).join(', ');
+  const told = `What a visitor is told is not as it must be: ${names}.`;
+  fits(rest, { ...nobody, build_revision: null }, told);
 
   // Until Jellyfin is paired the owner may come over plain HTTP from the same network. With secure
   // cookies on, that needs a cookie of its own, for the interface alone.
@@ -42,7 +45,8 @@ async function smokeSetup(base, secure_cookie) {
 
   const demo = await send('POST', '/api/login', { name: 'admin', password: 'demo-jellyport' });
   assert.equal(demo.status, 403, 'The demo sign-in must not work here.');
-  assert.equal((await ask('GET', '/api/session')).signed_in, false);
+  const { signed_in } = await ask('GET', '/api/session');
+  fits(signed_in, false, 'signed_in must still be false after the demo sign-in.');
 
   withoutToken();
   const connection = { url: 'http://127.0.0.1:9', key: 'invented-key' };

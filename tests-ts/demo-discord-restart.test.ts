@@ -246,6 +246,33 @@ describe('the four who join a demo later', () => {
       { switch: 'make', on: true, because: 'owner' },
     ]);
   });
+
+  it('do not when switch 1 was on for a moment only, but do once it is on again', async () => {
+    const t = await demo(folder());
+    await answerEverything(t);
+    for (const on of [true, false]) expect((await flip(t, 'make', on)).status).toBe(200);
+    await t.ask('POST', '/api/refresh');
+    expect(await newcomers(t)).toEqual([]);
+
+    expect((await flip(t, 'make', true)).status).toBe(200);
+    await t.ask('POST', '/api/refresh');
+    expect(await newcomers(t)).toHaveLength(4);
+  });
+
+  it('do not while an account has no answer any more, but do once it has one again', async () => {
+    const t = await demo(folder());
+    await answerEverything(t);
+    const { person } = await t.page('marlowe');
+    const { id: account } = person.accounts.find(({ server }) => server === 'jellyfin')!;
+    expect((await flip(t, 'make', true)).status).toBe(200);
+    await t.ask('POST', `/api/people/${person.id}/not-theirs`, { seen: person.seen, account });
+    await t.ask('POST', '/api/refresh');
+    expect(await newcomers(t)).toEqual([]);
+
+    await answerEverything(t);
+    await t.ask('POST', '/api/refresh');
+    expect(await newcomers(t)).toHaveLength(4);
+  });
 });
 
 describe('a demo that is left alone for more than a day', () => {

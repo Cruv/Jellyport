@@ -9,7 +9,7 @@
  * Stop: end what waits on a server, wait for what was sent, and close the records last.
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import staticFiles from '@fastify/static';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -128,6 +128,21 @@ function flag(value: string | undefined): boolean {
       return false;
     default:
       throw new StartError('flag_invalid');
+  }
+}
+
+/** A commit's name, or nothing: what is told must not be whatever a file happens to hold. */
+const revisionOf = (text: string | null): string | null =>
+  text !== null && /^[a-f0-9]{40}$/.test(text.trim()) ? text.trim() : null;
+/**
+ * The commit this build was made from. The build of the image writes it beside the built server
+ * (`dist/build-revision.txt`); a local build and a start from the sources have none.
+ */
+function builtFrom(): string | null {
+  try {
+    return revisionOf(readFileSync(new URL('../build-revision.txt', import.meta.url), 'utf8'));
+  } catch {
+    return null;
   }
 }
 
@@ -335,6 +350,8 @@ export async function createApp(options: AppOptions = {}): Promise<JellyportApp>
       gate,
       secure_cookie,
       demo_password: demo ? demo_password : null,
+      build_revision:
+        options.buildRevision === undefined ? builtFrom() : revisionOf(options.buildRevision),
       allowed_hosts,
       on_paired: () => {
         settings.findFolders();

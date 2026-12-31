@@ -1674,6 +1674,8 @@ export interface CreateAppOptions {
   readonly secureCookie?: boolean;
   readonly allowedHosts?: string[];
   readonly staticDir?: string;
+  /** In tests, in place of what the build wrote into `dist/build-revision.txt`. */
+  readonly buildRevision?: string | null;
   /** Only `server/main.ts` reads it, and gives it to each part that could write (J). */
   readonly observeOnly?: boolean;
   readonly clientFactory?: ClientFactory;

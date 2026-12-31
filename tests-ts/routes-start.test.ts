@@ -226,6 +226,28 @@ describe('the start', () => {
     }
   });
 
+  it('tells the commit it was built from to somebody signed in, and to nobody else', async () => {
+    const revision = 'a1b2c3d4e5'.repeat(4);
+    /** What a visitor and the owner are told by an app that was built from this. */
+    const told = async (buildRevision: string | null | undefined) => {
+      const t = await startRoutes({ app: { buildRevision } });
+      try {
+        const session = async (headers: Record<string, string> = {}) =>
+          ((await t.send('GET', '/api/session', { headers })).body as { build_revision: unknown })
+            .build_revision;
+        const visitor = await session();
+        await t.signIn();
+        return { visitor, owner: await session(t.mine()) };
+      } finally {
+        await t.close();
+      }
+    };
+    expect(await told(` ${revision}\n`)).toEqual({ visitor: null, owner: revision });
+    // Whatever else a file holds is not told, and a start from the sources has no such file.
+    for (const other of ['main', revision.slice(1), `${revision}0`, null, undefined])
+      expect([other, await told(other)]).toEqual([other, { visitor: null, owner: null }]);
+  }, 30_000);
+
   it('waits for no server: one that never answers holds up only its own', async () => {
     const t = await app();
     await t.joined.stop();

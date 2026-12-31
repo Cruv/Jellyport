@@ -359,6 +359,7 @@ describe('request boundaries', () => {
         demo: false,
         setup: 'done',
         carried: null,
+        build_revision: null,
       });
       expect(response.cookies.map(({ name }) => name)).toEqual(['jellyport_session']);
       expect(response.cookies[0]).toMatchObject({ httpOnly: true, sameSite: 'Strict', path: '/' });

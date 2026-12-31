@@ -89,6 +89,7 @@ describe('first setup', () => {
       demo: false,
       setup: 'needed',
       carried: null,
+      build_revision: null,
     });
     const first = initial.cookies.find((cookie) => cookie.name === 'jellyport_setup_session')!;
     expect(first).toMatchObject({ path: '/api', httpOnly: true, sameSite: 'Strict' });
@@ -204,6 +205,7 @@ describe('first setup', () => {
         demo: false,
         setup: 'connected',
         carried: null,
+        build_revision: null,
       },
       url: SERVER_URL,
       templates,

@@ -46,6 +46,14 @@ beforeEach(async () => {
   await api.session();
 });
 
+/** Somebody else signs in at this browser, or the same owner anew. */
+async function nextSession() {
+  server.on('POST /api/logout', (call) => call.answer(visitor('v')));
+  await api.logout();
+  server.on('POST /api/login', (call) => call.answer(owner('somebody-else')));
+  await api.login({ name: 'other', password: key });
+}
+
 /** Every function once, as a screen would call it. A name that is missing here is a type error. */
 const EACH: { readonly [K in keyof Api]: () => unknown } = {
   session: () => api.session(),
@@ -261,6 +269,22 @@ describe('a tap that creates work', () => {
     expect(second).not.toBe(first);
     expect(await first).toEqual({ how: 'refused', refusal: refusal('signed_out') });
     expect(server.to(ROUTE).map(({ open }) => open)).toEqual([false, true]);
+    // The end of the first did not take the second out of what is under way.
+    expect(tap()).toBe(second);
+    expect(server.to(ROUTE)).toHaveLength(2);
+  });
+
+  it('is still one tap when one of the session before is sent again meanwhile', async () => {
+    const add = () => api.addSomeone({ name: 'joe' });
+    server.on('POST /api/people', (call) => call.fail());
+    const old = await add();
+    if (old.how !== 'unreached') throw new Error('It was answered.');
+    await nextSession();
+    server.wait('POST /api/people');
+    const present = add();
+    expect(await old.again()).toEqual({ how: 'refused', refusal: refusal('signed_out') });
+    expect(add()).toBe(present);
+    expect(server.to('POST /api/people').map(({ open }) => open)).toEqual([false, true]);
   });
 
   it('can be sent again when something else answered in the place of the app', async () => {
@@ -290,10 +314,7 @@ describe('a tap that creates work', () => {
     server.on(ROUTE, (call) => call.fail());
     const first = await tap();
     if (first.how !== 'unreached') throw new Error('It was answered.');
-    server.on('POST /api/logout', (call) => call.answer(visitor('v')));
-    await api.logout();
-    server.on('POST /api/login', (call) => call.answer(owner('somebody-else')));
-    await api.login({ name: 'other', password: key });
+    await nextSession();
     expect(await first.again()).toEqual({ how: 'refused', refusal: refusal('signed_out') });
     expect(server.to(ROUTE)).toHaveLength(1);
   });
@@ -308,6 +329,71 @@ describe('a tap that creates work', () => {
       vi.unstubAllGlobals();
     }
   });
+});
+
+describe('a change that creates no work', () => {
+  const ROUTE = 'POST /api/work/:id/stop';
+  const stop = () => api.stopWork(work, { seen });
+
+  it('that is a double tap is one request, with one outcome for both', async () => {
+    const both = [stop(), stop()] as const;
+    expect(both[0]).toBe(both[1]);
+    expect(server.to(ROUTE)).toHaveLength(1);
+    server.last(ROUTE).fail();
+    expect(await both[0]).toEqual({ how: 'unreached', why: 'no_answer' });
+    // It has ended, so the next one is another.
+    void stop();
+    expect(server.to(ROUTE)).toHaveLength(2);
+  });
+
+  it('is another one with another `seen`, for another work, with other content or route', () => {
+    void stop();
+    void api.stopWork(work, { seen: 'seen-2' as Seen });
+    void api.stopWork(35 as WorkId, { seen });
+    void api.checkWork(work, { seen });
+    expect([server.to(ROUTE).length, server.calls.length]).toEqual([3, 5]);
+    void api.runBackup({ file: 'jellyfin' });
+    void api.runBackup({ file: 'emby_history' });
+    expect(server.calls).toHaveLength(7);
+  });
+
+  it('is not joined by one of the next session, whose own is one', async () => {
+    const first = stop();
+    let second: Promise<unknown> | null = null;
+    const { session } = client;
+    session.subscribe(() => {
+      const now = session.now();
+      if (now.how === 'signed_in' && now.key === 2) second ??= stop();
+    });
+    server.on('POST /api/login', (call) => call.answer(owner('somebody-else')));
+    await api.login({ name: 'other', password: key });
+    expect(second).not.toBe(first);
+    expect(await first).toEqual({ how: 'refused', refusal: refusal('signed_out') });
+    expect(stop()).toBe(second);
+    expect(server.to(ROUTE).map(({ open }) => open)).toEqual([false, true]);
+  });
+});
+
+it('joins a double tap on every route that changes something', () => {
+  const session = ['session', 'login', 'logout', 'setup', 'setupConnect', 'setupComplete'];
+  const changes = Object.entries(EACH).flatMap(([name, send]) => {
+    const before = server.calls.length;
+    if (session.includes(name)) return [];
+    const first = send();
+    if (server.last(server.calls.at(-1)!.route).init.method === 'GET') return [];
+    expect([name, send() === first]).toEqual([name, true]);
+    expect([name, server.calls.length - before]).toEqual([name, 1]);
+    return [server.calls.at(-1)!.route];
+  });
+  const elsewhere = ['POST /api/login', 'POST /api/logout'];
+  expect(changes.sort()).toEqual(
+    ROUTES.filter(
+      (route) =>
+        !route.startsWith('GET ') &&
+        !route.startsWith('POST /api/setup/') &&
+        !elsewhere.includes(route),
+    ).sort(),
+  );
 });
 
 it('reads an empty field for a key as "keep the saved one"', () => {

@@ -52,6 +52,35 @@ export const typedSecret = (typed: string): Secret | null => (isSecret(typed) ? 
 
 export type Api = ReturnType<typeof createApi>;
 
+/**
+ * DECISION: a double tap is one tap. For the changes of one route: while one is under way, another
+ * with the same ID and content in the same session is the same one, with one request and one
+ * outcome for both. Without this the second would be done twice, or be told that something changed.
+ */
+function oneAtATime<T>() {
+  interface UnderWay {
+    readonly within: AbortSignal;
+    readonly ended: Promise<T>;
+  }
+  const under_way = new Map<string, UnderWay>();
+  return (what: string, within: AbortSignal, send: () => Promise<T>): Promise<T> => {
+    const there = under_way.get(what);
+    if (there?.within === within) return there.ended;
+    // What is sent again after its session is refused, and takes no place of one of the next.
+    if (within.aborted) return send();
+    const deliver = async (): Promise<T> => {
+      const outcome = await send();
+      // Before anybody hears of the end, so that what they tap then is a new tap. The next session
+      // can have the same one under way by now.
+      if (under_way.get(what) === mine) under_way.delete(what);
+      return outcome;
+    };
+    const mine: UnderWay = { within, ended: deliver() };
+    under_way.set(what, mine);
+    return mine.ended;
+  };
+}
+
 /** `changed` is called after every change, however it ended. */
 export function createApi(session: Session, changed: () => void) {
   const { call } = session;
@@ -60,7 +89,7 @@ export function createApi(session: Session, changed: () => void) {
     route: R,
     id: number | undefined,
     body: string | undefined,
-    within?: AbortSignal,
+    within: AbortSignal,
   ): Promise<Outcome<RouteAnswers[R]>> {
     const outcome = await call(
       route,
@@ -70,65 +99,51 @@ export function createApi(session: Session, changed: () => void) {
     changed();
     return outcome;
   }
-  const plain = <R extends PlainRoute>(route: R, id: number | undefined, sent: RouteBodies[R]) =>
-    change(route, id, JSON.stringify(sent));
-  /**
-   * The taps on one route. A second one for the same and with the same content, while the first is
-   * under way, is the same tap: one request, and one outcome for both. That goes for `again` too.
-   */
-  function taps<R extends TapRoute>(route: R) {
-    type Ended = Promise<TapOutcome<RouteAnswers[R]>>;
-    interface UnderWay {
-      readonly within: AbortSignal;
-      readonly ended: Ended;
-    }
-    const under_way = new Map<string, UnderWay>();
-    return (id: number | undefined, sent: TapBodies[R]): Ended => {
-      const content = JSON.stringify([id, sent]);
+  function plain<R extends PlainRoute | 'POST /api/refresh'>(route: R) {
+    const join = oneAtATime<Outcome<RouteAnswers[R]>>();
+    return (id: number | undefined, sent: object | undefined) => {
+      const body = sent && JSON.stringify(sent);
       const within = session.life();
-      const same = () => {
-        const there = under_way.get(content);
-        return there?.within === within ? there.ended : null;
-      };
-      const joined = same();
-      if (joined) return joined;
-
+      return join(JSON.stringify([id, body]), within, () => change(route, id, body, within));
+    };
+  }
+  function tap<R extends TapRoute>(route: R) {
+    type Ended = Promise<TapOutcome<RouteAnswers[R]>>;
+    const join = oneAtATime<Awaited<Ended>>();
+    return (id: number | undefined, sent: TapBodies[R]): Ended => {
+      const what = JSON.stringify([id, sent]);
       const body = JSON.stringify({ ...sent, request_id: newRequestId() });
-      const send = (): Ended => {
-        const deliver = async (): Ended => {
-          const outcome = await change(route, id, body, within);
-          // Before anybody hears of the end, so that what they tap then is a new tap.
-          if (under_way.get(content) === mine) under_way.delete(content);
-          return outcome.how === 'unreached' ? { ...outcome, again } : outcome;
-        };
-        const mine: UnderWay = { within, ended: deliver() };
-        under_way.set(content, mine);
-        return mine.ended;
+      const within = session.life();
+      const send = async (): Ended => {
+        const outcome = await change(route, id, body, within);
+        return outcome.how === 'unreached' ? { ...outcome, again } : outcome;
       };
-      const again = () => same() ?? send();
-      return send();
+      const again = () => join(what, within, send);
+      return again();
     };
   }
 
-  const onPerson =
-    <R extends OnPerson<PlainRoute>>(route: R) =>
-    (id: PersonId, sent: RouteBodies[R]) =>
-      plain(route, id, sent);
-  const tapOnPerson = <R extends OnPerson<TapRoute>>(
-    route: R,
-  ): ((id: PersonId, sent: TapBodies[R]) => Promise<TapOutcome<RouteAnswers[R]>>) => taps(route);
-  const onWork =
-    <R extends OnWork<PlainRoute>>(route: R) =>
-    (id: WorkId, sent: RouteBodies[R]) =>
-      plain(route, id, sent);
-  const save =
-    <R extends OnNobody<PlainRoute>>(route: R) =>
-    (sent: RouteBodies[R]) =>
-      plain(route, undefined, sent);
-  const tapAlone = <R extends OnNobody<TapRoute>>(route: R) => {
-    const tap = taps(route);
-    return (sent: TapBodies[R]) => tap(undefined, sent);
+  const onPerson = <R extends OnPerson<PlainRoute>>(route: R) => {
+    const send = plain(route);
+    return (id: PersonId, sent: RouteBodies[R]) => send(id, sent);
   };
+  const tapOnPerson = <R extends OnPerson<TapRoute>>(route: R) => {
+    const send = tap(route);
+    return (id: PersonId, sent: TapBodies[R]) => send(id, sent);
+  };
+  const onWork = <R extends OnWork<PlainRoute>>(route: R) => {
+    const send = plain(route);
+    return (id: WorkId, sent: RouteBodies[R]) => send(id, sent);
+  };
+  const save = <R extends OnNobody<PlainRoute>>(route: R) => {
+    const send = plain(route);
+    return (sent: RouteBodies[R]) => send(undefined, sent);
+  };
+  const tapAlone = <R extends OnNobody<TapRoute>>(route: R) => {
+    const send = tap(route);
+    return (sent: TapBodies[R]) => send(undefined, sent);
+  };
+  const refresh = plain('POST /api/refresh');
 
   return {
     // The session and the first setup.
@@ -146,7 +161,7 @@ export function createApi(session: Session, changed: () => void) {
       call('GET /api/people/:id', { id, signals: [signal] }),
     history: ({ before, person, find }: RouteQueries['GET /api/history'], signal?: AbortSignal) =>
       call('GET /api/history', { query: { before, person, find }, signals: [signal] }),
-    refresh: () => change('POST /api/refresh', undefined, undefined),
+    refresh: () => refresh(undefined, undefined),
 
     // One person.
     addSomeone: tapAlone('POST /api/people'),

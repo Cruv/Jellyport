@@ -114,6 +114,42 @@ describe('how often', () => {
     expect(server.calls.length - before).toBeGreaterThan(20);
   });
 
+  describe('in that pause', () => {
+    const SESSION = 'GET /api/session';
+    /** The server ends the session, for the n-th time. */
+    async function ends() {
+      void client.api.matches();
+      await answer('GET /api/matches', refusal('signed_out'), 401);
+    }
+    // The first end is followed by a question at once, and the second by the pause.
+    beforeEach(async () => {
+      await ends();
+      expect(client.session.now().how).toBe('signed_in');
+      await ends();
+      expect(client.session.now().how).toBe('signed_out');
+      await pass(1_000);
+    });
+
+    it('nothing more is asked by itself once somebody asked', async () => {
+      server.on(SESSION, (call) => call.answer(visitor('v')));
+      await client.api.session();
+      const before = server.calls.length;
+      await pass(60_000);
+      expect(server.calls).toHaveLength(before);
+    });
+
+    it('another end of a session begins the pause anew', async () => {
+      server.on('GET /api/setup', (call) =>
+        call.answer({ session: owner('t-2'), url: null, templates: [] }),
+      );
+      await client.api.setup();
+      expect(client.session.now().how).toBe('signed_in');
+      await pass(1_000);
+      await ends();
+      await askedAfter(FAST_MS, SESSION);
+    });
+  });
+
   it('never has two requests of a kind at once, however long one takes', async () => {
     watchState();
     watchState();

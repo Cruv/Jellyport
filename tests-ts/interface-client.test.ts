@@ -171,6 +171,20 @@ it('adds somebody once for a double tap', async () => {
   expect(sent.filter(({ route }) => route === 'POST /api/people')).toHaveLength(1);
 });
 
+it('leaves a question once for a double tap, and tells nobody that something changed', async () => {
+  await signIn();
+  const { person, needs } = await pageOf('pepper_moth');
+  expect(needs.map(({ code }) => code)).toEqual(['accounts_owed']);
+  const { id, seen } = person;
+  const leaveIt = () => client.api.leave(id, { seen, question: 'accounts_owed' });
+  const both = await Promise.all([leaveIt(), leaveIt()]);
+  expect(both[0]).toMatchObject({ how: 'answer', answer: { needs: [] } });
+  expect(both[1]).toBe(both[0]);
+  expect(sent.filter(({ route }) => route.endsWith('/leave'))).toHaveLength(1);
+  // Later it is another request, and what it was about is over.
+  expect(await leaveIt()).toMatchObject({ how: 'refused', refusal: { code: 'changed' } });
+});
+
 it('follows no redirect of a sign-in before the app, and sends nothing elsewhere', async () => {
   const listen = async (handler: RequestListener) => {
     const server = createServer(handler);
